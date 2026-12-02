@@ -203,6 +203,18 @@ def _live_eastern_offset(now: datetime | None = None) -> int:
     ts = now if now is not None else datetime.now(_EASTERN)
     return -int(ts.utcoffset().total_seconds())  # type: ignore[union-attr]
 
+
+def tz_mode_for_offset(tz_offset: float) -> str:
+    """The toggle mode an offset denotes (Q-81: ``0`` -> UTC, else Eastern).
+
+    ``tz_offset`` is the one timezone value the pop-out store persists
+    (D49.6), so a restored pop-out reconstructs its boot mode from it.
+    ``TZ_MODES`` has exactly two entries and every Eastern offset (EDT
+    14400 / EST 18000) is non-zero, so the mapping is total.
+    """
+    return "UTC" if not tz_offset else "Eastern Time"
+
+
 #: Legibility floor carried into the ``barSpacing`` restatement (DG94),
 #: in ViewBox logical pixels — the same unit the shipped floor used.
 FLOOR_PX = 4.0
@@ -1977,7 +1989,7 @@ class LwcChartView(QWidget):
     viewport_settled = pyqtSignal(int, bool)
 
     def __init__(self, tz_offset: float = 0.0, editable: bool = True,
-                 parent=None):
+                 parent=None, tz_mode: str | None = None):
         super().__init__(parent)
         self._tz_offset = tz_offset
         self._editable = editable
@@ -2083,6 +2095,33 @@ class LwcChartView(QWidget):
         self._overlays: dict = {}
         self._overlay_log: list = []
         self._overlay_envelopes: list = []
+        # ── Q-81 boot-deterministic timezone ─────────────────────────────
+        # The page boots at tzMode="UTC" / tzOffset=0 (chart.js:351,355). The
+        # only mode setter is the ``set_timezone`` interaction op, so a
+        # restored mode must be the FIRST op in the interaction log: the
+        # page-ready replay walks that log in order and the restored mode is
+        # therefore in effect before any later op can render. The op log is
+        # the SINGLE carrier — this tree has no ``lwConfigure`` caller (and
+        # ``lwConfigure`` only sets an offset, not the mode), so adding one
+        # would create a second boot channel and a second source of truth for
+        # the same state.
+        #
+        # ``tz_mode=None`` with a zero offset means "no restored choice": the
+        # page's own UTC default is already the correct first frame, so no op
+        # is manufactured and bare views keep an empty log. A non-zero offset
+        # without a label comes from the D49.6 pop-out store, whose only
+        # persisted field is the offset — derive the mode from it.
+        if tz_mode is None and tz_offset:
+            tz_mode = tz_mode_for_offset(tz_offset)
+        if tz_mode is not None:
+            if tz_mode not in TZ_MODES:
+                raise ValueError(f"unknown timezone mode: {tz_mode!r}")
+            if tz_mode == "UTC":
+                self._tz_offset = 0
+            elif not tz_offset:
+                self._tz_offset = _live_eastern_offset()
+            self._publish_interaction_op(
+                {"op": "set_timezone", "mode": tz_mode})
 
     @property
     def tz_offset(self) -> float:
@@ -2100,6 +2139,11 @@ class LwcChartView(QWidget):
         existing ``interaction`` channel: same batching/replay semantics as
         every other interaction op, no ``runJavaScript`` path. The
         page-side re-format + re-render is P22-T3's leg.
+
+        Construction seeds the same op FIRST in the log when a restored mode
+        is supplied (Q-81); this method is the live-path setter that appends
+        the user's flips after it. Both write the one interaction log — there
+        is no second boot channel.
         """
         if mode == "UTC":
             offset: float = 0

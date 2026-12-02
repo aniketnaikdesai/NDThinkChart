@@ -297,7 +297,8 @@ def _ibkr_end_date(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%d-%H:%M:%S")
 
 
-def build_main_chart_view(tz_offset: float, editable: bool = True):
+def build_main_chart_view(tz_offset: float, editable: bool = True,
+                          tz_mode: str | None = None):
     """Create the main chart view.
 
     ``ui.chart_view.create_chart_view`` is the one engine-selection
@@ -306,6 +307,13 @@ def build_main_chart_view(tz_offset: float, editable: bool = True):
     tooling only. The driver re-host below is a no-op kept for the pop-out's
     parallel shape: the factory already returns the LWC driver, so it falls
     straight through.
+
+    ``tz_mode`` is the restored toolbar label (Q-81). The driver seeds its
+    FIRST interaction op with it, so the page-ready replay reaches the
+    restored zone before any row paints. The factory builds the driver from
+    ``tz_offset`` alone; when that construction did not already seed exactly
+    this label (the UTC case), the view is rebuilt with the label rather than
+    mutated — one constructor, one boot op, no second setter.
     """
     view = create_chart_view(tz_offset=tz_offset, editable=editable)
     if getattr(view, "ENGINE_NAME", None) != "lwc":
@@ -313,9 +321,17 @@ def build_main_chart_view(tz_offset: float, editable: bool = True):
     from ui.lwc_view import LwcChartView as LwcDriverView
 
     if isinstance(view, LwcDriverView):
-        return view
-    view.deleteLater()
-    return LwcDriverView(tz_offset=tz_offset, editable=editable)
+        if tz_mode is None:
+            return view
+        first = (view.interaction_ops or [{}])[0]
+        if (first.get("op") == "set_timezone"
+                and first.get("mode") == tz_mode):
+            return view
+        view.deleteLater()
+    else:
+        view.deleteLater()
+    return LwcDriverView(tz_offset=tz_offset, editable=editable,
+                         tz_mode=tz_mode)
 
 
 def derived_toolbar_content_height(toolbar: QWidget) -> int:
@@ -530,8 +546,12 @@ class MainWindow(QMainWindow):
             self._tz_offset = 0
         else:
             self._tz_offset = _eastern_offset()
+        # Q-81: carry the restored label itself into the view, not just the
+        # numeric offset. The driver seeds it as the FIRST interaction op, so
+        # the page's first painted frame is already in the restored zone.
+        self._tz_mode = self.tz_combo.currentText()
         self.chart_panel = build_main_chart_view(
-            tz_offset=self._tz_offset, editable=True
+            tz_offset=self._tz_offset, editable=True, tz_mode=self._tz_mode
         )
         # The LWC driver renders through its own offline host, created lazily
         # exactly as a pop-out does in ``attach``. Engine-less CI has no
@@ -1261,6 +1281,9 @@ class MainWindow(QMainWindow):
                 extended_hours=self.ext_hours_btn.isChecked(),
                 host=self,
                 parent=self,
+                # Q-81/D49.6: the offset is the pop-out view's boot seed —
+                # LwcChartView derives the mode from it and publishes the
+                # first set_timezone op before any row.
                 tz_offset=self._tz_offset,
             )
             popout.attach()
@@ -1660,6 +1683,10 @@ class MainWindow(QMainWindow):
                 # D49.6 (A134): apply the stored offset; a pre-change save
                 # without the field (NULL/missing) falls back to the main
                 # chart's current offset — never a silent UTC default.
+                # Q-81: the view derives its boot mode from this offset
+                # (0 -> UTC, non-zero -> Eastern Time) and seeds it as the
+                # first interaction op, so the restored pop-out paints in the
+                # stored zone on its first frame.
                 stored = record.get("tz_offset", None)
                 offset = stored if stored is not None else self._tz_offset
                 popout = PopoutChartWindow(
@@ -5332,6 +5359,7 @@ class MainWindow(QMainWindow):
             self._tz_offset = _eastern_offset()
         else:  # UTC
             self._tz_offset = 0
+        self._tz_mode = label
         self._chart_call("set_timezone", label)
         for popout in list(self._popouts):
             setter = getattr(

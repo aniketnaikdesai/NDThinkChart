@@ -11,6 +11,10 @@ T2-AC3 (integration): the flipped choice persists; a restarted window
 restores it for the main view and seeds new pop-out creation (D49.6
 threading intact).
 
+Q-81 adds the boot half: a restored mode is the FIRST interaction op at
+view construction (main view and pop-outs), so the page's first painted
+frame carries the restored zone instead of booting UTC.
+
 Label-shift correctness is P22-T3's tests, not these.
 """
 
@@ -18,8 +22,15 @@ from __future__ import annotations
 
 import inspect
 import json
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
+
+LWC_DIR = Path(__file__).resolve().parent.parent / "chart_assets" / "lwc"
 
 
 @pytest.fixture()
@@ -87,6 +98,8 @@ def test_p22_t2_ac1_set_timezone_op_and_replay(qapp):
     from ui.lwc_view import LwcChartView
 
     view = LwcChartView(tz_offset=0.0)
+    # No restored label supplied: the page's UTC boot default is already the
+    # correct first frame, so construction manufactures no op (Q-81).
     assert view.interaction_ops == []
 
     view.set_timezone("UTC")
@@ -124,6 +137,199 @@ def test_p22_t2_ac1_set_timezone_op_and_replay(qapp):
             seen.extend(env["ops"])
     assert {"op": "set_timezone", "mode": "UTC"} in seen
     assert {"op": "set_timezone", "mode": "Eastern Time"} in seen
+
+
+# ── Q-81: boot-deterministic timezone ────────────────────────────────────────
+
+PAGE_DRIVER = r"""
+const lwcDir = process.argv[2];
+const payload = JSON.parse(process.argv[3]);
+const state = { range: null, count: 0 };
+function fakeScale() {
+  return {
+    getVisibleLogicalRange() { return state.range; },
+    setVisibleLogicalRange(r) {
+      state.range = { from: Number(r.from), to: Number(r.to) };
+    },
+    getVisibleRange() { return null; },
+    fitContent() {
+      if (state.count > 0) state.range = { from: 0, to: state.count - 1 };
+    },
+    applyOptions() {},
+    options() { return { barSpacing: 8 }; },
+  };
+}
+function fakeSeries() {
+  return {
+    _rows: [],
+    setData(rows) {
+      this._rows = rows;
+      state.count = rows.length;
+      state.range = { from: 0, to: rows.length - 1 };
+    },
+    update(row) {
+      this._rows.push(row);
+      state.count = this._rows.length;
+    },
+    applyOptions() {},
+  };
+}
+function fakeChart() {
+  const scale = fakeScale();
+  return {
+    timeScale() { return scale; },
+    addSeries() { return fakeSeries(); },
+    addCandlestickSeries() { return fakeSeries(); },
+    addLineSeries() { return fakeSeries(); },
+    addAreaSeries() { return fakeSeries(); },
+    addHistogramSeries() { return fakeSeries(); },
+    priceScale() { return { applyOptions() {} }; },
+    resize() {},
+    applyOptions() {},
+  };
+}
+globalThis.LightweightCharts = { createChart() { return fakeChart(); },
+  CandlestickSeries: {}, LineSeries: {}, AreaSeries: {}, HistogramSeries: {} };
+globalThis.document = { readyState: "complete", title: "",
+  getElementById() { return { clientWidth: 960, clientHeight: 850,
+    addEventListener() {},
+    getBoundingClientRect() { return { width: 960, height: 850 }; } }; },
+  addEventListener() {} };
+globalThis.window = {};
+for (const n of ["LwInteraction", "LwAlarms", "LwPrimitives", "LwOverlays",
+                 "LwStudies", "LwGestures"])
+  globalThis.window[n] = { bind() {} };
+globalThis.window.LwEnvelope = require(lwcDir + "/envelope.js");
+require(lwcDir + "/chart.js");
+const page = globalThis.window;
+const times = payload.times;
+// The restored mode is the HEAD of the replayed interaction log, applied
+// before the rows: the very first frame with data already uses the zone.
+page.lwApplyChannel("interaction",
+  { v: 1, channel: "interaction", ops: payload.ops });
+const same = (v) => times.map(() => v);
+page.lwApplyOps({ v: 1, ops: [{ op: "set_bars", series: "candles",
+  cols: { ts: times.slice(), open: same(100), high: same(101),
+          low: same(99), close: same(100.5) } }] });
+const probe = page.lwAxisProbe();
+console.log(JSON.stringify({
+  tzMode: probe.tzMode,
+  tzOffset: probe.tzOffset,
+  firstLabel: probe.firstLabel,
+  labels: times.map((t) => page.lwFormatTick(t)),
+}));
+"""
+
+
+def test_q81_boot_seed_is_the_first_interaction_op(qapp):
+    """A restored mode is op #1 at construction; bare views stay empty."""
+    from ui.lwc_view import LwcChartView
+
+    utc = LwcChartView(tz_offset=0.0, tz_mode="UTC")
+    assert utc.interaction_ops[:1] == [
+        {"op": "set_timezone", "mode": "UTC"}]
+
+    eastern = LwcChartView(tz_offset=14400.0, tz_mode="Eastern Time")
+    assert eastern.interaction_ops[:1] == [
+        {"op": "set_timezone", "mode": "Eastern Time"}]
+    # The D49.6 restored stamp is kept verbatim; the seed changes no offset.
+    assert eastern.tz_offset == 14400.0
+
+    # A pop-out persists only the offset (D49.6), so the mode comes from it.
+    from ui.popout_window import popout_view
+
+    popout = popout_view(tz_offset=18000.0)
+    try:
+        assert popout.interaction_ops[:1] == [
+            {"op": "set_timezone", "mode": "Eastern Time"}]
+        assert popout.editable is False
+    finally:
+        popout.close()
+
+    with pytest.raises(ValueError):
+        LwcChartView(tz_offset=0.0, tz_mode="Mars Time")
+
+
+def test_q81_build_main_chart_view_threads_the_restored_label(qapp):
+    """The main-view builder seeds the label it was handed, UTC included."""
+    from ui.main_window import build_main_chart_view
+
+    utc = build_main_chart_view(tz_offset=0.0, tz_mode="UTC")
+    try:
+        assert utc.interaction_ops[:1] == [
+            {"op": "set_timezone", "mode": "UTC"}]
+    finally:
+        utc.close()
+
+    eastern = build_main_chart_view(tz_offset=14400.0,
+                                    tz_mode="Eastern Time")
+    try:
+        assert eastern.interaction_ops[:1] == [
+            {"op": "set_timezone", "mode": "Eastern Time"}]
+    finally:
+        eastern.close()
+
+
+def test_q81_restored_choice_seeds_main_and_popout(
+    make_window, qapp, memory_settings
+):
+    """A restarted window's main view AND new pop-outs boot in the zone."""
+    from ui.main_window import TIMEZONE_SETTING_KEY, _eastern_offset
+
+    memory_settings[TIMEZONE_SETTING_KEY] = "Eastern Time"
+    win = make_window()
+    qapp.processEvents()
+
+    assert win.tz_combo.currentText() == "Eastern Time"
+    assert win._tz_offset == _eastern_offset()
+    assert win.chart_panel.interaction_ops[:1] == [
+        {"op": "set_timezone", "mode": "Eastern Time"}]
+
+    win._current_symbol = "AAPL"
+    win._current_tf = "5 mins"
+    win._open_popout()
+    qapp.processEvents()
+    assert win._popouts[-1].chart.interaction_ops[:1] == [
+        {"op": "set_timezone", "mode": "Eastern Time"}]
+    assert win._popouts[-1].chart.tz_offset == win._tz_offset
+
+    # A persisted UTC choice seeds the other direction explicitly.
+    memory_settings[TIMEZONE_SETTING_KEY] = "UTC"
+    restarted = make_window()
+    qapp.processEvents()
+    assert restarted.chart_panel.interaction_ops[:1] == [
+        {"op": "set_timezone", "mode": "UTC"}]
+
+
+def test_q81_page_probe_reports_restored_zone_on_first_frame(
+    tmp_path, qapp
+):
+    """The replayed seed is in effect before the first row renders."""
+    from ui.lwc_view import LwcChartView
+
+    view = LwcChartView(tz_offset=18000.0, tz_mode="Eastern Time")
+    try:
+        ops = view.interaction_ops
+    finally:
+        view.close()
+    assert ops[:1] == [{"op": "set_timezone", "mode": "Eastern Time"}]
+
+    node = shutil.which("node")
+    assert node is not None, "node is required (test_command runs node --test)"
+    stamp = int(datetime(2026, 11, 2, 13, 30, tzinfo=timezone.utc).timestamp())
+    driver = tmp_path / "q81_tz_boot_driver.js"
+    driver.write_text(PAGE_DRIVER)
+    proc = subprocess.run(
+        [node, str(driver), str(LWC_DIR),
+         json.dumps({"times": [stamp], "ops": ops})],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, f"node driver failed: {proc.stderr[-2000:]}"
+    page = json.loads(proc.stdout)
+    assert page["tzMode"] == "Eastern Time"
+    assert page["firstLabel"] == "11/02 08:30"
+    assert page["labels"] == [datetime.fromtimestamp(
+        stamp, tz=ZoneInfo("America/New_York")).strftime("%m/%d %H:%M")]
 
 
 def test_p22_t2_ac2_flip_fans_out_to_main_and_popouts(make_window, qapp):
