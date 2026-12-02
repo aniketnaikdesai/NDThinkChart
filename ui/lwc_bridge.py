@@ -56,7 +56,10 @@ Behaviour:
   replace (``set_bars`` / ``set_volume`` / ``clear``) per series and drops
   that series' older ops, then appends the non-series directives
   (``set_visible_range``, ``set_partial``) after the rows. ``_op_log`` and
-  every replay keep plain arrival order and full fidelity.
+  every replay keep every accepted op that a later replace has not
+  superseded, in arrival order: per series one replace entry (the newest)
+  plus the live entries that followed it, with last-wins per ``(series,
+  ts)`` inside that run (P31/S-P31-6).
 
 **Page → Python messages (Q-20).** Every call below is a ``pyqtSlot`` whose
 single argument is a JSON string — the mirror of :attr:`opsJson`, so no
@@ -325,6 +328,11 @@ def apply_ops_to_bars(ops) -> list:
 class LwBridge(QObject):
     """Batched ``QWebChannel`` transport: ``send_ops`` + ``replay_log``.
 
+    State: ``_op_log`` is the replay source — per series the newest replace
+    plus the live ``update_bar`` entries that followed it, with last-wins
+    per ``(series, ts)`` inside that run — and ``_live_log_index`` maps
+    ``series -> ts -> _op_log slot`` for the live rule (P31/S-P31-6).
+
     Signals mirror the ``IBBridge`` convention (``ibkr/bridge.py``): the Qt
     side subscribes, the transport decides *when* to cross.
     """
@@ -378,7 +386,10 @@ class LwBridge(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._ready = False
-        self._op_log: list = []     # every op ever accepted, in order
+        self._op_log: list = []     # accepted ops a later replace has not superseded
+        # S-P31-6: series -> ts -> slot in ``_op_log`` for the live rule.
+        # Rebuilt from the survivors after a replace drops its series.
+        self._live_log_index: dict[str, dict[int, int]] = {}
         self._queued: list = []     # accepted while not ready (order kept)
         self._outbox: list = []     # staged non-live ops: [(seq, op)]
         self._live_buf: dict = {}   # (series, ts) -> (seq, update_bar op)
@@ -424,7 +435,8 @@ class LwBridge(QObject):
         ops = list(ops or [])
         for op in ops:
             _check_op_shape(op)
-        self._op_log.extend(ops)
+        for op in ops:
+            self._log_append(op)
         self._counters["received"] += len(ops)
         if not self._ready:
             self._queued.extend(ops)
@@ -434,6 +446,64 @@ class LwBridge(QObject):
                 self._counters["queue_depth_max"] = depth
             return
         self._stage(ops)
+
+    def _log_append(self, op: dict) -> None:
+        """Append one accepted op under S-P31-6's one rule.
+
+        Per series the log holds at most ONE replace entry (the newest) plus
+        the live entries that arrived after it; a replace resets its series in
+        every reconstruction, so what it supersedes is dead weight. Directives
+        carry no series and keep plain arrival order.
+        """
+        series, kind = op.get("series"), op.get("op")
+        if kind in _REPLACE_OPS and isinstance(series, str):
+            self._drop_series_entries(series)          # RC-13, the replace shape
+        elif kind in LIVE_OPS and isinstance(series, str):
+            idx = self._live_log_index.get(series, {}).get(int(op["cols"]["ts"][0]))
+            if idx is not None and self._slot_matches(idx, op):
+                self._op_log[idx] = op                 # last-wins per (series, ts)
+                return
+        self._op_log.append(op)
+        if kind in LIVE_OPS and isinstance(series, str):
+            self._live_log_index.setdefault(series, {})[
+                int(op["cols"]["ts"][0])] = len(self._op_log) - 1
+
+    def _drop_series_entries(self, series: str) -> None:
+        """Drop every logged entry for ``series`` (a replace supersedes them).
+
+        Mutates ``_op_log`` in place so every holder sees the truth, then
+        rebuilds ``_live_log_index`` from the survivors — removing entries
+        shifts every later slot, so a stale index must never be trusted.
+        """
+        keep = [op for op in self._op_log if op.get("series") != series]
+        if len(keep) == len(self._op_log):
+            return
+        self._op_log[:] = keep
+        self._live_log_index.clear()
+        for idx, survivor in enumerate(self._op_log):
+            if (survivor.get("op") in LIVE_OPS
+                    and isinstance(survivor.get("series"), str)):
+                self._live_log_index.setdefault(survivor["series"], {})[
+                    int(survivor["cols"]["ts"][0])] = idx
+
+    def _slot_matches(self, idx: int, op: dict) -> bool:
+        """True when ``_op_log[idx]`` is the same live key as ``op``.
+
+        The guard against a stale/shifted index: a slot that no longer holds
+        the same op kind, series and first ``ts`` degrades to an append
+        instead of corrupting an unrelated logged op.
+        """
+        if idx < 0 or idx >= len(self._op_log):
+            return False
+        slot = self._op_log[idx]
+        if not isinstance(slot, dict):
+            return False
+        if slot.get("op") != op.get("op") or slot.get("series") != op.get("series"):
+            return False
+        try:
+            return int(slot["cols"]["ts"][0]) == int(op["cols"]["ts"][0])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return False
 
     def _stage(self, ops: list) -> None:
         """Stamp each accepted op with its arrival sequence and buffer it.
@@ -487,8 +557,10 @@ class LwBridge(QObject):
            ``set_partial``) in their own arrival order, after the rows
            (P18's frame-after-rows rule is preserved by kind).
 
-        ``_op_log`` — and therefore every replay — is untouched: it keeps
-        every accepted op in plain arrival order with full fidelity.
+        ``_op_log`` — and therefore every replay — is untouched here: the
+        log's own rule (S-P31-6) keeps, per series, the newest replace plus
+        the live entries that followed it, with last-wins per ``(series,
+        ts)`` inside that run.
         """
         staged = list(self._outbox)
         staged.extend(self._live_buf.values())

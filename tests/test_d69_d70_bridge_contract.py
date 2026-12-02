@@ -5,7 +5,9 @@ D69 (S-P25-5): every staged op carries a monotonic arrival sequence and
 replace (``set_bars`` / ``set_volume`` / ``clear``) survives and that
 series' older ops are dropped; the non-series directives
 (``set_visible_range``, ``set_partial``) still ride after the rows.
-``_op_log`` / ``replay_log`` keep every accepted op in plain arrival order.
+``_op_log`` / ``replay_log`` keep every accepted op that a later replace has
+not superseded, in arrival order: one replace entry per series plus the live
+entries that followed it (P31/S-P31-6).
 
 D70 (S-P25-6): a whitespace row — a candle row whose ``open`` or ``close``
 is ``None`` (volume: ``value``) — is not a bar in either branch on either
@@ -183,14 +185,25 @@ def test_ac2_one_replace_per_series_and_arrival_order_survive():
     assert apply_ops_to_bars(env["ops"])[-1] == (
         T2 + 10 * STEP, 201.0, 203.0, 200.0, 202.5)
 
-    # The log keeps every accepted op, in arrival order, with no new keys.
+    # The log keeps the narrowed rule (P31/S-P31-6): per series the newest
+    # replace plus the live entries that followed it, survivors in arrival
+    # order. Both reconstructions agree.
     log = b.replay_log()
-    assert log == arrival, "replay keeps plain arrival order and full fidelity"
-    assert [op["op"] for op in log] == [op["op"] for op in arrival]
+    assert all(op is not first_replace for op in log), (
+        "the superseded replace is absent from the log")
+    assert [op["op"] for op in log] == [
+        "set_volume", "set_bars", "update_bar", "set_visible_range",
+    ], "survivors keep arrival order"
+    assert log[0] == vol_replace
+    assert log[1] == later_replace, "the newest replace survives in place"
+    assert log[2] == after_replace_u2
+    assert log[3] == frame
+    assert apply_ops_to_bars(log) == apply_ops_to_bars(arrival)
     assert b.counters()["received"] == len(arrival)
-    for original, logged in zip(arrival, log):
-        assert set(logged) == set(original), "no key is added on the log"
-    assert log[3]["op"] == "set_bars" and log[3]["cols"] == first_replace["cols"]
+    for logged in log:
+        originals = [original for original in arrival if original == logged]
+        assert originals, "every logged op is one of the accepted ops"
+        assert set(logged) == set(originals[0]), "no key is added on the log"
 
 
 def test_ac2_two_replaces_of_one_series_keep_only_the_later():

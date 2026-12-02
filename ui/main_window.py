@@ -116,6 +116,11 @@ from services.md_line_guard import assess as md_assess
 
 _LOG = logging.getLogger(__name__)
 
+#: P31 (D105/A254): the tickPrice type that advances a forming candle —
+#: ``LAST``. Bid/ask/size types are ignored; ``tick_size`` gains no consumer
+#: (a tick never carries volume).
+_LAST_TRADE_TICK_TYPE = 4
+
 #: P17-T3 (S-P17-3): inventoried historical-request error codes. Any of these
 #: arriving on a cancel-tagged superseded reqId is a cancel acknowledgement
 #: (debug-only: no status-bar, no shortfall, no pacing event). On a fresh
@@ -838,6 +843,11 @@ class MainWindow(QMainWindow):
         self.sub_manager.set_cancel_hook(
             OPTION_LEGS, self._retire_option_subscription
         )
+        # P31/D107: the tick line is the third replayed tag with its own
+        # retire resolver, so a reconnect cancels the line it supersedes.
+        self.sub_manager.set_cancel_hook(
+            S0_TICKS, self._retire_tick_subscription
+        )
         # P26/D71: the replay deferral's epoch. A newer replay (or a
         # disconnect) supersedes a pending QTimer callback instead of
         # letting two passes stack and double-subscribe live lines.
@@ -947,9 +957,11 @@ class MainWindow(QMainWindow):
         b.historical_data_end.connect(self._on_historical_data_end)
         b.tick_price.connect(self.watchlist_panel.on_tick_price)
         b.tick_size.connect(self.watchlist_panel.on_tick_size)
-        # D41: TickerSession.on_tick_price/on_tick_size are gone, so price/size
-        # ticks reach the watchlist only — there is no session relay to wire.
-        # D37 S0 substrate: generic/string/news ticks, routed by reqId.
+        # D41: the session tick handlers were removed then. P31 (D105/D108)
+        # adds ONE session relay beside the watchlist's own slot — Qt fans
+        # out to both, exactly as the option spot line does below. tick_size
+        # still reaches the watchlist only (a tick never carries volume).
+        b.tick_price.connect(self._on_session_tick_price)
         b.realtime_bar.connect(self._on_realtime_bar)
 
         # ── D65 option-spread wiring (S-P23-9…S-P23-11, S-P23-17/-18) ───────
@@ -1014,6 +1026,10 @@ class MainWindow(QMainWindow):
         # delegate to the primary session for the current symbol.
         self._sessions: dict[str, TickerSession] = {}
         self._req_to_session: dict[int, TickerSession] = {}
+        # P31 (D107): tick reqIds are routed here, deliberately NOT through
+        # ``_req_to_session`` — the bar/historical error semantics of that
+        # table must stay untouched (a tick error is silence, S-P31-7).
+        self._tick_req_to_session: dict[int, TickerSession] = {}
         # P7-W1 (S-P7-2): cancel-tagged history reqIds whose session has
         # been torn down (popped from _sessions). Live sessions carry their
         # own tags; this set keeps teardown from erasing them — a 162 for
@@ -1141,6 +1157,13 @@ class MainWindow(QMainWindow):
     def _unregister_req_id(self, req_id: int) -> None:
         self._req_to_session.pop(req_id, None)
 
+    def _register_tick_req_id(self, req_id: int, session: TickerSession) -> None:
+        """P31/D107: route a session's trade-tick reqId (its own table)."""
+        self._tick_req_to_session[req_id] = session
+
+    def _unregister_tick_req_id(self, req_id: int) -> None:
+        self._tick_req_to_session.pop(req_id, None)
+
     def _retire_rt_subscription(self, req_id: int) -> None:
         """P26/D71: retire a superseded RT line (routing, then the line)."""
         try:
@@ -1171,6 +1194,22 @@ class MainWindow(QMainWindow):
         except Exception:  # pragma: no cover - defensive
             _LOG.warning(
                 "replay: option cancel failed for %s", req_id, exc_info=True
+            )
+
+    def _retire_tick_subscription(self, req_id: int) -> None:
+        """P31/D71: retire a superseded tick line (routing, then the line)."""
+        try:
+            self._unregister_tick_req_id(req_id)
+        except Exception:  # pragma: no cover - defensive
+            _LOG.warning(
+                "replay: tick routing unregister failed for %s", req_id,
+                exc_info=True,
+            )
+        try:
+            self.md_manager.cancel_mkt_data(req_id)
+        except Exception:  # pragma: no cover - defensive
+            _LOG.warning(
+                "replay: tick cancel failed for %s", req_id, exc_info=True
             )
 
     def _teardown_session(self, symbol: str) -> None:
@@ -1216,14 +1255,18 @@ class MainWindow(QMainWindow):
 
         Counts RT-bar lines, watchlist rows, and every D65 option-spread line —
         the live per-leg lines plus the single dedicated SPX spot line
-        (AC-D65.15: option ≤ 16, total ≤ 17).
+        (AC-D65.15: option ≤ 16, total ≤ 17) — plus every session's trade-tick
+        line (D107/A251: a live chart symbol costs two lines). The tick line is
+        a first-class term, which is what makes the guard refuse it at the cap.
         """
         rt = sum(1 for s in self._sessions.values()
                  if s.rt_req_id is not None)
+        tick = sum(1 for s in self._sessions.values()
+                   if s.tick_req_id is not None)
         watchlist = self.watchlist_panel.active_row_count()
         option_lines = len(getattr(self, "_option_req_ids", {}) or {})
         spot_lines = 1 if getattr(self, "_option_spot_req_id", None) is not None else 0
-        return rt + watchlist + option_lines + spot_lines
+        return rt + tick + watchlist + option_lines + spot_lines
 
     def _guard_md_lines(self, symbol: str, purpose: str) -> bool:
         """Warn (never silently drop) near the 100-line cap; refuse past it.
@@ -3176,6 +3219,15 @@ class MainWindow(QMainWindow):
         # the one message (SPXW chain-discovery reqIds stay quiet too).
         if self._on_option_error(reqId, errorCode, errorString):
             return
+        # P31 (D107/S-P31-7): a tick-line reqId is silence, not a chart
+        # error. The bars are the floor; a dead tick line degrades to today's
+        # cadence, so no status line, no retry, no shortfall entry.
+        if reqId in self._tick_req_to_session:
+            _LOG.debug(
+                "Tick line %s error [%s]: %s (no status line)",
+                reqId, errorCode, errorString,
+            )
+            return
         # D28.2: session-owned reqIds (RT, priming, wave members) route via
         # the table; the session owns the priming/wave/error semantics.
         session = self._session_for_req_id(reqId)
@@ -4434,6 +4486,20 @@ class MainWindow(QMainWindow):
             # D27.4: first bar on the subscription -> the stream is live.
             self._rt_retry_timer.stop()
             self._update_stream_badge()
+
+    def _on_session_tick_price(self, req_id: int, tick_type: int,
+                               price: float) -> None:
+        """A trade print for a session's tick line (D105/D108).
+
+        Only LAST advances a candle (A254); the watchlist keeps its own slot
+        (Qt fans out to both) and nothing here reads size or depth. Routing is
+        by the tick-only reqId map, never ``_req_to_session``.
+        """
+        if tick_type != _LAST_TRADE_TICK_TYPE:
+            return
+        session = self._tick_req_to_session.get(req_id)
+        if session is not None:
+            session.on_tick_price(req_id, price)
 
     def _on_aggregated_bar(self, bar: Bar, is_new_candle: bool):
         """Legacy entry point: route into the current symbol's session.

@@ -80,10 +80,15 @@ def test_p11_t4_t41_switch_away_and_back_applies_fresh_frame(qapp):
     # The next load carries a fresh frame instead (S-P18-3 wire shape on the
     # bar transport, ordered after the rows per AR-P18-5) — never the
     # remembered {from 2, to 20} range — with tracking (a fresh switch
-    # starts with no live pending report, so default-true applies).
-    before = len(view.bridge.replay_log())
+    # starts with no live pending report, so default-true applies). S-P31-6
+    # bounds the log to one replace per series, so the observation window is
+    # the log's tail from its last ``set_bars`` (the load's own rows, then
+    # the frame), not an append slice.
     view.set_series("candles", _bars("AAA"))
-    fresh = view.bridge.replay_log()[before:]
+    log = view.bridge.replay_log()
+    start = next(i for i in range(len(log) - 1, -1, -1)
+                 if log[i].get("op") == "set_bars")
+    fresh = log[start:]
     frames = [op for op in fresh if op.get("op") == "set_visible_range"]
     assert len(frames) == 1, f"one fresh frame op, got {frames}"
     frame = frames[0]

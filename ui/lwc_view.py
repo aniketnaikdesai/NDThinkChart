@@ -2655,11 +2655,14 @@ class LwcChartView(QWidget):
     def update_live_bar(self, bar) -> None:
         """Advance the forming bar via single-element ``update_bar`` ops.
 
-        A same-timestamp tick replaces the forming bar; a newer
-        timestamp appends a new period; an out-of-order tick is ignored
-        (history is never rewritten by a stale tick). Only the tick's
-        ops cross — history is never resent. The ``ts`` is the bar's real
-        UTC time, the same domain as ``set_series`` (Q-20); a new period that
+        A same-timestamp tick replaces the forming bar; a newer timestamp
+        appends a new period. A stale **tick** is still ignored (history is
+        never rewritten by a stale tick); an older **bar** — the bucket that
+        just closed after a tick opened the next one — republishes the
+        series instead, because the page's live ``series.update`` refuses a
+        time older than the series' last (S-P31-8). Only the tick's ops
+        cross — history is never resent. The ``ts`` is the bar's real UTC
+        time, the same domain as ``set_series`` (Q-20); a new period that
         opens a within-session hole republishes the series so the hole keeps
         its whitespace slots (AC-D21.4.4).
         """
@@ -2668,6 +2671,12 @@ class LwcChartView(QWidget):
             return
         last = self._bars[-1]
         if bar.ts < last.ts:
+            # D106: a tick can open the next bucket a fraction of a second
+            # before the previous bucket's last 5-second bar arrives. That
+            # bar belongs to its own row — and it cannot ride ``update_bar``:
+            # the page's live path is ``series.update()``, which refuses a
+            # time older than the series' last.
+            self._replace_row(bar)
             return
         new_period = bar.ts != last.ts
         if new_period:
@@ -2770,6 +2779,26 @@ class LwcChartView(QWidget):
             # A new period changes the axis' span: the session bands' clip,
             # the gap staircase's extension and the VIX label anchor all move.
             self._render_overlays()
+
+    def _replace_row(self, bar) -> None:
+        """Republish the series around a row older than its head (D106).
+
+        The page applies a live row with ``series.update()``, which the
+        bundled Lightweight Charts refuses for a time older than the series'
+        last, and ``applyOps`` catches that around the whole envelope — so an
+        older row must ride the replace path the page already uses on every
+        load: ``set_bars`` + ``set_volume`` (``applyRows`` -> ``setData``).
+        That path is also the only one that recomputes this row's heikin
+        value from its true predecessor and re-sends the forming row's
+        heikin value after its predecessor changed. At most once per bucket
+        boundary, never per tick.
+        """
+        ts = int(bar.ts)
+        i = bisect.bisect_left(self._bars, ts, key=lambda b: int(b.ts))
+        if i >= len(self._bars) or int(self._bars[i].ts) != ts:
+            return                       # no such row: nothing to correct (AR-P31-14)
+        self._bars[i] = bar
+        self.set_series(self._mode, list(self._bars))
 
     def _advance_partial(self, bar) -> dict | None:
         """Drive the page's one marker toward ``(forming ts, bar.partial)``.
@@ -3662,6 +3691,14 @@ class LwcChartView(QWidget):
                     bucket.clear()
                 except Exception:
                     pass
+        # S-P31-6: a live index left behind would point into the cleared log,
+        # so it goes with the log it indexes.
+        live_index = getattr(bridge, "_live_log_index", None)
+        if live_index is not None:
+            try:
+                live_index.clear()
+            except Exception:
+                pass
         # D104: the per-channel replay logs are the structure that grows with
         # traffic on a live pop-out; the docstring promises they go, so they go.
         channel_logs = getattr(bridge, "_channel_logs", None)

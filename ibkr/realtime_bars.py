@@ -4,6 +4,12 @@ from ibkr.id_manager import id_manager
 from ibapi.contract import Contract
 
 
+# P31 (D106): the realtime bar span, named once. IBKR's reqRealTimeBars
+# accepts only 5 seconds here; the same value is passed to every
+# ``BarAggregator`` so the tick ordering rule compares against one source.
+RT_BAR_SECONDS = 5
+
+
 class RealtimeBarsManager:
     """
     Manages reqRealTimeBars subscriptions.
@@ -43,7 +49,7 @@ class RealtimeBarsManager:
         self.client.reqRealTimeBars(
             req_id,
             contract,
-            5,          # barSize — IBKR only accepts 5 here
+            RT_BAR_SECONDS,   # barSize — IBKR only accepts 5 here
             "TRADES",
             False,      # useRTH=False → include extended hours
             []

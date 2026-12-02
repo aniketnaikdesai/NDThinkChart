@@ -1,931 +1,949 @@
 {
   "meta": {
-    "phase": "P30",
-    "plan_ref": "docs/plan.md#Phase P30",
-    "architecture_ref": "docs/architecture.md#Phase P30",
-    "requirements_ref": "docs/requirements/requirements.md#Phase P30",
-    "notes": "docs/tasks/task_manager_notes_P30.md",
-    "baseline_commit": "956f9f8",
+    "phase": "P31",
+    "plan_ref": "docs/plan.md#Phase P31",
+    "architecture_ref": "docs/architecture.md#Phase P31",
+    "requirements_ref": "docs/requirements/requirements.md#Phase P31",
+    "notes": "docs/tasks/task_manager_notes_P31.md",
+    "baseline_commit": "563532f",
     "status": "READY_FOR_BUILD"
   },
   "tasks": [
     {
-      "id": "P30-T1",
-      "title": "P30-01 \u2014 D101: the restored control cluster mounts, acts, and tells the truth (Q118 = RESTORE)",
-      "description": "Restore the zoom/magnifier/Reset cluster in the live page (Q118 = RESTORE, final) so it mounts, acts and never advertises a refused state. `chart.html` gains a `#controls` toolbar, `chart.js::init` mounts it once per page load through `mountControlCluster()`, and a click applies the page's own `zoom(range, factor)` / `fitAndFollow()` locally then reports one `{\"control\", \"value\"}` on `LwBridge.controlPressed` and returns nothing; Python validates the id, calls the unchanged `handle_control`, and only the durable `router_mode` op returns (no page consumer is added for the published `zoom`/`reset_view` \u2014 a replayed log replays state, never steps). `mountControls` becomes idempotent per container and applies the three-branch latch rule, `ui/chart_controls.CONTROL_SPECS` becomes the one declaration `ui/lwc_view.CONTROL_IDS` derives from, and the new exported `syncControlState(op)` drives the magnifier's `aria-pressed` from the mode op. Four offscreen layers prove reachability (a DOM suite, a real-page-glue suite, the pytest bridge path, a four-way join); the painted page is owner-run G7 and no case, exit condition or record may claim it.",
+      "id": "P31-T1",
+      "title": "P31-01 \u2014 D105/D106: one candle per span, and the bar owns its span (tick ingress, aggregator state, session upsert, older-row republish)",
+      "description": "Add the tick-driven forming candle behind the existing bar path: `BarAggregator.push_tick` refines close/high/low of the in-progress bucket (never open, volume, period_start or `_last_pushed_ts`), `push` classifies an arriving bar as merge / roll / complete-the-retained-closed-bucket so a bar losing the period-boundary race completes that row instead of being dropped, `TickerSession.on_tick_price` fans one trade print out to every aggregator through `bar_updated`, and `_append_bar` becomes the `ts`-keyed upsert both paths share (floor cap kept). The view's older-`ts` branch stops emitting `update_bar` (the page refuses it and aborts the envelope) and republishes the series through the unchanged `set_series` \u2014 one `set_bars` + one `set_volume`, heikin recomputed over the whole series. Ticks never evaluate alarms, advance `_last_chart_price`, mark the stream live or persist anything.",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [],
       "acceptance_criteria": [
         {
-          "id": "AC-D101.1",
-          "criterion": "Given the page loaded, Then a control container exists, `mountControls` has run exactly once per page load (and once after a render-process recovery), and each control id from the mirror is present in the DOM and activates the corresponding router action. (Measurable: DOM presence per id + an action assertion per control against the existing router seam; a page-recovery case asserting exactly one mount.)"
+          "id": "AC-D105.1",
+          "criterion": "Given one attached view and a bucket with no bar yet, When k trade ticks inside one span are delivered, Then after each applied tick the timeframe's forming row has close == that price, high/low == the running extremes, volume unchanged, exactly one row for the timeframe, ts == the bucket start, and at least three distinct forming states were emitted across the ticks; a tick whose price adds no state emits nothing. (Measurable: row reads + `bar_updated` capture; the row count stays one.)"
         },
         {
-          "id": "AC-D101.2",
-          "criterion": "Given a toggle control whose action is refused (TR-9), Then after the handler returns `aria-pressed` describes the app's actual state \u2014 it equals its pre-click value (revert) or the mode the router returned (drive-from-return), and in **neither** case does it read `true` for a refused state \u2014 and the refusal is reported exactly once. The refused path is tested from **both** starting states (off\u2192refused, on\u2192refused). (Measurable: attribute read before/after each refused click in both states + a report counter; a click-handler unit case driving `mountControls` with a refusing `onControl`.)"
+          "id": "AC-D105.3",
+          "criterion": "Given armed alarms, a set `_last_chart_price` and a not-yet-live stream, When a tick sequence arrives with no bars, Then no alarm evaluation occurs, `_last_chart_price` is unchanged, `stream_health.is_live` is still False and no SQLite insert/update occurs; When the first bar arrives, the stream is marked live exactly as today. (Measurable: evaluation/write spies + attribute reads.)"
         },
         {
-          "id": "AC-D101.3",
-          "criterion": "Given the end state, Then every control id in the mirror is reachable in the running page, and **no** control surface exists whose only callers are tests \u2014 the reachability check joins the mirror's ids to the DOM, so a surface that regresses to test-only fails it. (Measurable: the join of mirror ids \u2192 DOM ids \u2192 the action each performs; a negative case where an id is removed from the DOM and the check goes red.)"
+          "id": "AC-D106.1",
+          "criterion": "Given a bucket built by ticks and then its 5-second bar, Then the session's series holds exactly one row at the bucket's ts for that timeframe and no row at ts + 5, and the view leg applies the corrected row without appending: a same/newer ts rides `update_bar`, a row older than the tail rides one `set_bars` + one `set_volume` (S-P31-8) and never an older-ts `update_bar`, so `apply_ops_to_bars` of the emitted envelope contains the corrected row. (Measurable: series keys + op capture + fold.)"
         },
         {
-          "id": "AC-D101.4",
-          "criterion": "Given the restored cluster, When the user pans and zooms from the keyboard, Then the documented page affordances still work unchanged alongside the buttons. (Measurable: the existing keyboard/interaction tests, unmodified.)"
+          "id": "AC-D106.2",
+          "criterion": "Given tick close 100.02 then a bar close 100.00 covering the same span, Then after the bar the candle's close is 100.00; a later tick at 100.03 moves it to 100.03; a tick high above the bar's high survives as the candle's high. In heikin mode the boundary republish's completed row uses its true predecessor and the forming row (whose predecessor changed) is re-sent in the same batch, with `_tick_candle_cols` never called for the older row. (Measurable: sequence assertions + payload vs `heikin_ashi(candle_display_rows(...))`.)"
         },
         {
-          "id": "AC-D101.5",
-          "criterion": "Given the restored cluster, When a control is clicked in the page, Then its message reaches `LwcChartView.handle_control` through the bridge (the production caller that did not exist), the corresponding Python action runs, and no Python-side control surface remains referenced only by tests or by the mirror \u2014 `ChartControls` is either the receiving surface or its signal names are carried by a module production imports. (Measurable: an offscreen end-to-end click per control asserting the Python slot ran; a production-reference check for `handle_control` and `ChartControls` that fails on a test-only symbol.)"
+          "id": "AC-D106.3",
+          "criterion": "Given a tick-derived open and then two bars in one bucket, Then the candle's open equals the first bar's open and its volume equals the two bars' sum, ticks added no volume, and a late closing bar's volume is added exactly once. (Measurable: open/volume assertions across the sequence.)"
         },
         {
-          "id": "AC-P30-01-SCOPE",
-          "criterion": "Given the working tree after this task, Then the only paths this task created or modified are `chart_assets/lwc/chart.html`, `chart_assets/lwc/interaction.js`, `chart_assets/lwc/chart.js`, `chart_assets/lwc/interaction.controls.test.js`, `chart_assets/lwc/controls.test.js`, `ui/chart_controls.py`, `ui/lwc_bridge.py`, `ui/lwc_view.py` and `tests/test_d101_control_cluster.py`; every named existing suite and `chart_assets/lwc/chart.test.js` is byte-identical to baseline `956f9f8` (`git diff --quiet 956f9f8 -- <paths>` exits 0); no case in either new suite mentions `QWebEngineView`, `grab(` or a screenshot (G7 stays owner-run and unclaimed); and no case invents a data-limit refusal \u2014 the only refusal driven is TR-9 (`enter_zoom` from `ALARM_PLACING`), while the no-visible-range press asserts no viewport change, no `zoomRefused`, one report (`FI-P30-1`)."
+          "id": "AC-D106.4",
+          "criterion": "Given any number of ticks at or after a bucket start, When the covering bar arrives, Then the bar is applied, not treated as a stale replay: `bar_updated` fires with the bar's close and `_last_pushed_ts` equals the bar's ts. A tick whose trade time is inside a span a bar has already closed is ignored and changes nothing; a tick at the span's end applies. Both arrival orders of the period-boundary race yield the same row, a bar for a bucket older than the one retained is a no-op, and an adopted week/month base survives a tick (mutated, never replaced). (Measurable: emission capture + row equality across orders.)"
+        },
+        {
+          "id": "AC-D108.1",
+          "criterion": "Given two aggregators (`1 min`, `15 mins`) on one session, When one tick arrives on the session's tick line, Then both forming rows advance and a tick on a foreign reqId (req_id + 1) moves neither \u2014 one tick sequence drives every loaded timeframe with no per-view ingress. (Measurable: both series' tails + emission counts.)"
         }
       ],
       "tests": [
         {
-          "test_id": "P30-T1-01",
+          "test_id": "P31-T1-01",
           "linked_acceptance_criterion": [
-            "AC-D101.1"
+            "AC-D105.1"
           ],
           "type": "unit",
-          "description": "`chart_assets/lwc/interaction.controls.test.js` cases (a) and (b): the file builds its own stub `globalThis.document` (`createElement` returning a button fake with `setAttribute`/`getAttribute`/`appendChild`/`addEventListener`/`click`, plus `getElementById`), a stub container and a recording `onControl`; mount once, then mount again into the same container.",
-          "expected_result": "Four buttons with ids `control-zoom-out`, `control-zoom-in`, `control-magnifier`, `control-reset`, appended in `CONTROL_BUTTONS` order, the magnifier alone carrying `aria-pressed=\"false\"`; the second call returns the same four buttons and appends nothing (`container.children.length === 4`). Run on the pre-fix `mountControls` this file appends four each call, so the idempotence half is red before the fix."
+          "description": "New suite case (a): a `TickerSession` on the duck-typed host (`tests/test_d67_forming_candle.py` shape), `_wall_now` a fake clock, `_tick_req_id = 7`; deliver five ticks at distinct prices inside one `1 min` bucket and read `get_bars('1 min')[-1]` plus the `bar_updated` emissions after each.",
+          "expected_result": "After each tick the row's close equals that price, high/low are the running extremes, volume is unchanged, exactly one row exists for `1 min`, its ts is the bucket start; at least three distinct states were emitted; no `ts + 5` row appears."
         },
         {
-          "test_id": "P30-T1-02",
+          "test_id": "P31-T1-02",
           "linked_acceptance_criterion": [
-            "AC-D101.1"
-          ],
-          "type": "integration",
-          "description": "`chart_assets/lwc/controls.test.js` cases (a)\u2013(c): `globalThis.document` is a per-id element map (`chart` with `clientWidth`/`clientHeight`, `goToLatest`, `controls` recording children, everything else `null`) with `createElement`/`getElementById` and `readyState = \"complete\"`; `LightweightCharts` is a fake tree sized to `init()`; `window.LwInteraction` is the real `require(\"./interaction.js\")`; `window.lwBridge` is a recorder. Load the real page glue, click `control-zoom-in`, then click `control-reset` after an arrow-key pan.",
-          "expected_result": "(a) after load `controls.children.length === 4` with ids `control-zoom-out` \u2026 `control-reset` in mirror order, `#chart`'s `clientWidth`/`clientHeight` equal the document's at a 400 px width, and the container's box stays inside the right price-scale gutter; (b) the zoom-in click calls the recorder exactly once with `{\"control\": \"zoom-in\", \"value\": null}` and narrows the fake visible range exactly once about its midpoint by 0.8, with no second range change in the same turn; (c) the reset click re-frames the series and `page.lwIsFollowing()` is `true`."
-        },
-        {
-          "test_id": "P30-T1-03",
-          "linked_acceptance_criterion": [
-            "AC-D101.1"
+            "AC-D105.1"
           ],
           "type": "unit",
-          "description": "`controls.test.js` case (g) \u2014 the FI-P30-1 case: `timeScale().getVisibleLogicalRange()` returns `null` (a page with no bars); click `control-zoom-in`.",
-          "expected_result": "The fake range is still `null` (no viewport change) and the recorder bridge receives **no** `zoomRefused`, while the press is still reported exactly once with `{\"control\": \"zoom-in\", \"value\": null}` \u2014 the report is unconditional and only the viewport change is guarded by `if (range)`. No data-limit refusal is asserted anywhere."
+          "description": "New suite case (b): one more tick at the last price with no new extreme (the content-equality predicate).",
+          "expected_result": "Zero `bar_updated` emissions and the row's six displayed fields are byte-for-byte what they were \u2014 a quiet tape emits nothing."
         },
         {
-          "test_id": "P30-T1-04",
+          "test_id": "P31-T1-03",
           "linked_acceptance_criterion": [
-            "AC-D101.2"
+            "AC-D106.2"
           ],
           "type": "unit",
-          "description": "`interaction.controls.test.js` cases (c) off\u2192refused, (d) on\u2192refused, (e) accepted, (f) no synchronous answer: each clicks the stub button with a recording `onControl`; (d) pre-sets `aria-pressed=\"true\"` before the click (AP-P30-3 \u2014 the router cannot be `ZOOMING` and `ALARM_PLACING` at once, so the second starting state is constructed).",
-          "expected_result": "Off\u2192refused (pre-click `\"false\"`, request `true`, result `{refused: true, mode: \"ALARM_PLACING\"}`): the attribute is `\"false\"` \u2014 its pre-click value, never the refused request \u2014 and the recorder bridge saw exactly one `zoomRefused`. On\u2192refused (pre-click `\"true\"`, request `false`, same refusal): the attribute is **not** `\"false\"` (it never adopts the refused request) and exactly one `zoomRefused` fires. Accepted: `{mode: \"ZOOMING\"}` \u2192 `\"true\"`, then `{mode: \"IDLE\"}` \u2192 `\"false\"`, no report. No synchronous answer (`onControl` returns `undefined`): the attribute is unchanged and no `zoomRefused` fires. The invariant asserted in both refusal directions is 'the attribute never equals the state the refused click requested'; the pre-fix handler writes the request before the call, so both refusal cases are red before the fix."
+          "description": "New suite case (c): tick close 100.02, then the covering bar with close 100.00 and high 100.04 (an earlier tick high was 100.05), then a tick at 100.03.",
+          "expected_result": "Close is 100.00 after the bar, 100.03 after the later tick, and the high remains the tick's 100.05 (the bar's narrower high does not cap it)."
         },
         {
-          "test_id": "P30-T1-05",
+          "test_id": "P31-T1-04",
           "linked_acceptance_criterion": [
-            "AC-D101.2"
+            "AC-D106.3"
           ],
-          "type": "integration",
-          "description": "`controls.test.js` cases (d)/(e): drive `page.lwApplyChannel(\"interaction\", {v: 1, ops: [...]})` through the real dispatcher with `{op: \"router_mode\", mode: \"ZOOMING\"}`, then `{op: \"reset_view\", mode: \"IDLE\"}`, then `{op: \"zoom\", step: 1}`, then a `router_mode` op carrying `refused: true, mode: \"ALARM_PLACING\"`, then replay the first mode op.",
-          "expected_result": "`#control-magnifier`'s `aria-pressed` becomes `\"true\"` for the ZOOMING mode and `\"false\"` for the IDLE `reset_view`; the bare `zoom` op makes `syncControlState` return `false` and changes nothing; the refused `router_mode` op leaves the attribute `\"false\"` \u2014 never the refused state; replaying the mode op changes nothing further."
+          "type": "unit",
+          "description": "New suite case (d): a tick opens a bucket, then two bars with distinct opens and volumes arrive.",
+          "expected_result": "The candle's open equals the first bar's open, its volume equals the two bars' sum, ticks contributed zero, and `open_from_tick` is False once a bar has set the open."
         },
         {
-          "test_id": "P30-T1-06",
+          "test_id": "P31-T1-05",
           "linked_acceptance_criterion": [
-            "AC-D101.3"
+            "AC-D106.4"
           ],
-          "type": "integration",
-          "description": "`tests/test_d101_control_cluster.py` join cases: a stdin node script defines `globalThis.document` (the same stub shape) **before** requiring `interaction.js`, reads `CONTROL_BUTTONS` and mounts them into a stub container (the `tests/test_lwc_router_mirror.py` `_NODE` + stdin-script pattern); an in-module `missing_ids(...)` helper then compares the mounted ids to `LV.CONTROL_IDS` and `[s.id for s in CONTROL_SPECS]` and each row's `intent`/`toggle`/`signal`; the negative case deletes one mounted button from the stub first.",
-          "expected_result": "Positive: mounted ids == page ids == `tuple(LV.CONTROL_IDS)` == `tuple(s.id for s in CONTROL_SPECS)` == `(\"zoom-out\", \"zoom-in\", \"magnifier\", \"reset\")`, and `intent`/`toggle`/`signal` agree across the three declarations. Negative: with one mounted button removed the same helper returns exactly that id as missing (the check is red, not vacuous) \u2014 and a bare node run without the `document` stub would mount nothing, which is why the stub is defined first."
+          "type": "unit",
+          "description": "New suite case (e): 30 ticks, then the covering bar, then a tick whose `trade_ts` is inside the just-closed span, then a tick at the span's end.",
+          "expected_result": "The bar lands (`bar_updated` fired with the bar's close, `_last_pushed_ts` == the bar's ts); the inside-span tick emits nothing and changes no field; the span-end tick applies."
         },
         {
-          "test_id": "P30-T1-07",
+          "test_id": "P31-T1-06",
           "linked_acceptance_criterion": [
-            "AC-D101.5"
+            "AC-D106.4",
+            "AC-D106.3"
           ],
           "type": "integration",
-          "description": "`tests/test_d101_control_cluster.py`: construct `LV.LwcChartView()` with no host and, per id, call `view._bridge.controlPressed(json.dumps({\"control\": id, \"value\": value}))`; then the refusal case after `view._router.enter_alarm_placing()`; then the hostile cases (`{\"control\": \"no-such-control\"}` and the non-JSON string `\"not json\"`); then an AST read of `ui/lwc_view.py`.",
-          "expected_result": "Each press appends the expected op to `view._interaction_log` (`{\"op\": \"zoom\", \"step\": -1}`, `{\"op\": \"zoom\", \"step\": 1}` with `refused: false`, a `router_mode` op, `{\"op\": \"reset_view\"}`), `interactionOpsEmitted` fires once, the router mode is `ZOOMING` after the magnifier and `IDLE` after reset; the refusal emits `zoom_refused` exactly once and its op carries `refused: true, mode: \"ALARM_PLACING\"`; neither hostile input raises, adds an op or emits a refusal; the AST shows `ui/lwc_view.py` imports `ui.chart_controls` and `_on_page_control_pressed` is a production caller of `handle_control` inside the module."
+          "description": "New suite case (e2), the period-boundary fixture in both arrival orders: a `12:00` `1 min` candle from bars whose last ts is `12:00:50` (volume V, high H, low L); order A moves the clock to `12:01:00`, delivers a tick (opening `12:01`), then the `12:00:55` bar (volume b, close c, wider high h'); order B delivers the same bar while `12:00` is open, then the rollover tick.",
+          "expected_result": "Both orders produce the same `12:00` row field for field: volume V + b, close c, high max(H, h'), low min(L, l'), ts `12:00:00`, row count unchanged; one `bar_updated` carried that row with `is_new == False`; the open `12:01` candle's volume is still 0."
         },
         {
-          "test_id": "P30-T1-09",
+          "test_id": "P31-T1-07",
           "linked_acceptance_criterion": [
-            "AC-D101.4"
+            "AC-D106.1"
           ],
           "type": "integration",
-          "description": "Run `node --test chart_assets/lwc/chart.test.js` (the shipped page glue incl. its keyboard cases), `node --test chart_assets/lwc/gestures.test.js chart_assets/lwc/follow_offset.test.js`, and `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_chart_mouse_router.py tests/test_lwc_page_wiring.py -m 'not webengine' -q`; assert `git diff --quiet 956f9f8 -- chart_assets/lwc/chart.test.js` exits 0.",
-          "expected_result": "Every suite passes with `chart.test.js` byte-identical to baseline `956f9f8` and `bindKeyboard`'s shipped behaviour untouched: the keyboard pan/zoom cases in `chart.test.js` and the router suite's key-path cases are green without any re-baseline, so the restored buttons are a second path beside the keyboard, not a replacement for it."
+          "description": "New suite case (e2)'s view leg plus (f): with a `LwcChartView` whose tail is the `12:01` row, call `update_live_bar` with the corrected `12:00` row; separately assert row identity after ticks and after the bar, and that a row the series does not hold is a no-op.",
+          "expected_result": "The envelope holds exactly one `set_bars` and one `set_volume` and zero `update_bar`; the `apply_ops_to_bars` fold yields the corrected `12:00` row with volume V + b and the widened high/low; `_plotted`'s length is unchanged; the partial marker still names `12:01`; no row exists at `ts + 5`; the absent row is a silent no-op."
         },
         {
-          "test_id": "P30-T1-08",
+          "test_id": "P31-T1-08",
           "linked_acceptance_criterion": [
-            "AC-P30-01-SCOPE"
+            "AC-D105.3"
           ],
-          "type": "integration",
-          "description": "Run `git diff --quiet 956f9f8 -- tests/test_lwc_router_mirror.py tests/test_lwc_page_wiring.py tests/test_lwc_bridge.py tests/test_chart_mouse_router.py tests/test_p11_replace.py tests/test_lwc_alarms.py tests/test_lwc_drawing_tool.py tests/test_lwc_e2e_data.py tests/test_d57_chevron.py chart_assets/lwc/chart.test.js`; record the worker's own edit list in the result; grep both new suites for `QWebEngineView`, `grab(` and `screenshot`; run `node --test chart_assets/lwc/`.",
-          "expected_result": "Every named path exits 0 (byte-identical to baseline `956f9f8`); the recorded edits are a subset of the nine allow-listed paths; neither new suite contains a render/screenshot assertion; `node --test chart_assets/lwc/` is green including the untouched `chart.test.js`, `gestures.test.js`, `follow_offset.test.js`, `tz_format.test.js` and `volume_scale.test.js` (P30-01 runs in parallel with P30-T2, so this check names only this task's files \u2014 the whole-phase diff is P30-T4's record)."
+          "type": "unit",
+          "description": "New suite case (g): alarms armed, spies on `evaluate_alarms` and `AlarmStore.mark_triggered`, a DB write spy, a set `_last_chart_price`; ticks with no bars, then the first bar.",
+          "expected_result": "While only ticks arrive: zero evaluations, `last_chart_price` unchanged, `stream_health.is_live` False, no insert/update. After the first bar the stream is live exactly as the bar path does today."
+        },
+        {
+          "test_id": "P31-T1-09",
+          "linked_acceptance_criterion": [
+            "AC-D108.1"
+          ],
+          "type": "unit",
+          "description": "New suite case (h): one session with `1 min` and `15 mins` aggregators; one tick on reqId 7, then one on 8.",
+          "expected_result": "The tick on 7 advances both forming rows; the tick on 8 advances neither (the session filters by its own `_tick_req_id`)."
+        },
+        {
+          "test_id": "P31-T1-10",
+          "linked_acceptance_criterion": [
+            "AC-D106.2"
+          ],
+          "type": "unit",
+          "description": "New suite case (e3): the boundary fixture in `heikin` mode; patch `_tick_candle_cols` and assert its call count.",
+          "expected_result": "The emitted `set_bars` payload's open/close for the completed row equal `chart_model.heikin_ashi(chart_model.candle_display_rows(final_plotted, cmap))` at that index; the forming row's values equal the same computation over the final series; `_tick_candle_cols` was called zero times."
+        },
+        {
+          "test_id": "P31-T1-11",
+          "linked_acceptance_criterion": [
+            "AC-D106.4"
+          ],
+          "type": "unit",
+          "description": "New suite case (i), journey 88's edges: a bar two buckets old; a bar older than the retained bucket; a bar for the open bucket followed by one for the closed bucket; a `1 week` adopted base under a tick and under a rollover; a prime-leg bar (`on_historical_bar` -> `push`) and a tick after it.",
+          "expected_result": "The two-buckets-old and older-than-retained bars change no row and emit nothing; the open-bucket bar clears `_closing` so the following closed-bucket bar is ignored; the adopted week base is mutated not replaced, and a rollover retains the closed state in `_closing` (only `adopt_period_base`/`drop_period_base` null it); the prime-leg bar sets `_last_bar_span_end` and a later tick applies while a `trade_ts` inside the primed span is applied only because no realtime bar owns it."
         }
       ],
       "expected_artifacts": [
-        "chart_assets/lwc/chart.html \u2014 `#controls` (role=toolbar) + its CSS; the script list and #chart box unchanged",
-        "chart_assets/lwc/interaction.js \u2014 `mountControls` idempotent per container with the three-branch latch rule; new exported `syncControlState(op)`; `CONTROL_BUTTONS`/`zoomBy`/`reportZoomRefused`/router mirror byte-identical",
-        "chart_assets/lwc/chart.js \u2014 `mountControlCluster()` called once from `init()` after `ensureChevronButton()`; `controlPressed(id, value)` applies the page's `zoom`/`fitAndFollow()` then reports and returns nothing; one guarded `syncControlState(op)` call in the interaction branch; no consumer for `zoom`/`reset_view`",
-        "ui/chart_controls.py \u2014 `ControlSpec` + `CONTROL_SPECS` (the one declaration); `ChartControls` untouched and still unconstructed",
-        "ui/lwc_bridge.py \u2014 `pageControlPressed = pyqtSignal(dict)` + `@pyqtSlot(str) controlPressed`; nothing else moved",
-        "ui/lwc_view.py \u2014 `CONTROL_IDS` derived from `CONTROL_SPECS`; `pageControlPressed` connected; `_on_page_control_pressed`; `handle_control`'s docstring names the production caller",
-        "chart_assets/lwc/interaction.controls.test.js \u2014 new DOM suite (mount, idempotence, both refused starting states, accepted, no-answer, container guard)",
-        "chart_assets/lwc/controls.test.js \u2014 new real-page-glue suite (mount order, one-turn viewport change, reset re-frames, mode-op latch, FI-P30-1 no-range case, fresh-document remount)",
-        "tests/test_d101_control_cluster.py \u2014 the four-way join + negative case, the bridge\u2192handle_control path per id, the TR-9 refusal once, the hostile ids, and the production-reference AST check",
-        "the recorded evidence: the named existing suites unchanged against 956f9f8 and the node suite green"
+        "`ibkr/realtime_bars.py` \u2014 new module constant `RT_BAR_SECONDS = 5`; `subscribe` passes it where the literal `5` is passed today (argument order, values and the wire call unchanged).",
+        "`data/bar_aggregator.py` \u2014 `__init__(..., bar_span_seconds: int = 5)` (new keyword last, defaulted, stored); `_AggState.open_from_tick: bool = False`; `_last_bar_span_end`, `_last_tick_ts`, `_closing: _AggState | None`; `push` becomes a three-way classify (merge / roll / complete-the-retained-closed-bucket) with `_closing` retained on every rollover from a bar or a tick and nulled only by `adopt_period_base`/`drop_period_base`; `push_tick(trade_ts, price) -> tuple[Bar | None, bool]` per the plan's rules (non-finite/<=0 refused, older-than-last-span and older-than-last-tick ignored, never opens an older bucket, never moves open/volume/period_start, mutates an adopted base).",
+        "`ui/ticker_session.py` \u2014 `_tick_req_id` + `tick_req_id` property + the S0 comment rule; `on_tick_price(req_id, price, trade_ts=None)`; `_emit_forming_bar(bar, is_new)` with the content-equality predicate; `_append_bar` becomes the `ts`-keyed upsert (`bisect_left(..., key=int(b.ts))`, replace in place, absent ts a no-op) that keeps the existing `floor_bar_budget` cap; `_stamp_partial` gains the completed-row carry branch while its open-candle body is byte-identical.",
+        "`ui/lwc_view.py` \u2014 `update_live_bar`'s older-`ts` guard now calls the new `_replace_row`, which replaces the row in `_bars` and calls the unchanged `set_series(self._mode, list(self._bars))`; the docstring's out-of-order sentence splits into stale-tick (ignored) and older-bar (republished). `update_last_bar`, `set_series` and `_tick_candle_cols` untouched.",
+        "`tests/test_d105_d106_tick_candle.py` \u2014 new suite, cases (a), (b), (c), (d), (e), (e2), (e3), (f), (g), (h), (i).",
+        "No existing suite edited; the exit-condition suites green against the recorded baseline commit with zero diff."
       ],
       "touches_files": [
-        "chart_assets/lwc/chart.html",
-        "chart_assets/lwc/interaction.js",
-        "chart_assets/lwc/chart.js",
-        "chart_assets/lwc/interaction.controls.test.js",
-        "chart_assets/lwc/controls.test.js",
-        "ui/chart_controls.py",
-        "ui/lwc_bridge.py",
+        "ibkr/realtime_bars.py",
+        "data/bar_aggregator.py",
+        "ui/ticker_session.py",
         "ui/lwc_view.py",
-        "tests/test_d101_control_cluster.py"
+        "tests/test_d105_d106_tick_candle.py"
       ],
       "doc_required": false,
       "inputs": [
-        "chart_assets/lwc/interaction.js's existing `CONTROL_BUTTONS`, `zoomBy`, `reportZoomRefused` (the page factory and the router-mirror vocabulary)",
-        "ui/chart_controls.ChartControls' four signals (`zoom_in`, `zoom_out`, `magnify_toggled`, `reset`) as the parity names",
-        "ui/lwc_view.handle_control's frozen signature and its three return shapes",
-        "the Q-20 page\u2192Python slot family in ui/lwc_bridge.py (`@pyqtSlot(str)` \u2192 `_payload` \u2192 `page*` signal)",
-        "the page's own `zoom(range, factor)` and `fitAndFollow()` \u2014 the keyboard path's functions"
+        "`BarAggregator.push`'s frozen signature and bar-only semantics (one row per bucket, `_last_pushed_ts` monotonic replay guard, merge/rollover)",
+        "`TickerSession`'s bar ingress (`on_realtime_bar`, `_append_bar`, `_stamp_partial`, `bar_updated`, `get_bars`) and the `_wall_now` seam wired to `MainWindow._now_ts`",
+        "`LwcChartView.set_series(mode, rows)` \u2014 the reload path `_replace_row` reuses unchanged",
+        "`chart_model.heikin_ashi` / `candle_display_rows` / `is_bar_plotted` as the display projection",
+        "`floor_bar_budget(timeframe, extended_hours)` (D42/S18)"
       ],
       "outputs": [
-        "a live `#controls` toolbar mounted exactly once per page load",
-        "`ui/chart_controls.CONTROL_SPECS` as the one declaration, with `ui/lwc_view.CONTROL_IDS` derived from it",
-        "`LwBridge.controlPressed` \u2192 `pageControlPressed` \u2192 `LwcChartView._on_page_control_pressed`",
-        "`LwInteraction.syncControlState(op)` driving the latch from the mode op",
-        "two new node suites and one new pytest suite (six suites total with P30-02..04), no existing suite edited"
+        "a forming row that moves on trade ticks and is superseded by its 5-second bar without a second observation of the span",
+        "a period-boundary bar that completes the just-closed row and reaches the view as a series republish",
+        "the two watermarks (`_last_bar_span_end`, `_last_tick_ts`) that keep the bar from being dropped and the stale tick from rewriting a closed span"
       ],
-      "status": "done",
       "size": "M",
+      "status": "done",
       "context": {
         "read_files": [
           {
-            "path": "chart_assets/lwc/interaction.js",
-            "lines": "175-350",
-            "why": "edit: CONTROL_BUTTONS (179-190) and `mountControls` (313-345) plus its export line; read-only: `zoomBy` and `reportZoomRefused` above"
+            "path": "ibkr/realtime_bars.py",
+            "lines": "18-52",
+            "why": "edit: name the `5` barSize at line 46 as `RT_BAR_SECONDS`; read-only: `subscribe`'s readiness -> pacing -> id -> send -> stamp order"
           },
           {
-            "path": "chart_assets/lwc/chart.js",
+            "path": "data/bar_aggregator.py",
             "lines": [
-              "605-660",
-              "770-890"
+              "1-60",
+              "105-267"
             ],
-            "why": "edit: the `interaction` branch of `applyChannel` (615-650) for the one `syncControlState` call, and `init()` (778-880) for `mountControlCluster`; read-only: the `reset_view` bookkeeping at 633 and the `ensureChevronButton`/`bindChannel` order"
+            "why": "edit: `TIMEFRAME_SECONDS`/`_AggState` (1-60), `_bucket_start` caller, constructor and period-base methods (120-210), `push` (211-254), `current_bar` (255-267); read-only: the ET/calendar anchoring in `_bucket_start`"
           },
           {
-            "path": "chart_assets/lwc/chart.html",
-            "lines": "8-62",
-            "why": "edit: add `#controls` beside `#goToLatest` (33-48) and its CSS; read-only: the vendored script list (10-23) and `#chart` (55)"
-          },
-          {
-            "path": "ui/chart_controls.py",
-            "lines": "1-50",
-            "why": "edit: add `ControlSpec` + `CONTROL_SPECS` above the class; read-only: `ChartControls`' four signals and stylesheet (do not construct or edit the widget)"
-          },
-          {
-            "path": "ui/lwc_bridge.py",
+            "path": "ui/ticker_session.py",
             "lines": [
-              "360-400",
-              "610-680"
+              "203-260",
+              "385-400",
+              "455-545",
+              "595-760"
             ],
-            "why": "edit: one `pageControlPressed` signal + `@pyqtSlot(str) controlPressed` beside the Q-20 family; read-only: `_payload`, `_channel_logs` init and `zoomRefused`"
+            "why": "edit: `__init__`'s data-plane members (203-260), the S0 comment (388-400), `_append_bar` (618-630) and `_stamp_partial` (711-737) plus the new tick ingress beside `on_realtime_bar` (699-760); read-only: `ensure_rt_subscribed`/`release_rt`/`detach_view`/`teardown` (455-545) are P31-02's"
           },
           {
             "path": "ui/lwc_view.py",
             "lines": [
-              "590-610",
-              "2005-2030",
-              "2855-2910",
-              "3090-3110"
+              "2560-2610",
+              "2650-2705",
+              "3670-3703"
             ],
-            "why": "edit: `CONTROL_IDS` (599), the page-slot connections (2010-2025) and `handle_control`'s docstring (2866-2908); read-only: `_on_page_zoom_refused` (3094) and every other slot"
+            "why": "edit: `update_live_bar`'s older-`ts` guard (2661-2664) and the new `_replace_row` beside it; read-only: `set_series` (2577) must be called unchanged, and `_tick_candle_cols` (3684) stays a last-row helper"
           },
           {
-            "path": "tests/test_lwc_router_mirror.py",
-            "lines": "380-460",
-            "why": "read-only: the `_NODE` + stdin-script pattern and the existing id/signal join the four-way join extends \u2014 this file must stay byte-identical"
+            "path": "tests/test_d67_forming_candle.py",
+            "lines": [
+              "120-175",
+              "250-300"
+            ],
+            "why": "read-only: the duck-typed `make_host()` + fake rt/sub/md managers and the session/view fixture shape the new suite mirrors"
           },
           {
-            "path": "chart_assets/lwc/chart.test.js",
-            "lines": "1-70",
-            "why": "read-only: the shipped page-glue harness with its one shared fake element \u2014 do not edit it (AR-P30-7); the new `controls.test.js` builds its own per-id stub"
+            "path": "tests/test_bar_aggregator.py",
+            "lines": "1-92",
+            "why": "read-only: direct-`BarAggregator` test conventions and bucket fixtures the new cases extend"
+          },
+          {
+            "path": "data/models.py",
+            "lines": "1-80",
+            "why": "read-only: the `Bar` fields (`ts`, `open`, `high`, `low`, `close`, `volume`, `partial`, `timeframe`) the new rows construct"
           }
         ],
         "contracts": [
           {
-            "ref": "ui/lwc_view.py:handle_control",
+            "ref": "data/bar_aggregator.py:push",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_view.py:_publish_interaction_op",
+            "ref": "data/bar_aggregator.py:current_bar",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_bridge.py:send_channel",
+            "ref": "data/bar_aggregator.py:adopt_period_base",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_bridge.py:_payload",
+            "ref": "data/bar_aggregator.py:drop_period_base",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_bridge.py:_replay_channels",
+            "ref": "ui/ticker_session.py:on_realtime_bar",
             "status": "existing"
           },
           {
-            "ref": "ui/chart_mouse_router.py:enter_zoom",
+            "ref": "ui/ticker_session.py:_append_bar",
             "status": "existing"
           },
           {
-            "ref": "ui/chart_mouse_router.py:enter_alarm_placing",
+            "ref": "ui/ticker_session.py:_stamp_partial",
             "status": "existing"
           },
           {
-            "ref": "chart_assets/lwc/interaction.js:CONTROL_BUTTONS",
+            "ref": "ui/ticker_session.py:bar_updated",
             "status": "existing"
           },
           {
-            "ref": "chart_assets/lwc/interaction.js:function zoomBy",
+            "ref": "ui/ticker_session.py:get_bars",
             "status": "existing"
           },
           {
-            "ref": "chart_assets/lwc/interaction.js:function reportZoomRefused",
+            "ref": "ui/lwc_view.py:set_series",
             "status": "existing"
           },
           {
-            "ref": "chart_assets/lwc/chart.js:function zoom(",
-            "status": "existing"
-          },
-          {
-            "ref": "chart_assets/lwc/chart.js:function fitAndFollow()",
+            "ref": "ui/lwc_view.py:update_live_bar",
             "status": "existing"
           },
           {
             "status": "new",
-            "module": "ui/chart_controls.py",
-            "signature": "class ControlSpec(NamedTuple):\n    \"\"\"One in-page control: its DOM id, ChartControls' signal, the page's intent.\"\"\"\n    id: str\n    signal: str\n    intent: str\n    toggle: bool\n\nCONTROL_SPECS = (\n    ControlSpec(\"zoom-out\", \"zoom_out\", \"zoom_out\", False),\n    ControlSpec(\"zoom-in\", \"zoom_in\", \"zoom_in\", False),\n    ControlSpec(\"magnifier\", \"magnify_toggled\", \"magnify_toggle\", True),\n    ControlSpec(\"reset\", \"reset\", \"reset\", False),\n)  # the ONE declaration; module docstring gains the sentence naming it the single source"
+            "signature": "RT_BAR_SECONDS = 5",
+            "module": "ibkr/realtime_bars.py"
           },
           {
             "status": "new",
-            "module": "ui/lwc_view.py",
-            "signature": "from ui.chart_controls import CONTROL_SPECS\nCONTROL_IDS = tuple(spec.id for spec in CONTROL_SPECS)  # same four ids, same order; the hand-kept literal is DELETED"
+            "signature": "def __init__(self, symbol, timeframe, on_bar_update=None, bar_span_seconds: int = 5):",
+            "module": "data/bar_aggregator.py"
           },
           {
             "status": "new",
-            "module": "ui/lwc_bridge.py",
-            "signature": "pageControlPressed = pyqtSignal(dict)\n\n@pyqtSlot(str)\ndef controlPressed(self, payload: str = \"\") -> None:\n    self.pageControlPressed.emit(self._payload(payload))  # nothing is returned to the page"
+            "signature": "def push_tick(self, trade_ts: int, price: float) -> tuple[Bar | None, bool]:",
+            "module": "data/bar_aggregator.py"
           },
           {
             "status": "new",
-            "module": "ui/lwc_view.py",
-            "signature": "def _on_page_control_pressed(self, payload: dict) -> None:\n    data = payload if isinstance(payload, dict) else {}\n    control = str(data.get(\"control\") or \"\")\n    if control not in CONTROL_IDS:\n        return               # a stale page must never raise across the bridge\n    result = self.handle_control(control, data.get(\"value\"))\n    if result.get(\"refused\"):\n        self.zoom_refused.emit()   # exactly once; the page cannot see the answer"
+            "signature": "def on_tick_price(self, req_id: int, price: float, trade_ts: int | None = None) -> None:",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "chart_assets/lwc/chart.js",
-            "signature": "function controlPressed(controlId, value) {\n  if (chart) {\n    if (controlId === \"zoom-in\" || controlId === \"zoom-out\") {\n      var range = chart.timeScale().getVisibleLogicalRange();\n      if (range) zoom(range, controlId === \"zoom-in\" ? 0.8 : 1.25);\n    } else if (controlId === \"reset\") {\n      fitAndFollow();\n    }\n  }\n  var target = pageBridgeTarget();   // lazy window.lwBridge lookup (the reportKey pattern)\n  if (target && typeof target.controlPressed === \"function\") {\n    target.controlPressed(JSON.stringify({ control: String(controlId), value: value }));\n  }\n  return undefined;                  // the production shape the latch rule depends on\n}\n\nfunction mountControlCluster() {\n  var container = document.getElementById(\"controls\");\n  var li = moduleHandle(\"LwInteraction\");\n  if (!container || !li || typeof li.mountControls !== \"function\") return [];\n  return li.mountControls(container, controlPressed);\n}"
+            "signature": "def _emit_forming_bar(self, bar, is_new: bool) -> None:",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "chart_assets/lwc/interaction.js",
-            "signature": "// click handler: no optimistic write. Three branches on the result:\n//   refused (TR-9)          -> restore the pre-click value: btn.setAttribute(\"aria-pressed\", value ? \"false\" : \"true\")\n//   synchronous result.mode -> btn.setAttribute(\"aria-pressed\", result.mode === \"ZOOMING\" ? \"true\" : \"false\")\n//   no synchronous answer   -> leave the attribute; the router_mode op drives it via syncControlState\n// plus `if (container.__lwControls) return container.__lwControls;` / `container.__lwControls = made;`\n// guard extension: if (!container || typeof container.appendChild !== \"function\" || typeof document === \"undefined\") return [];"
-          },
-          {
-            "status": "new",
-            "module": "chart_assets/lwc/interaction.js",
-            "signature": "function syncControlState(op) {\n  if (!op || (op.op !== \"router_mode\" && op.op !== \"reset_view\") || typeof op.mode !== \"string\") return false;\n  // when document exists: getElementById(\"control-magnifier\").setAttribute(\"aria-pressed\", op.mode === \"ZOOMING\" ? \"true\" : \"false\")\n  // return true; false when nothing is mounted. A `zoom` op carries no mode and changes nothing.\n}"
-          },
-          {
-            "status": "new",
-            "module": "chart_assets/lwc/chart.js",
-            "signature": "// in applyChannel's `interaction` branch, after the mode/tool bookkeeping and BEFORE gestures.applyRouterOp(op):\nvar li2 = moduleHandle(\"LwInteraction\");\nif (li2 && typeof li2.syncControlState === \"function\") li2.syncControlState(op);\n// NO consumer is added for `zoom` / `reset_view`: the viewport change happens at the click, and\n// _replay_channels replays the whole interaction log on every page-ready transition \u2014 a replayed\n// viewport STEP would re-apply. A log replays state, never increments (P29/DG134, AR-P30-1)."
+            "signature": "def _replace_row(self, bar) -> None:",
+            "module": "ui/lwc_view.py"
           }
         ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#P30-01",
+        "architecture_ref": "docs/architecture.md#Phase P31",
+        "plan_ref": "docs/plan.md#Phase P31",
         "requirement_ids": [
-          "AC-D101.1",
-          "AC-D101.2",
-          "AC-D101.3",
-          "AC-D101.4",
-          "AC-D101.5",
-          "Journey 82",
-          "A246",
-          "A247",
-          "A250",
-          "R186",
-          "R191",
-          "DG128"
+          "D105",
+          "D106",
+          "D108",
+          "R192",
+          "R195",
+          "R196",
+          "R198",
+          "R199"
         ],
-        "test_command": "node --test chart_assets/lwc/ && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d101_control_cluster.py tests/test_lwc_router_mirror.py tests/test_lwc_page_wiring.py tests/test_lwc_bridge.py tests/test_chart_mouse_router.py tests/test_p11_replace.py tests/test_lwc_alarms.py tests/test_lwc_drawing_tool.py tests/test_lwc_e2e_data.py tests/test_d57_chevron.py -m 'not webengine' -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d105_d106_tick_candle.py tests/test_bar_aggregator.py tests/test_d67_forming_candle.py tests/test_d27_aggregator_priming.py tests/test_p7_w1_coalesce.py tests/test_d28_2_sessions.py tests/test_p13_hold_fix.py tests/test_lwc_alarms.py tests/test_lwc_time_parity.py tests/test_d60_follow_offset.py tests/test_lwc_popouts.py tests/test_d57_chevron.py -q",
         "memory_refs": [
-          "offscreen"
+          "offscreen",
+          "lwc"
         ],
         "needs_graphify": false,
         "size": "M"
       },
-      "generation": 2
+      "generation": 1
     },
     {
-      "id": "P30-T2",
-      "title": "P30-02 \u2014 D102 + D103: a popup dismissed by its owner, a selection restored by identity",
-      "description": "Collapsing the watchlist dismisses its floating search-results popup, and a drawing-group checkbox toggle no longer wipes the drawing selection. `_apply_collapsed_visual` calls `clear_search_results()` on collapse (so every collapse path is covered: the header toggle, the collapsed bar, `toggle_collapsed`, `set_collapsed`), `show_search_results` clears and returns while collapsed so an in-flight result cannot resurrect the popup, and `DrawingGroupsDialog.reload` captures the selected drawing ids before rebuilding and re-selects the surviving ids by `UserRole` id \u2014 never by row index. The new suite proves the popup case can fail before it proves it passes (AR-P30-11) and asserts the restored selection is the set of surviving ids.",
-      "agent": "build_worker",
-      "task_type": "build",
-      "dependencies": [],
-      "acceptance_criteria": [
-        {
-          "id": "AC-D102.1",
-          "criterion": "Given visible search results, When the watchlist collapses, Then the popup is hidden and its items are cleared. (Measurable: `isVisible()` false + list count zero.)"
-        },
-        {
-          "id": "AC-D102.2",
-          "criterion": "Given a query in flight, When the panel collapses and the results arrive afterwards, Then the popup does not become visible. (Measurable: collapse \u2192 deliver results \u2192 visibility assertion.)"
-        },
-        {
-          "id": "AC-D103.1",
-          "criterion": "Given two selected drawings, When a group's `visible` (or `locked`) checkbox is toggled, Then the same drawing ids remain selected and the subsequent action receives them. (Measurable: selected-id list before/after + the action's received ids.)"
-        },
-        {
-          "id": "AC-D103.2",
-          "criterion": "Given a reload that reorders or shrinks the list, Then the restored selection contains exactly the surviving ids and nothing else. (Measurable: a fixture where a drawing is removed between selection and restore.)"
-        },
-        {
-          "id": "AC-P30-02-SCOPE",
-          "criterion": "Given the working tree after this task, Then the only paths created or modified are `ui/watchlist_panel.py`, `ui/drawing_groups_dialog.py` and `tests/test_d102_d103_surface_state.py`; `tests/test_d39_burst_search.py`, `tests/test_watchlist_collapsed_bar_d44.py`, `tests/test_dock_widths_collapsed_d44.py`, `tests/test_p9_group_dialog.py`, `tests/test_p9_group_payload.py`, `tests/test_p9_active_group.py`, `tests/test_p10_groups_dialog_lock.py` and `tests/test_drawing_store.py` are byte-identical to baseline `956f9f8` and green; no cancellation, debounce, service, settings key, extra widget or persistence change is made."
-        }
-      ],
-      "tests": [
-        {
-          "test_id": "P30-T2-01",
-          "linked_acceptance_criterion": [
-            "AC-D102.1"
-          ],
-          "type": "unit",
-          "description": "`tests/test_d102_d103_surface_state.py::TestWatchlistPopupDismissal` case (a), parametrized over the three collapse entry points (`set_collapsed(True)`, `_on_header_toggled(False)`, `toggle_collapsed()`): a `WatchlistPanel` built offscreen, `show_search_results([_desc(...), ...])`, then the collapse.",
-          "expected_result": "For each entry point the popup is hidden (`panel._search_popup.isHidden() is True`, and `isVisible() is False` where the offscreen platform reports visibility for a `Qt.Popup`) and `panel._search_list.count() == 0`. The case is first run against the un-fixed handler with the survivor recorded in the result (AR-P30-11); if the platform reports the popup as not-visible even when shown, the assertion falls back to `isHidden()` plus the list count, which distinguishes the two states regardless."
-        },
-        {
-          "test_id": "P30-T2-02",
-          "linked_acceptance_criterion": [
-            "AC-D102.1"
-          ],
-          "type": "unit",
-          "description": "Case (b): collapse (with results visible), then expand again.",
-          "expected_result": "After re-expansion the popup is still hidden and its list still empty \u2014 expanding does not resurrect a dismissed result."
-        },
-        {
-          "test_id": "P30-T2-03",
-          "linked_acceptance_criterion": [
-            "AC-D102.2"
-          ],
-          "type": "unit",
-          "description": "Case (c): a query is in flight (a pending result delivery is modelled by calling `show_search_results([...])` after the collapse), then a *new* query while expanded calls `show_search_results([...])` again.",
-          "expected_result": "The post-collapse delivery leaves the popup hidden and the list empty (no resurrection); the later query while expanded shows the popup and populates the list \u2014 the guard is a display decision, not a permanent mute, and the service/debounce are never touched."
-        },
-        {
-          "test_id": "P30-T2-04",
-          "linked_acceptance_criterion": [
-            "AC-D103.1"
-          ],
-          "type": "integration",
-          "description": "`TestDrawingSelectionRestore` case (e), on the shared temp DB from `conftest.py`: one group and three drawings, two selected in `drawings_list`; toggle the group's `visible` checkbox through `_on_group_item_changed(visible_item)`; then invoke the Assign action with `DrawingStore.assign_groups` monkeypatched to record its arguments.",
-          "expected_result": "`_selected_drawing_ids()` before and after the toggle are identical ids in the same order, and the recorded `assign_groups` call receives exactly those two ids. On the un-fixed `reload()` the same sequence yields an empty selection, so the case is red before the fix."
-        },
-        {
-          "test_id": "P30-T2-05",
-          "linked_acceptance_criterion": [
-            "AC-D103.1"
-          ],
-          "type": "unit",
-          "description": "Case (f)/(i): the same toggle driven through the `locked` column, and a separate run that selects group row 0 before a toggle.",
-          "expected_result": "The `locked` toggle preserves the drawing ids exactly as `visible` does; selecting a group row before the toggle leaves the drawings selection unchanged \u2014 the groups table's own row selection is a different table and is deliberately not restored."
-        },
-        {
-          "test_id": "P30-T2-06",
-          "linked_acceptance_criterion": [
-            "AC-D103.2"
-          ],
-          "type": "integration",
-          "description": "Cases (g)/(h): (g) two drawings selected, one of them deleted from the store between selection and `reload()`, then reload; (h) a fixture where `drawings_for_symbol` returns the rows in the opposite order, then reload.",
-          "expected_result": "(g) the restored selection is exactly the surviving id and nothing else (the vanished id is skipped, not re-selected by position); (h) the restored ids are the same *set* as before the reorder \u2014 identity, not index \u2014 and `drawings_list` order follows the fixture without changing the selection set."
-        },
-        {
-          "test_id": "P30-T2-07",
-          "linked_acceptance_criterion": [
-            "AC-P30-02-SCOPE"
-          ],
-          "type": "integration",
-          "description": "Run `git diff --quiet 956f9f8 -- tests/test_d39_burst_search.py tests/test_watchlist_collapsed_bar_d44.py tests/test_dock_widths_collapsed_d44.py tests/test_p9_group_dialog.py tests/test_p9_group_payload.py tests/test_p9_active_group.py tests/test_p10_groups_dialog_lock.py tests/test_drawing_store.py`, and the same eight suites green.",
-          "expected_result": "Every named path exits 0 (byte-identical to baseline `956f9f8`) and all eight suites pass unchanged; the task's edits are exactly the two production files plus the new suite (this task runs in parallel with P30-T1, so it asserts only its own footprint; the whole-phase diff is P30-T4's record)."
-        }
-      ],
-      "expected_artifacts": [
-        "ui/watchlist_panel.py \u2014 `_apply_collapsed_visual` clears the search results when collapsing; `show_search_results` clears and returns while collapsed; both docstrings state the rule; every other search method untouched",
-        "ui/drawing_groups_dialog.py \u2014 `reload()` captures the selected drawing ids before the rebuild and re-selects the surviving ids by `UserRole` id; `_on_group_item_changed`, `_commit` and every action unchanged",
-        "tests/test_d102_d103_surface_state.py \u2014 two independent classes (popup dismissal with its prove-it-can-fail record; selection restore by identity incl. shrink/reorder/group-row independence)",
-        "the recorded pre-fix survivor line for the popup case (AR-P30-11)"
-      ],
-      "touches_files": [
-        "ui/watchlist_panel.py",
-        "ui/drawing_groups_dialog.py",
-        "tests/test_d102_d103_surface_state.py"
-      ],
-      "doc_required": false,
-      "inputs": [
-        "`WatchlistPanel._collapsed`, `_search_popup` (a top-level `Qt.Popup`), `_search_list`, `clear_search_results`, every collapse entry point",
-        "`DrawingGroupsDialog.reload`'s rebuild, `_selected_drawing_ids`, and the `UserRole` drawing id each item carries",
-        "`data.drawing_store.update_group`'s P29 accepted set \u2014 unchanged and not re-validated here"
-      ],
-      "outputs": [
-        "a popup that disappears with the panel that owns it, on every collapse path",
-        "a drawing selection that survives `reload()` by id, including a shrink or a reorder",
-        "a new suite that proves both, with no service, debounce or persistence change"
-      ],
-      "status": "done",
-      "size": "S",
-      "context": {
-        "read_files": [
-          {
-            "path": "ui/watchlist_panel.py",
-            "lines": [
-              "460-500",
-              "540-640",
-              "680-740"
-            ],
-            "why": "edit: `_apply_collapsed_visual` (590-610) and `show_search_results` (698-726); read-only: the popup/list creation (475-492), `set_collapsed` (628), `clear_search_results` (728) and the header/collapsed-bar paths"
-          },
-          {
-            "path": "ui/drawing_groups_dialog.py",
-            "lines": "85-175",
-            "why": "edit: `reload` (95-160) captures the selection and re-selects by id; read-only: `_selected_drawing_ids` (162) and the list construction"
-          },
-          {
-            "path": "ui/drawing_groups_dialog.py",
-            "lines": "255-290",
-            "why": "read-only: `_on_group_item_changed` (267) \u2014 it applies the field then calls `reload()`; do not change it"
-          },
-          {
-            "path": "tests/test_d39_burst_search.py",
-            "lines": "1-80",
-            "why": "read-only: the `_desc(symbol)` helpers and the offscreen panel fixture shape the new suite follows; this file must stay green unchanged"
-          },
-          {
-            "path": "tests/conftest.py",
-            "lines": "96-140",
-            "why": "read-only: the shared temp-DB isolation and the tables cleaned after each test"
-          },
-          {
-            "path": "tests/test_p9_group_dialog.py",
-            "lines": "1-90",
-            "why": "read-only: group/drawing fixtures and the `DrawingStore` monkeypatch convention"
-          },
-          {
-            "path": "data/drawing_store.py",
-            "lines": "55-100",
-            "why": "read-only: `update_group`'s accepted set (P29) and `groups_for_symbol` \u2014 called, never edited"
-          }
-        ],
-        "contracts": [
-          {
-            "ref": "ui/watchlist_panel.py:set_collapsed",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:toggle_collapsed",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:is_collapsed",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:clear_search_results",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:show_search_results",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:set_search_enabled",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/drawing_groups_dialog.py:reload",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/drawing_groups_dialog.py:_selected_drawing_ids",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/drawing_groups_dialog.py:_selected_group_ids",
-            "status": "existing"
-          },
-          {
-            "ref": "data/drawing_store.py:update_group",
-            "status": "existing"
-          },
-          {
-            "status": "new",
-            "module": "ui/watchlist_panel.py",
-            "signature": "# in _apply_collapsed_visual, after the four setVisible calls:\nif collapsed:\n    self.clear_search_results()\n\n# first statement of show_search_results:\nif self._collapsed:\n    self.clear_search_results()\n    return\n# (the display decision is this widget's, not the search service's \u2014 A248)"
-          },
-          {
-            "status": "new",
-            "module": "ui/drawing_groups_dialog.py",
-            "signature": "selected = set(self._selected_drawing_ids())   # BEFORE the groups table rebuild\n...\nself.drawings_list.clear()\nfor drawing in drawings:\n    item = ...\n    item.setData(Qt.ItemDataRole.UserRole, drawing.id)\n    self.drawings_list.addItem(item)\n    if drawing.id in selected:\n        item.setSelected(True)   # by id, never by row; a vanished id is simply absent"
-          }
-        ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#P30-02",
-        "requirement_ids": [
-          "AC-D102.1",
-          "AC-D102.2",
-          "AC-D103.1",
-          "AC-D103.2",
-          "Journey 83",
-          "Journey 84",
-          "A248",
-          "A249",
-          "R188",
-          "R189"
-        ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d102_d103_surface_state.py tests/test_d39_burst_search.py tests/test_watchlist_collapsed_bar_d44.py tests/test_dock_widths_collapsed_d44.py tests/test_p9_group_dialog.py tests/test_p9_group_payload.py tests/test_p9_active_group.py tests/test_p10_groups_dialog_lock.py tests/test_drawing_store.py -q",
-        "memory_refs": [
-          "offscreen"
-        ],
-        "needs_graphify": false,
-        "size": "S"
-      }
-    },
-    {
-      "id": "P30-T3",
-      "title": "P30-03 \u2014 D104: words that match the shipped engine, and a release that matches its words",
-      "description": "Make the docstrings describe the shipped engine and make `release_resources` clear what its docstring promises. Seven wording sites are 'words wrong, code right' \u2014 `ui/main_window._eastern_offset` and `build_main_chart_view`, `ui/popout_window`'s module docstring, `BAR_BYTES`, `popout_view` and `view_memory_estimate`, plus `services/chart_model.heikin_ashi`'s 'keeps its identical local copy until P6-13' \u2014 and each is rewritten (or, for `services/chart_model.py:273`, replaced by a past-tense sentence) with no code change; the dead re-host branch stays. `LwcChartView.release_resources` is the reverse \u2014 **the docstring is the contract** \u2014 so it clears `bridge._channel_logs` per channel and `bridge._channel_queue`, keeps its promise list and names the `memory_bytes` residual (AR-P30-6); `memory_bytes` itself is untouched. The new sweep asserts the twenty-hit / twelve-file enumeration two-classed by (path, distinctive fragment), a positive assertion for every retired claim, and the release bucket by bucket.",
+      "id": "P31-T2",
+      "title": "P31-02 \u2014 D107/D109: one budgeted tick line per symbol, acquired after the bar line, released only by its own holders",
+      "description": "Give each `TickerSession` an optional `S0_TICKS` line whose lifecycle is one derived predicate: `_sync_tick_line()` = `bool(_views) and _rt_holders > 0`, called at the end of `ensure_rt_subscribed`, `release_rt`, `detach_view` and from `teardown`. `_subscribe_tick` acquires after the bar line through the unchanged `_guard_md_lines` (tick line refused first at the cap, refusal never remembered) and can never raise \u2014 `PacingExceeded` defers exactly one retry, `IBKRNotReady`/`ValueError` return, any other exception warns and returns. `MainWindow` gains the `_LAST_TRADE_TICK_TYPE = 4` filter, the tick-only `_tick_req_to_session` routing map, the third `tick_price` consumer, the tick term in `_md_line_count`, the `S0_TICKS` retire resolver and a debug-only `_on_error` branch so a dead tick line is never a chart error.",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [
-        "P30-T1"
+        "P31-T1"
       ],
       "acceptance_criteria": [
         {
-          "id": "AC-D104.1",
-          "criterion": "Given the codebase, Then no module states that pyqtgraph is present, default or selectable; historical descriptions are marked as history. (Measurable: a grep over production modules for the retired claims with a reviewed allow-list for marked-historical text.)"
+          "id": "AC-D107.1",
+          "criterion": "Given main + two same-symbol pop-outs on two timeframes + one reload, Then exactly one tick `reqMktData` line and one tick reqId exist for the symbol (one `entries_of_type(S0_TICKS)` entry, one `_tick_req_to_session` entry); two symbols produce two and two; a tick routed on one reqId never reaches the other session; no window opens a second tick line. (Measurable: fake-client call log + registry entries + routing map.)"
         },
         {
-          "id": "AC-D104.2",
-          "criterion": "Given `release_resources`, Then its docstring lists exactly the state it clears, and every listed item is asserted cleared after a call. (Measurable: one assertion per listed attribute/bucket, plus the channel-log decision recorded.)"
+          "id": "AC-D107.2",
+          "criterion": "Given the projected line count, Then `_md_line_count` includes every tick line; at 90\u201399 the existing warning names the symbol and the subscription proceeds; at 100+ the tick line is refused, one message names the symbol and the count, `_md_line_count` is unchanged by the refusal, and the bar line is still subscribed. (Measurable: count output + message-once spy + per-line subscribe assertions.)"
         },
         {
-          "id": "AC-P30-03-SCOPE",
-          "criterion": "Given the working tree after this task, Then the only paths created or modified are `ui/main_window.py` (docstrings/comments only), `ui/popout_window.py` (docstrings/comments only), `services/chart_model.py` (one docstring sentence), `ui/lwc_view.py` (`release_resources` body + docstring) and `tests/test_d104_stale_claims.py`; `tests/test_lwc_popouts.py`, `tests/test_d24_popouts.py`, `tests/test_d85_d91_popout_ownership.py`, `tests/test_lwc_drawings.py`, `tests/test_lwc_alarms.py`, `tests/test_lwc_time_parity.py` and `tests/test_d28_2_load_chart_button.py` are byte-identical to baseline `956f9f8` and green; no pyqtgraph code, import or dead-branch deletion is introduced or restored, and no function, signature or import in `services/chart_model.py` changes."
+          "id": "AC-D107.3",
+          "criterion": "Given a refused tick line, Then the chart still advances at the 5-second cadence, no error dialog or error state is produced, the message appears once, and the `reqMktData` call count stays flat until the next acquisition trigger; after a line frees, the next load/attach subscribes the tick line. A `PacingExceeded` schedules exactly one retry; any other exception from `req_mkt_data` is logged once and never escapes `ensure_rt_subscribed`, `release_rt`, `detach_view` or the retry path. (Measurable: bar advance + message/request counters + a hostile-client fixture.)"
+        },
+        {
+          "id": "AC-D109.1",
+          "criterion": "Given main + pop-out (holders 2), When the pop-out closes, Then holders is 1, the tick reqId is unchanged, no subscribe/cancel occurs and the main chart still advances on ticks; When the last holder releases, Then the tick and bar lines are cancelled exactly once each; a double release never goes below zero. A session with no view holds no tick line even while monitored, and its release cancels nothing. (Measurable: holder/id counters + fake-client cancel log.)"
+        },
+        {
+          "id": "AC-D109.2",
+          "criterion": "Given a pop-out attach that raises after acquiring its hold, Then the holder count returns to its pre-attach value and the main chart's tick line, reqId and routing entry are untouched; Given an attach that raises before acquiring, Then nothing is released. (Measurable: recorded acquisition state + holder count before/after.)"
         }
       ],
       "tests": [
         {
-          "test_id": "P30-T3-01",
+          "test_id": "P31-T2-01",
           "linked_acceptance_criterion": [
-            "AC-D104.1"
+            "AC-D107.1"
           ],
           "type": "integration",
-          "description": "`tests/test_d104_stale_claims.py` case (a): walk every module under `ui/`, `services/`, `data/` and `ibkr/` with an AST-free line scan, collect each line matching `pyqtgraph` case-insensitively, key each hit by `(relative path, distinctive fragment)` and compare with the allow-list; then the positive assertions.",
-          "expected_result": "Twenty hits in twelve files on the delivered tree: every hit is in one of the two allow-listed classes (8 negative assertions + 4 marked-history rows), and exactly twelve allow-listed hits remain (a count assertion). Positive: no line in `ui/main_window.py` or `ui/popout_window.py` matches `pyqtgraph` at all (the seven hits disappear); no line anywhere matches `keeps its identical local copy until P6-13`; none matches `stays present and default` or `keeps pyqtgraph`. A hit outside the allow-list, or a surviving retired claim, is a failure \u2014 never a runner-up."
+          "description": "New suite case (a): a real `MainWindow` (`tests/test_d24_popouts.py` construction) with a recording `req_mkt_data`/`cancel_mkt_data`; one symbol, main chart + two pop-outs on two timeframes + one `prepare_load` reload.",
+          "expected_result": "Exactly one `reqMktData` for that symbol, one `entries_of_type(S0_TICKS)` entry and one `_tick_req_to_session` entry; a second symbol raises the totals to two and two; a tick delivered on one reqId moves only its own session."
         },
         {
-          "test_id": "P30-T3-02",
+          "test_id": "P31-T2-02",
           "linked_acceptance_criterion": [
-            "AC-D104.1"
+            "AC-D107.2"
+          ],
+          "type": "integration",
+          "description": "New suite case (b): force the projection to 95, then to 100 (monkeypatch `_md_line_count` or widen the option legs), loading one chart.",
+          "expected_result": "At 95 the tick line subscribes and one status message names the symbol; at 100 the tick line is refused, one message names the symbol and the count, `_md_line_count` is unchanged, and `session.rt_req_id is not None` (the bar line subscribed)."
+        },
+        {
+          "test_id": "P31-T2-03",
+          "linked_acceptance_criterion": [
+            "AC-D107.3"
+          ],
+          "type": "integration",
+          "description": "New suite case (c): with the tick line refused, deliver 200 ticks and five seconds of fake time, then a bar, then free a line and reload.",
+          "expected_result": "Zero `reqMktData` calls across the ticks and the fake time, exactly one message; the bar still advances the chart; after a line frees, the reload subscribes the tick line with no second message for that episode."
+        },
+        {
+          "test_id": "P31-T2-04",
+          "linked_acceptance_criterion": [
+            "AC-D107.3"
           ],
           "type": "unit",
-          "description": "Case (c): read `ui/chart_view.py` and assert the removal record is unchanged in substance.",
-          "expected_result": "The `P6-13` / `Phase 11 removed the pyqtgraph engine` sentence and the `gate_P6_T13.md` reference are both present, and `create_chart_view`'s LWC-only body is untouched \u2014 the rewrite did not sanitise history."
+          "description": "New suite case (d): `PacingExceeded(0.4)` on the first tick `req_mkt_data`, with `QTimer.singleShot` patched.",
+          "expected_result": "No line, `_tick_retry_pending` set, exactly one `singleShot` with a delay >= 250 ms, the retry subscribes once, and a second `_sync_tick_line` in the same turn schedules nothing."
         },
         {
-          "test_id": "P30-T3-03",
+          "test_id": "P31-T2-05",
           "linked_acceptance_criterion": [
-            "AC-D104.2"
+            "AC-D107.3"
           ],
           "type": "integration",
-          "description": "Case (b): construct `LwcChartView()` with no host, push a few ops through `send_channel` on each of the five channels (`studies`, `interaction`, `alarms`, `drawings`, `overlays`) so their logs are non-empty, call `release_resources()`, then call it a second time.",
-          "expected_result": "Item by item against the docstring's list: `_bars`, `_plotted`, `_logical`, `_study_overlays`, `_study_log`, `_study_envelopes`, `_interaction_log`, `_interaction_envelopes`, `_alarm_log`, `_alarm_envelopes`, `_drawing_items`, `_drawing_log`, `_drawing_envelopes`, `_overlay_log`, `_overlay_envelopes` are all empty, the bridge's `_op_log`/`_queued`/`_outbox`/`_live_buf` are empty, `all(not bucket for bucket in bridge._channel_logs.values())` is true and `bridge._channel_queue == []`; the second call changes nothing; `view.memory_bytes()[\"total_bytes\"] == 0`. Before the fix the channel-log assertion is red (the logs keep their ops)."
+          "description": "New suite case (d2): `req_mkt_data` raising a bare `RuntimeError` (the shape `reqMktData`'s re-raise produces) during `ensure_rt_subscribed`, and again during a `detach_view`-triggered sync.",
+          "expected_result": "Both calls return normally; the bar line is subscribed with its hold at 1, `_tick_req_id` is None, exactly one warning is logged, and a later `release_rt` cancels the bar line exactly once."
         },
         {
-          "test_id": "P30-T3-04",
+          "test_id": "P31-T2-06",
           "linked_acceptance_criterion": [
-            "AC-P30-03-SCOPE"
+            "AC-D109.1"
           ],
           "type": "integration",
-          "description": "Run `git diff --quiet 956f9f8 -- tests/test_lwc_popouts.py tests/test_d24_popouts.py tests/test_d85_d91_popout_ownership.py tests/test_lwc_drawings.py tests/test_lwc_alarms.py tests/test_lwc_time_parity.py tests/test_d28_2_load_chart_button.py`, and those seven suites green.",
-          "expected_result": "Every named path exits 0 (byte-identical to baseline `956f9f8`) and all seven suites pass unchanged, including `ui/lwc_view.py`'s `_uses_pyqtgraph` scans; the task's edits are exactly the five allow-listed paths."
+          "description": "New suite case (e): main + pop-out (holders 2); close the pop-out, deliver a tick, then release the last holder and release again.",
+          "expected_result": "After the close: holders 1, same `tick_req_id`, zero `reqMktData`/`cancelMktData` calls, a tick still moves the main chart. The last release cancels `cancelRealTimeBars` once and `cancelMktData` once; the double release leaves the holder count at 0, not -1, and cancels nothing further."
+        },
+        {
+          "test_id": "P31-T2-07",
+          "linked_acceptance_criterion": [
+            "AC-D109.2"
+          ],
+          "type": "integration",
+          "description": "New suite case (f): a pop-out attach that raises after acquiring its hold; a second attach that raises before acquiring.",
+          "expected_result": "The post-acquire failure returns holders to their pre-attach value and leaves the main's `tick_req_id` and routing entry untouched; the pre-acquire failure releases nothing and changes no count."
+        },
+        {
+          "test_id": "P31-T2-08",
+          "linked_acceptance_criterion": [
+            "AC-D109.1"
+          ],
+          "type": "unit",
+          "description": "New suite case (g), A252: a session with `views == []`, `monitored = True` and a hold; then a view attaches and takes its hold.",
+          "expected_result": "No tick line while headless; the monitor's `release_rt` cancels nothing; once a view attaches and holds, the tick line appears."
+        },
+        {
+          "test_id": "P31-T2-09",
+          "linked_acceptance_criterion": [
+            "AC-D107.1"
+          ],
+          "type": "integration",
+          "description": "New suite case (h): `_replay_subscriptions()` with a live tick line, and with the line refused before the drop.",
+          "expected_result": "With a live line: a new reqId, the registry key moved, the old reqId cancelled through `_retire_tick_subscription` exactly once, and the routing map rebound to the new id. With the line refused: the replay issues no tick line at all."
+        },
+        {
+          "test_id": "P31-T2-10",
+          "linked_acceptance_criterion": [
+            "AC-D107.3"
+          ],
+          "type": "integration",
+          "description": "New suite case (i): an `_on_error` for the tick reqId, then the same error for the bar reqId.",
+          "expected_result": "The tick-reqId error produces no status message, no retry and no shortfall entry; the bar-reqId error still reaches the stream-failure path."
         }
       ],
       "expected_artifacts": [
-        "ui/main_window.py \u2014 `_eastern_offset` and `build_main_chart_view` docstrings corrected; no code, no dead-branch deletion",
-        "ui/popout_window.py \u2014 module docstring, `BAR_BYTES`, `popout_view` and `view_memory_estimate` corrected; the D24 cap/ledger paragraphs kept verbatim",
-        "services/chart_model.py \u2014 one docstring sentence in `heikin_ashi` rewritten; nothing else touched",
-        "ui/lwc_view.py \u2014 `release_resources` clears every channel log bucket and the not-ready queue, keeps its promise list and names the `memory_bytes` residual; `memory_bytes` untouched",
-        "tests/test_d104_stale_claims.py \u2014 the two-class allow-list sweep with its positive assertions, the release bucket assertions, and the history-intact check"
+        "`ui/ticker_session.py` \u2014 `_tick_req_id`, `_tick_retry_pending`, `tick_req_id` property; `_subscribe_tick` (never raises; optional-by-construction host lookups; refusal not remembered; `S0_TICKS` subscribe with `reissue`/`rebind`; `_register_tick_req_id` when present), `_unsubscribe_tick` (idempotent), `_reissue_tick`, `_rebind_tick_req_id`, `_retry_tick_line`, `_sync_tick_line`; the four call sites' tails and one-sentence docstrings; the S0 comment points at the rule.",
+        "`ui/main_window.py` \u2014 module constant `_LAST_TRADE_TICK_TYPE = 4`; `_tick_req_to_session` + `_register_tick_req_id`/`_unregister_tick_req_id`/`_retire_tick_subscription`; `set_cancel_hook(S0_TICKS, ...)`; the tick term in `_md_line_count`; `_on_session_tick_price` + `b.tick_price.connect(...)` after the watchlist connections (`tick_size` gains no consumer); `_on_error`'s tick branch before the session lookup.",
+        "`tests/test_d107_d109_tick_line.py` \u2014 new suite, cases (a), (b), (c), (d), (d2), (e), (f), (g), (h), (i) against a real `MainWindow` with a recorder in place of the market-data calls.",
+        "No existing suite edited; the exit-condition suites green against the recorded baseline commit with zero diff."
       ],
       "touches_files": [
+        "ui/ticker_session.py",
         "ui/main_window.py",
-        "ui/popout_window.py",
-        "services/chart_model.py",
-        "ui/lwc_view.py",
-        "tests/test_d104_stale_claims.py"
+        "tests/test_d107_d109_tick_line.py"
       ],
       "doc_required": false,
       "inputs": [
-        "the shipped LWC-only factory (`ui/chart_view.create_chart_view`) and the P6-13 removal record \u2014 the authority the words are compared against",
-        "`LwBridge._channel_logs` / `_channel_queue` and `send_channel`'s logging contract",
-        "the release docstring's existing promise list and `memory_bytes`'s bucket set (unchanged)"
+        "`ensure_rt_subscribed`/`release_rt`/`detach_view`/`teardown` and `_rt_holders` (the hold accounting the predicate reads)",
+        "`MainWindow._guard_md_lines`, `md_manager.req_mkt_data`/`cancel_mkt_data`, `sub_manager.subscribe/unsubscribe/set_cancel_hook/replay_all`, `S0_TICKS`",
+        "`services/md_line_guard.assess` (the unchanged refusal message with symbol + count) and `MD_LINE_CAP = 100`",
+        "`ibkr/bridge.IBBridge.tick_price = pyqtSignal(int, int, float)` and the option-leg `QTimer.singleShot` deferral pattern"
       ],
       "outputs": [
-        "no production module claims a second engine; the one stale claim outside `ui/` is past tense",
-        "a `release_resources` whose body matches its docstring, with the `memory_bytes` residual recorded rather than fixed",
-        "a new sweep suite that reddens on a returning claim or an allow-listed line that quietly disappears"
+        "one `S0_TICKS` line per symbol, counted in `_md_line_count`, refused first when the pool is exhausted",
+        "a lease derived from (views, RT holders) so a headless monitor holds none and a pop-out close cannot release the main chart's line",
+        "a tick line whose failures are logged at most once and never raise out of the bar path"
       ],
+      "size": "M",
       "status": "done",
-      "size": "S",
       "context": {
         "read_files": [
+          {
+            "path": "ui/ticker_session.py",
+            "lines": [
+              "203-260",
+              "385-400",
+              "455-545",
+              "632-700"
+            ],
+            "why": "edit: `__init__` members (203-260), the S0 comment (388-400) and the tails of `detach_view`/`ensure_rt_subscribed`/`release_rt`/`teardown` (455-545) plus the new tick-line methods beside `_subscribe_rt` (632-700); read-only: `_reissue_rt`/`_rebind_rt_req_id` are the shape the tick pair mirrors"
+          },
           {
             "path": "ui/main_window.py",
             "lines": [
-              "10-20",
-              "295-315"
+              "826-850",
+              "940-1025",
+              "1110-1245",
+              "3145-3225"
             ],
-            "why": "edit: `_eastern_offset`'s docstring (15) and `build_main_chart_view`'s docstring (300-310); the code stays"
+            "why": "edit: `set_cancel_hook` block (835-840), the watchlist `tick_price` connections (948-951) and the new routing slot beside them, `get_or_create_session`/`_req_to_session`/`_md_line_count`/`_guard_md_lines` (1110-1245), `_on_error` (3156+); read-only: the retire resolvers (1144-1174) are the shape the tick resolver mirrors"
           },
           {
-            "path": "ui/popout_window.py",
-            "lines": "1-100",
-            "why": "edit: module docstring (9-15), `BAR_BYTES` (64), `popout_view`'s docstring (70-80), `view_memory_estimate`'s docstring (96); keep the session-surface list and the D24 cap/ledger paragraphs"
+            "path": "services/md_line_guard.py",
+            "lines": "1-60",
+            "why": "read-only: `MD_LINE_CAP`/`MD_LINE_WARN_AT` and `assess`'s message shape \u2014 the guard is called unchanged, never edited"
           },
           {
-            "path": "services/chart_model.py",
-            "lines": "265-280",
-            "why": "edit: the one docstring sentence at 273 ('keeps its identical local copy until P6-13'); read-only: `heikin_ashi`'s body and the module's Qt-free boundary"
+            "path": "tests/test_d28_2_sessions.py",
+            "lines": "1-80",
+            "why": "read-only: the `MainWindow` construction + fake-client fixture pattern the new suite uses"
           },
           {
-            "path": "ui/lwc_view.py",
-            "lines": "3480-3565",
-            "why": "edit: `release_resources` (3521) body + docstring; read-only: `memory_bytes` (3485) \u2014 its bucket set is NOT changed (AR-P30-6)"
+            "path": "tests/test_d67_forming_candle.py",
+            "lines": "120-175",
+            "why": "read-only: the fake rt/sub/md manager shapes a session-only fixture needs"
           },
           {
-            "path": "ui/lwc_bridge.py",
-            "lines": [
-              "390-400",
-              "500-565",
-              "715-735"
-            ],
-            "why": "read-only: `_channel_logs`/`_channel_queue` init, `send_channel`'s logging and `_replay_channels` \u2014 the structures the release now clears"
-          },
-          {
-            "path": "ui/chart_view.py",
-            "lines": [
-              "1-20",
-              "115-130"
-            ],
-            "why": "read-only: the P6-13 removal record and `create_chart_view` \u2014 asserted unchanged, never edited"
-          },
-          {
-            "path": "tests/test_lwc_popouts.py",
-            "lines": "1-70",
-            "why": "read-only: the memory_bytes ledger assertions that pin its shape \u2014 must stay green unchanged"
-          },
-          {
-            "path": "tests/test_lwc_time_parity.py",
-            "lines": "1-40",
-            "why": "read-only: its existing `_uses_pyqtgraph` scan \u2014 must stay green unchanged"
+            "path": "tests/test_d24_popouts.py",
+            "lines": "1-55",
+            "why": "read-only: the pop-out open/close flow and holder assertions the new suite extends"
           }
         ],
         "contracts": [
           {
-            "ref": "ui/chart_view.py:create_chart_view",
+            "ref": "ui/ticker_session.py:ensure_rt_subscribed",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_view.py:memory_bytes",
+            "ref": "ui/ticker_session.py:release_rt",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_bridge.py:send_channel",
+            "ref": "ui/ticker_session.py:detach_view",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_bridge.py:_replay_channels",
+            "ref": "ui/ticker_session.py:teardown",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/ticker_session.py:rt_req_id",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/main_window.py:_guard_md_lines",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/main_window.py:_register_req_id",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/main_window.py:_unregister_req_id",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/main_window.py:_md_line_count",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/main_window.py:_on_error",
+            "status": "existing"
+          },
+          {
+            "ref": "services/md_line_guard.py:assess",
+            "status": "existing"
+          },
+          {
+            "ref": "services/md_line_guard.py:MD_LINE_CAP",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/market_data.py:req_mkt_data",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/market_data.py:cancel_mkt_data",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/subscription_manager.py:S0_TICKS",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/subscription_manager.py:subscribe",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/subscription_manager.py:set_cancel_hook",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/subscription_manager.py:replay_all",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/bridge.py:tick_price",
             "status": "existing"
           },
           {
             "status": "new",
-            "module": "ui/lwc_view.py",
-            "signature": "# release_resources, after the four existing bridge buckets:\nchannel_logs = getattr(bridge, \"_channel_logs\", None)\nif isinstance(channel_logs, dict):\n    for bucket in channel_logs.values():\n        bucket.clear()\nchannel_queue = getattr(bridge, \"_channel_queue\", None)\nif isinstance(channel_queue, list):\n    channel_queue.clear()\n# docstring keeps its promise list and adds: \"`memory_bytes` still accounts the bar log only; the channel\n# logs are reported empty after this call, not before it (AR-P30-6).\""
+            "signature": "def _sync_tick_line(self) -> None:  # wanted = bool(self._views) and self._rt_holders > 0",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "ui/lwc_view.py",
-            "signature": "release_resources docstring names, in this order: the private series copy, the study arrays, every per-channel replay log (the bar log and the staging buffers, and the five channel logs with their not-ready queue) and the offline host \u2014 and every named item is asserted empty by P30-T3-03"
+            "signature": "def _subscribe_tick(self) -> None:  # never raises",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "ui/main_window.py",
-            "signature": "DELETED (legacy verbatim, must not appear): \"Return pyqtgraph utcOffset for Eastern Time\" -> replaced by: \"Return the chart's `utcOffset` for Eastern Time (positive = behind UTC).\"\nDELETED: /anything other than .* keeps pyqtgraph \\(the default\\)/ (and the \"Phase-1a seam stub\" sentence in `build_main_chart_view`) -> replaced by: the LWC-only factory statement, the pyqtgraph removal named as history, and the re-host kept as a no-op"
+            "signature": "def _unsubscribe_tick(self) -> None:  # idempotent at _tick_req_id is None",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "ui/popout_window.py",
-            "signature": "DELETED (legacy verbatim, must not appear): \"pyqtgraph stays present and default\" | \"pyqtgraph, which stays present and default\" | \"the pyqtgraph panel keeps a plain list of bars\" | \"the pyqtgraph panel has no per-view transport\".\nReplaced by, in order: the seam resolves the LWC view; BAR_BYTES = \"bytes budgeted per stored bar when a view reports no account itself\"; view_memory_estimate = \"the LWC driver's `memory_bytes` is asked; a view with no account of its own is accounted from its bars list.\""
+            "signature": "def _reissue_tick(self) -> int:",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "services/chart_model.py",
-            "signature": "DELETED (legacy verbatim, must not appear): \"the pyqtgraph item keeps its identical local copy until P6-13\"\nreplaced by: \"The single value source going forward (LWC phases use this); the retired renderer's local copy went with it.\"  # one sentence; no function, signature or import touched"
+            "signature": "def _rebind_tick_req_id(self, new_id: int) -> None:",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "tests/test_d104_stale_claims.py",
-            "signature": "ALLOW_LIST \u2014 12 rows keyed by (path, distinctive fragment), never by line number:\n ('ui/dock_layout.py', 'imports no PyQt6 / pyqtgraph / any Qt')\n ('ui/lwc_view.py', 'never drags the pyqtgraph seam in at import time')\n ('services/time_collapse_service.py', 'No PyQt6/pyqtgraph/Qt import appears anywhere in this module')\n ('services/market_calendar.py', same sentence)\n ('services/backfill_service.py', same sentence)\n ('services/option_ladder.py', same sentence)\n ('services/option_spread_engine.py', same sentence)\n ('services/chart_model.py', 'No PyQt6 / pyqtgraph / Qt import may ever appear in this module')\n ('ui/chart_view.py', 'P6-13 / Phase 11 removed the pyqtgraph engine')\n ('ui/chart_view.py', 'returning to pyqtgraph is a ``git revert`` of the removal')\n ('ui/drawing_tools.py', 'The names survive the pyqtgraph removal')\n ('services/chart_model.py', 'Moved here from ``ui/candlestick_item`` when the pyqtgraph engine was')\n# 20 hits / 12 files: 8 eliminated (main_window 15/305/308, popout 10/64/75/96, chart_model 273) + 12 allow-listed"
+            "signature": "def _retry_tick_line(self) -> None:",
+            "module": "ui/ticker_session.py"
+          },
+          {
+            "status": "new",
+            "signature": "tick_req_id  # read-only property beside rt_req_id, -> int | None",
+            "module": "ui/ticker_session.py"
+          },
+          {
+            "status": "new",
+            "signature": "_LAST_TRADE_TICK_TYPE = 4",
+            "module": "ui/main_window.py"
+          },
+          {
+            "status": "new",
+            "signature": "def _on_session_tick_price(self, req_id: int, tick_type: int, price: float) -> None:",
+            "module": "ui/main_window.py"
+          },
+          {
+            "status": "new",
+            "signature": "def _register_tick_req_id(self, req_id: int, session: TickerSession) -> None:",
+            "module": "ui/main_window.py"
+          },
+          {
+            "status": "new",
+            "signature": "def _unregister_tick_req_id(self, req_id: int) -> None:",
+            "module": "ui/main_window.py"
+          },
+          {
+            "status": "new",
+            "signature": "def _retire_tick_subscription(self, req_id: int) -> None:",
+            "module": "ui/main_window.py"
           }
         ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#P30-03",
+        "architecture_ref": "docs/architecture.md#Phase P31",
+        "plan_ref": "docs/plan.md#Phase P31",
         "requirement_ids": [
-          "AC-D104.1",
-          "AC-D104.2",
-          "Journey 85",
-          "R190",
-          "AR-P30-6"
+          "D107",
+          "D109",
+          "R193",
+          "R197"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d104_stale_claims.py tests/test_lwc_popouts.py tests/test_d24_popouts.py tests/test_d85_d91_popout_ownership.py tests/test_lwc_drawings.py tests/test_lwc_alarms.py tests/test_lwc_time_parity.py tests/test_d28_2_load_chart_button.py -m 'not webengine' -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d107_d109_tick_line.py tests/test_d24_popouts.py tests/test_d28_2_sessions.py tests/test_d68_hold_balance.py tests/test_p13_hold_fix.py tests/test_d25_alarm_monitor.py tests/test_p7_w4_deferral.py tests/test_d84_d88_readiness.py tests/test_d89_d90_stream_budget.py tests/test_d71_replay_transaction.py tests/test_d65_option_chain.py -q",
         "memory_refs": [
-          "offscreen"
+          "offscreen",
+          "lwc"
         ],
         "needs_graphify": false,
-        "size": "S"
-      }
+        "size": "M"
+      },
+      "generation": 1
     },
     {
-      "id": "P30-T4",
-      "title": "P30-04 \u2014 the fence: the record, the pins, the map and G7",
-      "description": "Fence the phase with one assertion per named artefact a later phase could quietly move. The new suite pins the requirements record (the existing-repository sentence, `D41`\u2013`D100` present per id, P30's own `D101`\u2013`D104`, Journeys 82\u201385, the `AC-D1.1`\u2013`AC-D104.3` ranges, `A1`\u2013`A250`, `R1`\u2013`R191`, the Current Tech Stack, and Q118's answer), reads the live modules for the values P30 must not move, and asserts `docs/codebase-map.md`'s P30 note **read-only** (the map is Plan-owned \u2014 a Build Worker is denied write access, and the note is already written). The phase delta listing (`git diff --name-only 956f9f8`) and the G7 non-claim are **recorded in the task result**, not pinned in pytest \u2014 a git diff inside a suite reddens every later phase (the P29 fence precedent).",
+      "id": "P31-T3",
+      "title": "P31-03 \u2014 the page path and the bounded replay source: one transport, one log rule over both entry shapes, the completed row the page can apply",
+      "description": "The boundary republish and the tick ingress must not grow the recovery source: `LwBridge`'s log becomes one rule over both entry shapes \u2014 a `set_bars`/`set_volume`/`clear` for a series first drops that series' earlier entries in place and rebuilds the live index from the survivors, and a live `update_bar` rewrites its `(series, ts)` slot; `LIVE_OPS` stays `{\"update_bar\"}`, `flush`/`_stage`/`ENVELOPE_VERSION`/`CHANNELS` are untouched, and `apply_ops_to_bars(replay_log()) == apply_ops_to_bars(all_ops_sent)` always holds. `release_resources` clears the new index. A new node suite boots the real `chart.js` against a fake Lightweight Charts that refuses an older-time `update` and proves the rejected shape loses the row while the replace (`set_bars` + `set_volume` \u2192 `setData`) applies it \u2014 asserted on the fake series state, never on `lwSnapshot()`. No shipped page asset changes.",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [
-        "P30-T1",
-        "P30-T2",
-        "P30-T3"
+        "P31-T1"
       ],
       "acceptance_criteria": [
         {
-          "id": "AC-D104.3",
-          "criterion": "Given `requirements.md`, Then `### D41`\u2013`### D100`, `AC-D1.1`\u2013`AC-D100.3`, A1\u2013A245, R1\u2013R185, the Existing Repository marker sentence and the Current Tech Stack are unchanged and present. (Measurable: marker grep + section presence.)"
+          "id": "AC-D105.2",
+          "criterion": "Given the main chart on `1 min` and a same-symbol pop-out on `15 mins`, When one tick is delivered, Then both forming rows advance and neither view receives the other timeframe's bar, and exactly one tick reqId exists. A 100-tick burst in one span followed by one flush yields `counters()['emissions'] == 1` and `counters()['emitted'] <= 2` (one `update_bar` per series), and the replay log grows by at most the number of distinct `(series, ts)` keys, never by 200. (Measurable: per-view capture + bridge counters + log length.)"
         },
         {
-          "id": "AC-P30-04-PINS",
-          "criterion": "Given the live modules, Then the values P30 must not move are read off source, not prose: `ENVELOPE_VERSION == 1`; `CHANNELS` is the five channel names; `LV.CONTROL_IDS == (\"zoom-out\", \"zoom-in\", \"magnifier\", \"reset\")` and `tuple(s.id for s in CONTROL_SPECS) == LV.CONTROL_IDS`; the four `ChartControls` signal names are present; `chart.html` contains `id=\"controls\"` and loads exactly the same script list as before; `ui/lwc_view.py` imports `ui.chart_controls`; `LwBridge` declares `controlPressed` as a `pyqtSlot` and `pageControlPressed`; `handle_control`'s signature and its three return shapes are unchanged; `create_chart_view`'s signature is unchanged; `WatchlistPanel.show_search_results`/`clear_search_results`/`set_collapsed` and `DrawingGroupsDialog.reload` signatures are unchanged; `DrawingStore.update_group`'s accepted set is exactly the four names. No file/line count and no phase commit hash is pinned."
+          "id": "AC-D106.1",
+          "criterion": "Given P31-01's completed-row envelope (`set_bars` + `set_volume`, no `update_bar`), When it is applied by the real `chart.js` against a fake LWC, Then the page applies it with `setData`: the corrected `12:00` row's close/high/low/volume are the series' state, no row is appended, and the partial marker still names `12:01`. (Measurable: fake series rows + `update` call count + marker.)"
         },
         {
-          "id": "AC-P30-04-RECORD",
-          "criterion": "Given the final tree, Then the task result records `git diff --name-only 956f9f8` (the run's actual phase baseline; the plan's `dcfdd60`/`3b92ce6` are P29's build/base commits and are superseded here) and that listing is a subset of the phase allowlist \u2014 the two new `chart_assets/lwc/` suites, the four new `tests/` suites, the nine production files and `docs/`; anything outside it is a scope breach recorded for escalation, never justified."
+          "id": "AC-D106.2",
+          "criterion": "Given the rejected shape `{update_bar(12:01), update_bar(12:00), update_bar(volume, 12:00)}`, When the page applies it, Then the fake series throws for the older time, `applyOps`' catch loses the remaining ops, and the candle series still holds the pre-bar close for `12:00` with an untouched volume series \u2014 observed on the fake LWC series state, never on `lwSnapshot()` (which `upsertRow` updates before `update()` throws). A staged tick op followed by the replace in one envelope applies as the replace only. (Measurable: fake series rows + recorded throw.)"
         },
         {
-          "id": "AC-P30-04-MAP",
-          "criterion": "Given `docs/codebase-map.md` read-only, Then its P30 note is present and names all six new suites (`test_d101_control_cluster.py`, `test_d102_d103_surface_state.py`, `test_d104_stale_claims.py`, `test_p30_fence.py`, `interaction.controls.test.js`, `controls.test.js`), states that no existing suite is edited and the shared `chart.test.js` harness is untouched, and carries the 'G7 is owner-run and not claimed' sentence \u2014 and the task edits no map line. **Superseded 2026-11-20 (ESC-140; re-pointed by `P30-T8` / `AC-P30-08-MAP`):** the note now records that **three existing suites are edited** (`tests/test_d64_batch_gate.py` by P30-T6; `tests/test_p14_cache_guard.py` and `tests/test_p15_surfacing.py` by P30-T7), so the phrase above that the note 'states that no existing suite is edited' is this task's historical requirement, not the current one \u2014 the fence assertion moved with the map. Every other clause here still holds."
+          "id": "AC-D106.3",
+          "criterion": "Given the replace envelope, Then the volume series' `12:00` value equals the corrected volume (the bars' sum, ticks adding nothing) and the forming row's own volume is unchanged. (Measurable: volume series rows.)"
         },
         {
-          "id": "AC-P30-04-G7",
-          "criterion": "Given the phase's evidence, Then G7 is recorded as owner-run and not claimed: no suite added by P30 asserts a painted page, a real `QWebEngineView` render, a click inside Chromium or a live-window screenshot, and the task result states the G7 boundary explicitly."
+          "id": "AC-D108.1",
+          "criterion": "Given one session and two attached `LwcChartView`s on different timeframes, Then one tick moves both forming candles, neither receives the other's bar, and `bar_updated` emits exactly once per changed tick \u2014 a second view costs no extra ingress. (Measurable: per-view tails + emission counter.)"
+        },
+        {
+          "id": "AC-D108.2",
+          "criterion": "Given a third view attached mid-bucket after ticks, Then its first paint shows the tick-built forming row with the same close/high/low/ts as `session.get_bars(tf)[-1]` without waiting for a bar. (Measurable: the view's first rendered row vs the session tail.)"
+        },
+        {
+          "id": "S-P31-6",
+          "criterion": "Given the replay log, Then per series it holds at most one replace entry (the newest) plus the live `update_bar` entries that followed it, with last-wins per `(series, ts)`. For every sequence \u2014 including `[update_bar(ts=100, 1.0), set_bars([(100, 9.0), (200, 9.0)]), update_bar(ts=100, 2.0)]` and 200 boundary republish cycles \u2014 `apply_ops_to_bars(replay_log()) == apply_ops_to_bars(all_ops_sent)`, and `len(replay_log())` is identical after cycle 20 and after cycle 200 (bounded by 2 * (1 + live keys), never 2 * 200). A stale index degrades to an append, never to a corrupted op; `ENVELOPE_VERSION`, `CHANNELS`, `flush`, `_stage`, `_live_buf` and the emit path are unchanged. (Measurable: log length + fold equality both ways.)"
+        },
+        {
+          "id": "DG140",
+          "criterion": "Given the tree, Then op construction (a dict literal whose `\"op\"` is `\"update_bar\"` and which carries a `series`) appears only in `ui/lwc_view.py` and `ui/lwc_bridge.py`; `ui/ticker_session.py` references no `send_ops`/`send_channel` attribute and constructs no op; its `QTimer` attribute-name set is the pre-P31 set and it never names `COALESCE_MS`; and no shipped page asset is modified. (Measurable: `ast` checks.)"
         }
       ],
       "tests": [
         {
-          "test_id": "P30-T4-01",
+          "test_id": "P31-T3-01",
           "linked_acceptance_criterion": [
-            "AC-D104.3"
+            "AC-D108.1"
           ],
           "type": "integration",
-          "description": "`tests/test_p30_fence.py` requirements fence: read `docs/requirements/requirements.md` and assert the existing-repository sentence, each id `D41`\u2013`D100` present in *a* heading, P30's own `#### D101`\u2013`#### D104`, `Journey 82`\u2013`Journey 85`, `AC-D1.1`\u2013`AC-D100.3` plus `AC-D101.1`\u2013`AC-D104.3`, `A1`\u2013`A245` plus `A246`\u2013`A250`, `R1`\u2013`R185` plus `R186`\u2013`R191`, and the `Current Tech Stack` section; then read `docs/requirements/open_questions.md` and the P30 header for Q118's answer sentence.",
-          "expected_result": "Every named artefact is present (per-id presence in a heading, not a literal section count) and Q118's answer `\"Restore them (Recommended)\"` is still in both files; a missing id or section fails with the id named. No file count, line count or commit hash is asserted."
+          "description": "New suite case (a), first half: one session, two `LwcChartView`s constructed without a host (`tests/test_lwc_alarms.py` pattern) on `1 min` and `15 mins`, both attached and synced; deliver one tick.",
+          "expected_result": "Both forming candles move; neither view receives the other's bar; a counter on `bar_updated` shows exactly one emission for the changed tick."
         },
         {
-          "test_id": "P30-T4-02",
+          "test_id": "P31-T3-02",
           "linked_acceptance_criterion": [
-            "AC-P30-04-PINS"
+            "AC-D108.2"
           ],
           "type": "integration",
-          "description": "The live-module pins: import `ui.lwc_bridge`, `ui.lwc_view`, `ui.chart_controls`, `ui.chart_view`, `ui.watchlist_panel`, `ui.drawing_groups_dialog`, `data.drawing_store`; read `chart_assets/lwc/chart.html`; call `handle_control` for one non-toggle and one toggle id and inspect `update_group` through a probe that applies the four accepted names and a fifth.",
-          "expected_result": "`ENVELOPE_VERSION == 1`; `CHANNELS` is exactly the five names; `LV.CONTROL_IDS == (\"zoom-out\", \"zoom-in\", \"magnifier\", \"reset\")` and `tuple(s.id for s in CONTROL_SPECS) == LV.CONTROL_IDS`; the four `ChartControls` signals exist; `chart.html` contains `id=\"controls\"` and the same script list (`lightweight-charts\u2026`, `envelope.js`, `interaction.js`, `alarms.js`, `primitives.js`, `overlays.js`, `studies.js`, `gestures.js`, the qrc webchannel shim \u2014 no remote host); `ui.lwc_view` imports `ui.chart_controls`; `LwBridge.controlPressed` is a `pyqtSlot` and `pageControlPressed` exists; `handle_control`'s signature is `(self, control_id, value=None)` and its three return shapes are `zoom` / `router_mode` / `reset_view`; `create_chart_view`'s signature is `(tz_offset=0.0, editable=True)`; the watchlist/dialog signatures match; `update_group` applies exactly `name`/`color`/`visible`/`locked` and a fifth name raises `ValueError` with the row untouched."
+          "description": "New suite case (a), second half: attach a third view mid-bucket after ticks.",
+          "expected_result": "Its first paint matches `session.get_bars(tf)[-1]` on close/high/low/ts without waiting for a bar."
         },
         {
-          "test_id": "P30-T4-03",
+          "test_id": "P31-T3-03",
           "linked_acceptance_criterion": [
-            "AC-P30-04-MAP"
+            "AC-D105.2"
+          ],
+          "type": "integration",
+          "description": "New suite case (b): 100 ticks with distinct prices inside one span, then one explicit `flush()`; then one more tick and a flush; then a flush with no new tick.",
+          "expected_result": "The first flush: `counters()['emissions'] == 1`, `counters()['emitted'] <= 2`, and `len(replay_log())` grew by at most the number of distinct `(series, ts)` keys (not 200). The second flush adds one emission; the empty flush adds none."
+        },
+        {
+          "test_id": "P31-T3-04",
+          "linked_acceptance_criterion": [
+            "S-P31-6"
           ],
           "type": "unit",
-          "description": "Read `docs/codebase-map.md` and locate its P30 note.",
-          "expected_result": "The note is present and contains the six new suite filenames it names, the statement that no existing suite is edited and the shared `chart.test.js` harness is untouched, and the sentence `G7 is owner-run and not claimed`. The test never writes the map and never asserts a baseline commit or a file count."
+          "description": "New suite case (c): build `[set_bars, update_bar(A, v1), directive, update_bar(A, v2), update_bar(B, w)]` in two bridges \u2014 one with the new rule, one with a hand-rolled append-only log.",
+          "expected_result": "`apply_ops_to_bars(compacted) == apply_ops_to_bars(full)`; `replay_log()` keeps arrival order for distinct keys and adds no key to any op."
         },
         {
-          "test_id": "P30-T4-04",
+          "test_id": "P31-T3-05",
           "linked_acceptance_criterion": [
-            "AC-P30-04-RECORD"
+            "S-P31-6"
           ],
-          "type": "manual",
-          "description": "Run `git diff --name-only 956f9f8` (include untracked additions with `git status --porcelain`), compare the listing with the phase allowlist, and record both in `docs/build/results/P30-T4.json`.",
-          "expected_result": "The recorded listing is a subset of: `chart_assets/lwc/chart.html`, `chart_assets/lwc/interaction.js`, `chart_assets/lwc/chart.js`, `chart_assets/lwc/interaction.controls.test.js`, `chart_assets/lwc/controls.test.js`, `ui/chart_controls.py`, `ui/lwc_bridge.py`, `ui/lwc_view.py`, `ui/watchlist_panel.py`, `ui/drawing_groups_dialog.py`, `ui/main_window.py`, `ui/popout_window.py`, `services/chart_model.py`, `tests/test_d101_control_cluster.py`, `tests/test_d102_d103_surface_state.py`, `tests/test_d104_stale_claims.py`, `tests/test_p30_fence.py`, `docs/` (including `docs/build/`). The baseline is recorded as `956f9f8` and any path outside the allowlist is recorded as a breach, not silently dropped."
+          "type": "unit",
+          "description": "New suite case (c2), RC-2's exact sequence: `[update_bar(ts=100, close=1.0), set_bars([(100, 9.0), (200, 9.0)]), update_bar(ts=100, close=2.0)]`; the same for a `set_volume`-only replace and for `clear`.",
+          "expected_result": "The compacted log replays `100 \u2192 2.0` and `200 \u2192 9.0` (`apply_ops_to_bars(compacted) == apply_ops_to_bars(full)`); `replay_log()` holds three entries (the replace cleared the slot so the second update appended); the `set_volume` and `clear` variants empty only their own series' slots."
         },
         {
-          "test_id": "P30-T4-05",
+          "test_id": "P31-T3-06",
           "linked_acceptance_criterion": [
-            "AC-P30-04-G7"
+            "S-P31-6"
           ],
-          "type": "manual",
-          "description": "Grep every P30 suite (the four `tests/` files and the two `chart_assets/lwc/` node suites) for `QWebEngineView`, `grab(`, `screenshot`, `rasteri` and `painted page`, and record the result with the G7 sentence in `docs/build/results/P30-T4.json`.",
-          "expected_result": "No P30 suite contains a render, raster or screenshot assertion; the result records 'G7 is owner-run and not claimed \u2014 no suite asserts a painted page, a real QWebEngineView render, a click inside Chromium or a live-window screenshot', and the phase's exit condition does not name G7 as a suite gate."
+          "type": "unit",
+          "description": "New suite case (c3), RC-13: drive 200 boundary cycles through one bridge (`set_bars(rows_k)` + `set_volume(rows_k)` + a couple of live `update_bar`s before each, on a 300-row series), keeping the flat list sent.",
+          "expected_result": "`len(replay_log())` after cycle 20 equals the length after cycle 200 and is `<= 2 * (1 + live_keys)`, never `2 * 200`; `apply_ops_to_bars(replay_log()) == apply_ops_to_bars(all_ops_sent)`; the candle rows equal the newest `set_bars`' rows plus the updates after it; a live op after the 200th replace appends and a second same-key op rewrites its slot (the log grows by one, not two)."
+        },
+        {
+          "test_id": "P31-T3-07",
+          "linked_acceptance_criterion": [
+            "S-P31-6"
+          ],
+          "type": "unit",
+          "description": "New suite case (d): clear `bridge._op_log` under the live index (the `release_resources` shape) and send a live op for a key the index still names.",
+          "expected_result": "The op appends, no exception is raised, and the log stays usable (the stale-index guard degrades to an append)."
+        },
+        {
+          "test_id": "P31-T3-08",
+          "linked_acceptance_criterion": [
+            "S-P31-6"
+          ],
+          "type": "unit",
+          "description": "New suite case (e): a `set_bars` arriving after many same-key updates; and an update for a key that existed before the replace but whose value the replace sets differently.",
+          "expected_result": "Replay yields the replace's rows plus only the updates that arrived after it; the pre-replace value is not clobbered back (RC-2's failure mode, asserted directly)."
+        },
+        {
+          "test_id": "P31-T3-09",
+          "linked_acceptance_criterion": [
+            "DG140"
+          ],
+          "type": "unit",
+          "description": "New suite case (f): the same `ast` checks P31-04 pins, run here so the two waves cannot drift \u2014 op-construction modules, the session's attribute/op check, the session's `QTimer` name set, and no `COALESCE_MS` reference.",
+          "expected_result": "Op construction appears only in `ui/lwc_view.py` and `ui/lwc_bridge.py`; `ui/ticker_session.py` has no `send_ops`/`send_channel` attribute and no op literal; its `QTimer` names are the pre-P31 set; `COALESCE_MS` is not named there."
+        },
+        {
+          "test_id": "P31-T3-10",
+          "linked_acceptance_criterion": [
+            "AC-D106.2"
+          ],
+          "type": "e2e",
+          "description": "New node suite (`chart_assets/lwc/historical_row.test.js`, `node --test`), case (a): boot the real `chart.js` against a fake LWC whose `series.update` throws for an older time; apply `{v:1, ops:[update_bar(12:01), update_bar(12:00), update_bar(volume, 12:00)]}` through `applyOps`.",
+          "expected_result": "The fake throws (recorded), `applyOps` swallows it and the remaining ops are lost; the fake candle series still holds the pre-bar close for `12:00` and the volume series is untouched \u2014 asserted on the fake series state, not `lwSnapshot()`."
+        },
+        {
+          "test_id": "P31-T3-11",
+          "linked_acceptance_criterion": [
+            "AC-D106.1",
+            "AC-D106.3"
+          ],
+          "type": "e2e",
+          "description": "New node suite case (b): apply the P31-01 envelope `{v:1, ops:[set_bars(rows with corrected 12:00 and forming 12:01), set_volume(...)]}`.",
+          "expected_result": "The fake series state's `12:00` close/high/low/volume equal the corrected values (the `lwSnapshot()` fold agrees); the `12:01` forming row is unchanged; the partial marker still names `12:01`; `update` was never called."
+        },
+        {
+          "test_id": "P31-T3-12",
+          "linked_acceptance_criterion": [
+            "AC-D106.2"
+          ],
+          "type": "e2e",
+          "description": "New node suite case (c): `[update_bar(12:01, v1), set_bars(rows)]` in one envelope.",
+          "expected_result": "The envelope applies as the replace only (`flush`'s supersession rule), so the page never sees an older-time update even when the tick was staged first."
         }
       ],
       "expected_artifacts": [
-        "tests/test_p30_fence.py \u2014 the requirements fence, the live-module pins and the read-only map assertions",
-        "the recorded phase delta listing against 956f9f8 and the G7 record in `docs/build/results/P30-T4.json`",
-        "no production file and no `docs/codebase-map.md` edit"
+        "`ui/lwc_bridge.py` \u2014 `_live_log_index: dict[str, dict[int, int]]` (series -> ts -> slot); `send_ops` calls `_log_append` per validated op instead of `extend`; `_log_append` (replace shape drops that series' entries then appends; live shape rewrites its matching slot else appends); `_drop_series_entries` (in-place `self._op_log[:] = keep`, rebuild the index from survivors); `_slot_matches(idx, op)` (same kind/series/first ts); the three rule sentences reworded; the class docstring's state list updated.",
+        "`ui/lwc_view.py` \u2014 `release_resources` clears `getattr(bridge, '_live_log_index', None)` beside the existing bucket loop, with the comment that a map left behind points into a cleared log; nothing else in the file changes.",
+        "`tests/test_p31_page_path.py` \u2014 new suite, cases (a), (b), (c), (c2), (c3), (d), (e), (f).",
+        "`chart_assets/lwc/historical_row.test.js` \u2014 new node suite, cases (a), (b), (c); boots the real `chart.js` against a fake LWC whose `update` throws `Cannot update oldest data` for an older time and whose `setData` replaces and re-runs `applyPartialMarker`.",
+        "`tests/test_d69_d70_bridge_contract.py` \u2014 only the module docstring's log-fidelity sentence and `test_ac2`'s log-fidelity assertions (the narrowed rule + the fold-equivalence proof); its flush assertions and every other case unchanged.",
+        "`tests/test_p11_symbol_memory.py` \u2014 only the fresh-frame case's observation window: the append-slice becomes a read of the bounded log's tail from its last `set_bars`; the asserted behaviour is identical.",
+        "Every shipped `chart_assets/lwc/` file byte-identical (`chart.js`, `envelope.js`, `primitives.js`, the vendored bundle)."
       ],
       "touches_files": [
-        "tests/test_p30_fence.py"
+        "ui/lwc_bridge.py",
+        "ui/lwc_view.py",
+        "tests/test_d69_d70_bridge_contract.py",
+        "tests/test_p11_symbol_memory.py",
+        "tests/test_p31_page_path.py",
+        "chart_assets/lwc/historical_row.test.js"
       ],
       "doc_required": false,
       "inputs": [
-        "the phase's final tree (all three other waves landed)",
-        "`docs/codebase-map.md`'s P30 note (written by Plan) \u2014 asserted read-only",
-        "Q118's answered entry in `docs/requirements/open_questions.md` and the P30 requirements header"
+        "`LwBridge.send_ops`/`_stage`/`flush` (S-P25-5's three-step supersession) and `_op_log` as the replay source",
+        "`apply_ops_to_bars` (Python reconstruction) and `replay_log`/`handle_page_ready` (replay path)",
+        "`chart.js`'s `applyOps` catch, `applyRows` -> `setData`, `upsertRow` -> `series.update` (setSnapshot precedes the throw), `applyPartialMarker`",
+        "`LwcChartView.release_resources`' existing bucket loop and `tests/test_lwc_alarms.py`'s host-free view construction"
       ],
       "outputs": [
-        "a fence suite that reddens if a requirement record, a frozen value or the map note is quietly moved",
-        "the recorded phase delta listing and the G7 non-claim in the task result"
+        "a replay log bounded by candle rows per series, replay-neutral across replaces and across N boundary republishes",
+        "a page-proven completed-row path: the replace applies, the rejected older-time update does not",
+        "two declared existing-suite observation-window edits, no shipped page asset change"
       ],
+      "size": "M",
       "status": "done",
-      "size": "S",
       "context": {
         "read_files": [
           {
-            "path": "tests/test_p29_fence.py",
-            "lines": "1-140",
-            "why": "read-only: the fence conventions \u2014 per-id presence in *a* heading, live-module pins, and the build-artefact delta record instead of a git assertion"
-          },
-          {
-            "path": "docs/codebase-map.md",
-            "lines": "660-712",
-            "why": "read-only: the P30 note the fence asserts (Plan-owned; a Build Worker is denied write access \u2014 do not edit a single line)"
-          },
-          {
-            "path": "docs/requirements/open_questions.md",
-            "lines": "1975-2000",
-            "why": "read-only: Q118's answered entry and the verbatim answer sentence"
-          },
-          {
-            "path": "ui/chart_controls.py",
-            "lines": "1-55",
-            "why": "read-only: `CONTROL_SPECS` and `ChartControls`' four signal names the pins read"
-          },
-          {
             "path": "ui/lwc_bridge.py",
             "lines": [
-              "90-115",
-              "360-400",
-              "650-680"
+              "40-70",
+              "90-130",
+              "370-410",
+              "410-540",
+              "680-730"
             ],
-            "why": "read-only: `ENVELOPE_VERSION`, `CHANNELS`, `pageControlPressed` and the `controlPressed` slot"
+            "why": "edit: the rule sentence (58), constants (90-125), `__init__`'s log state (378-400), `send_ops`' log call (422-436) + new helpers, the `flush` docstring sentence (490); read-only: `_stage`/`flush`'s rule (438-530) and `replay_log`/`handle_page_ready` (695-720) must not change"
           },
           {
             "path": "ui/lwc_view.py",
             "lines": [
-              "595-605",
-              "2005-2030",
-              "2855-2875"
+              "2570-2615",
+              "3620-3680"
             ],
-            "why": "read-only: `CONTROL_IDS`, the page-slot connections and `handle_control`'s signature"
+            "why": "edit: one `clear()` in `release_resources` (3626-3680); read-only: `set_series` (2577) is the unchanged republish entry point"
           },
           {
-            "path": "chart_assets/lwc/chart.html",
-            "lines": "1-62",
-            "why": "read-only: the script list and the `#controls` container the pins read"
+            "path": "chart_assets/lwc/chart.js",
+            "lines": [
+              "1580-1680",
+              "1770-1855"
+            ],
+            "why": "read-only: `applyOps`' catch (1608-1670), `applyRows` -> `setData` (1781-1795) and `upsertRow`'s setSnapshot-before-update order (1797-1855) \u2014 the page is not edited; the node suite boots it"
           },
           {
-            "path": "data/drawing_store.py",
-            "lines": "55-100",
-            "why": "read-only: `update_group`'s accepted set the pin drives"
+            "path": "tests/test_d69_d70_bridge_contract.py",
+            "lines": "140-235",
+            "why": "edit: `test_ac2`'s log-fidelity assertions only (146-200) and the module docstring sentence; read-only: its flush assertions and every other case must stay byte-identical"
+          },
+          {
+            "path": "tests/test_p11_symbol_memory.py",
+            "lines": "70-100",
+            "why": "edit: the fresh-frame observation window (`before = len(...)` / `log[before:]`, 84-95) becomes a tail read; read-only: the rest of the case and the asserted behaviour"
+          },
+          {
+            "path": "tests/test_lwc_alarms.py",
+            "lines": "180-200",
+            "why": "read-only: `_view()`'s host-free `LwcChartView` construction the new suite mirrors"
+          },
+          {
+            "path": "chart_assets/lwc/chart.test.js",
+            "lines": "1-120",
+            "why": "read-only: the in-process stub-document + fake-LWC harness the new node file mirrors (do not edit this file)"
           }
         ],
         "contracts": [
+          {
+            "ref": "ui/lwc_bridge.py:send_ops",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:flush",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:replay_log",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:apply_ops_to_bars",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:handle_page_ready",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:counters",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:LIVE_OPS",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:COALESCE_MS",
+            "status": "existing"
+          },
           {
             "ref": "ui/lwc_bridge.py:ENVELOPE_VERSION",
             "status": "existing"
@@ -935,623 +953,300 @@
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_view.py:CONTROL_IDS",
+            "ref": "ui/lwc_view.py:release_resources",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_view.py:handle_control",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/chart_view.py:create_chart_view",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:show_search_results",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:set_collapsed",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/watchlist_panel.py:clear_search_results",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/drawing_groups_dialog.py:reload",
-            "status": "existing"
-          },
-          {
-            "ref": "data/drawing_store.py:update_group",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/chart_controls.py:class ChartControls",
-            "status": "existing"
-          }
-        ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#P30-04",
-        "requirement_ids": [
-          "AC-D104.3",
-          "AC-D101.1",
-          "AC-D101.5",
-          "AC-D102.1",
-          "AC-D103.1",
-          "Journey 82",
-          "Journey 83",
-          "Journey 84",
-          "Journey 85"
-        ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p30_fence.py -q",
-        "memory_refs": [
-          "offscreen"
-        ],
-        "needs_graphify": false,
-        "size": "S"
-      }
-    },
-    {
-      "id": "P30-T5",
-      "title": "P30-T5 (gate repair) \u2014 restate the D101 docstring without the renderer-boundary literal",
-      "description": "The P30 build left the full suite red on exactly one test: `tests/test_lwc_overlays.py::TestRendererBoundary::test_P6_T10_T12_no_out_of_scope_surface` reports `out-of-scope residue: [\"ui/lwc_view.py: 'QWebChannel'\"]`. P30-T1's D101 docstring at `ui/lwc_view.py:3109` names the transport class while explaining why the page cannot read the shim's return value; the P6 fence forbids that literal in `ui/lwc_view.py` on purpose (ESC-072: assert the property, not the word). **Fix the wording, never the fence.** The decided replacement sentence, verbatim: `The page cannot see the shim's answer \u2014 a bridge call returns` / `before the page can read it \u2014 so the refusal is reported here \u2014` / `once \u2014 and the router op the shim publishes is what drives the` / `page's pressed state.` It keeps both shipped facts (the page cannot see the shim's answer because a bridge call returns before the page can read it; the refusal is reported here once and the published router op drives the pressed state) and contains no forbidden token. Change no code, no other line of the file, and nothing under `tests/`.",
-      "agent": "build_worker",
-      "task_type": "build",
-      "dependencies": [
-        "P30-T1"
-      ],
-      "acceptance_criteria": [
-        {
-          "id": "AC-P30-05-RESIDUE",
-          "criterion": "Given `ui/lwc_view.py`, When the renderer-boundary fence runs, Then the forbidden literal occurs nowhere in the file and `tests/test_lwc_overlays.py::TestRendererBoundary::test_P6_T10_T12_no_out_of_scope_surface` is green. (Measurable: the node passes; it is RED before the edit with exactly `[\"ui/lwc_view.py: 'QWebChannel'\"]`.)"
-        },
-        {
-          "id": "AC-P30-05-MEANING",
-          "criterion": "Given the rewritten docstring of `_on_page_control_pressed`, Then it still states both shipped facts: (i) the page cannot see the shim's answer (a bridge call returns before the page can read it), and (ii) a refused press is reported here exactly once and the router op the shim publishes drives the page's pressed state. (Measurable: the docstring text read at the site.)"
-        },
-        {
-          "id": "AC-P30-05-SCOPE",
-          "criterion": "Given the working tree after this task, Then the only path this task writes is `ui/lwc_view.py`, and within it the `git diff` hunks lie inside `_on_page_control_pressed`'s docstring while that method's body and every import are byte-identical; `git diff --name-only -- tests/` prints nothing. Any file modified concurrently by another agent (e.g. `docs/requirements/requirements.md`, modified 2026-11-20 15:25 during this planning run) is not this task's write, is neither reverted nor counted, and is named in the result. (Measurable: `git diff -- ui/lwc_view.py`, `git diff --name-only -- tests/`.)"
-        }
-      ],
-      "tests": [
-        {
-          "test_id": "P30-T5-01",
-          "linked_acceptance_criterion": [
-            "AC-P30-05-RESIDUE"
-          ],
-          "type": "unit",
-          "description": "Run the **unmodified** fence node `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest \"tests/test_lwc_overlays.py::TestRendererBoundary::test_P6_T10_T12_no_out_of_scope_surface\" tests/test_p30_fence.py -q`. First reproduce the RED (record the exact failure line in the result), then re-run after the wording edit.",
-          "expected_result": "Before the edit the fence node fails with exactly `out-of-scope residue: [\"ui/lwc_view.py: 'QWebChannel'\"]`; after the edit both files pass. `tests/test_lwc_overlays.py` is never edited, loosened or skipped, and `tests/test_p30_fence.py` (read-only) stays green."
-        },
-        {
-          "test_id": "P30-T5-02",
-          "linked_acceptance_criterion": [
-            "AC-P30-05-MEANING"
-          ],
-          "type": "manual",
-          "description": "Read the docstring at the site (`sed -n '3103,3124p' ui/lwc_view.py`) and check both facts are still stated in prose naming no forbidden literal.",
-          "expected_result": "The docstring states that the page cannot see the shim's answer because a bridge call returns before the page can read it, that the refusal is reported here once, and that the router op the shim publishes drives the page's pressed state. No `QWebChannel`, `watchlist`, `dock`, `pyqtgraph` or any other fence token appears."
-        },
-        {
-          "test_id": "P30-T5-03",
-          "linked_acceptance_criterion": [
-            "AC-P30-05-SCOPE"
-          ],
-          "type": "manual",
-          "description": "From the repo root run `git diff -U0 -- ui/lwc_view.py` and `git diff --name-only -- tests/`.",
-          "expected_result": "The only changed lines are the docstring sentence(s) of `_on_page_control_pressed` (no executable line, no import, no signature changed) and `git diff --name-only -- tests/` prints nothing \u2014 the fence test is provably unmodified. Any other path in `git diff --name-only` is reported as another agent's concurrent write (notably `docs/requirements/requirements.md`), never reverted by this task."
-        }
-      ],
-      "expected_artifacts": [
-        "`ui/lwc_view.py` \u2014 the `_on_page_control_pressed` docstring restated without the forbidden literal; every other byte unchanged"
-      ],
-      "touches_files": [
-        "ui/lwc_view.py"
-      ],
-      "doc_required": false,
-      "inputs": [
-        "the RED fence failure naming `ui/lwc_view.py: 'QWebChannel'`",
-        "`tests/test_lwc_overlays.py` \u00a7 `TestRendererBoundary` (read-only): `SOURCES` = `ui/lwc_view.py` + `chart_assets/lwc/overlays.js`; `FORBIDDEN` includes the literal `QWebChannel` (plain substring check), while `pyqtgraph` alone has the ESC-072 property-based exception \u2014 the literal has no exception"
-      ],
-      "outputs": [
-        "a green renderer-boundary fence with the fence itself untouched",
-        "a docstring that still explains why the refusal is reported in Python rather than read by the page"
-      ],
-      "status": "done",
-      "size": "S",
-      "context": {
-        "read_files": [
-          {
-            "path": "ui/lwc_view.py",
-            "lines": "3100-3126",
-            "why": "edit: only the `_on_page_control_pressed` docstring (3108-3114) \u2014 restate it as the description's verbatim sentence; read-only: the method body below stays byte-identical"
-          },
-          {
-            "path": "tests/test_lwc_overlays.py",
-            "lines": "439-495",
-            "why": "read-only: the fence contract (`SOURCES`, `FORBIDDEN`, the `pyqtgraph` exception) \u2014 do not edit, loosen or skip this file"
-          }
-        ],
-        "contracts": [
-          {
-            "ref": "ui/lwc_view.py:_on_page_control_pressed",
-            "status": "existing"
-          }
-        ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#Phase P30",
-        "requirement_ids": [
-          "AC-D101.1"
-        ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest \"tests/test_lwc_overlays.py::TestRendererBoundary::test_P6_T10_T12_no_out_of_scope_surface\" tests/test_p30_fence.py -q",
-        "memory_refs": [
-          "offscreen"
-        ],
-        "needs_graphify": false,
-        "size": "S"
-      }
-    },
-    {
-      "id": "P30-T6",
-      "title": "P30-T6 (gate repair) \u2014 the DG116 clause compares to the phase base, not to HEAD",
-      "description": "`tests/test_d64_batch_gate.py::test_p22_t5_ac2_shared_seam_record` ends with a DG116 clause that asserts no tracked file under `tests/` differs from `HEAD` (`git status --porcelain -- tests/`). That reddens on **any** uncommitted phase work \u2014 it has cost four verification runs in this session and every phase build hits it \u2014 while a **committed** scope breach is invisible to it. Decide and implement the phase-relative form: compare `git diff --name-only <phase-base> -- tests/` and flag only paths outside the phase's declared `tests/` footprint. **Derivation (stated):** the base and the footprint are read from `docs/tasks/task-graph.json` \u2014 `meta.baseline_commit` (a standing convention: P28 `ef04c5a`, P29 `3b92ce6`, P30 `956f9f8`) and each task's `touches_files`, filtered to paths starting `tests/`. No hardcoded phase path list and no hardcoded base: the same clause keeps working for P31+ because each phase's Task Manager records both. Resolve the base with `git rev-parse --verify <base>^{commit}` and require `git merge-base --is-ancestor <base> HEAD`; if `meta.baseline_commit` is absent or unresolvable, fail with a message naming the missing key \u2014 never fall back to `HEAD`. Keep every other assertion in the file byte-for-byte: AC1's requirements pin, the DG114 source/axisProbe/matrix-suite block, the DG115 CROSSHAIR/Magnet block, and AC3's guard re-pin (the two guard files `tests/test_p20_proxy_guard.py`/`tests/test_d60_follow_offset.py` diff `docs/requirements/requirements.md` only \u2014 they are **not** second copies of this rule and must not be edited). Untracked new files stay out of scope exactly as before (`??` was already ignored): a worker's in-progress new suite must not redden the gate mid-wave.",
-      "agent": "build_worker",
-      "task_type": "build",
-      "dependencies": [],
-      "acceptance_criteria": [
-        {
-          "id": "AC-P30-06-BASE",
-          "criterion": "Given the phase task graph, Then the DG116 comparison is made against `meta.baseline_commit` (currently `956f9f8`), verified to resolve and to be an ancestor of `HEAD`, and never against `HEAD` or a working-tree `status` scan; the same edit yields the same verdict whether committed or uncommitted. (Measurable: the base resolver equals the graph's value; a scratch repo shows an allowlisted edit admitted both uncommitted and committed.)"
-        },
-        {
-          "id": "AC-P30-06-ALLOWLIST",
-          "criterion": "Given the phase graph's declared footprint, Then the allowlist is exactly the `tests/` subset of every task's `touches_files` (for P30: the four P30 suites plus this gate file), is asserted disjoint from `tests/test_toolbar_scroll_d19.py` and `tests/test_toolbar_d20.py`, and any other `tests/` path that differs from the base is reported by name. (Measurable: derivation compared against an independent read of the graph; a scratch-repo unlisted edit is reported.)"
-        },
-        {
-          "id": "AC-P30-06-PRESERVE",
-          "criterion": "Given `tests/test_d64_batch_gate.py`, Then every other assertion is unchanged \u2014 AC1's marker/tech-stack/additive-requirements pin, DG114's seven source assertions plus the two suite-presence checks, DG115's crosshair mode/name and no-Magnet check, and AC3's guard re-pin (`\"diff\", \"HEAD\"` and `stdout.strip() == \"\"` still present in both guard files, collection intact, node `tz_format` suite green) \u2014 and the DG116 node plus AC3 pass. AC1's *runtime* status is recorded in the result, not asserted: it pins `git diff HEAD` on `docs/requirements/requirements.md`, which another agent may legitimately be editing mid-phase (4 removed lines present on 2026-11-20 15:25), so it is green once that edit is committed. (Measurable: the assertions are present verbatim; the three named nodes pass.)"
-        },
-        {
-          "id": "AC-P30-06-SCOPE",
-          "criterion": "Given the working tree after this task, Then the only path this task creates or modifies is `tests/test_d64_batch_gate.py`; `tests/test_lwc_overlays.py`, the two guard files and every production file are byte-identical to baseline `9425555`. Any file modified concurrently by another agent (e.g. `docs/requirements/requirements.md`, 2026-11-20 15:25) is not this task's write and is neither reverted nor counted. (Measurable: `git diff --name-only`, plus `git diff` for the named files.)"
-        }
-      ],
-      "tests": [
-        {
-          "test_id": "P30-T6-01",
-          "linked_acceptance_criterion": [
-            "AC-P30-06-BASE"
-          ],
-          "type": "unit",
-          "description": "New `tests/test_d64_batch_gate.py::test_p30_t6_dg116_phase_base_scope_fence`: in `tmp_path` run `git init -q`, write `tests/listed.py` and `tests/unlisted.py`, `git add -A` and commit with `-c user.name=gate -c user.email=gate@example.invalid -c commit.gpgsign=false`; take `base = rev-parse HEAD`. Then (a) modify `tests/listed.py` uncommitted, (b) commit it, (c) modify `tests/unlisted.py`, calling `_scope_breaches(repo, base, frozenset({'tests/listed.py'}))` after each step. Separately, in the live repo assert `_phase_graph()[0]` equals `docs/tasks/task-graph.json` `meta.baseline_commit` and that `git merge-base --is-ancestor <base> HEAD` succeeds.",
-          "expected_result": "(a) `[]` and (b) `[]` \u2014 the uncommitted and committed allowlisted edit both pass, which is the defect fixed; (c) `['tests/unlisted.py']` \u2014 a real breach still reddens. The live base equals the graph's value and is an ancestor of `HEAD`. No network, no `HEAD` comparison, no mutation of the real repo."
-        },
-        {
-          "test_id": "P30-T6-02",
-          "linked_acceptance_criterion": [
-            "AC-P30-06-ALLOWLIST"
-          ],
-          "type": "unit",
-          "description": "New `tests/test_d64_batch_gate.py::test_p30_t6_dg116_allowlist_derivation`: read `docs/tasks/task-graph.json` independently in the test, compute `{p for t in tasks for p in t['touches_files'] if p.startswith('tests/')}` and assert `_phase_test_allowlist()` equals it; assert the set is disjoint from `{'tests/test_toolbar_scroll_d19.py', 'tests/test_toolbar_d20.py'}`; feed `_scope_breaches`'s filter a diff line naming `tests/test_toolbar_d20.py` and assert it is reported.",
-          "expected_result": "The allowlist is exactly the graph's derived `tests/` footprint (no hardcoded phase list that could drift), never contains a D19/D20 fixture, and a fixture path is reported as a breach while an allowlisted path is not. Phase-agnostic: the expected set is recomputed, so P31 does not need to edit this test."
-        },
-        {
-          "test_id": "P30-T6-03",
-          "linked_acceptance_criterion": [
-            "AC-P30-06-PRESERVE",
-            "AC-P30-06-SCOPE"
-          ],
-          "type": "integration",
-          "description": "Run the DG116 node and AC3 deterministically: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest \"tests/test_d64_batch_gate.py::test_p22_t5_ac2_shared_seam_record\" \"tests/test_d64_batch_gate.py::test_p22_t5_ac3_guards_adjudicated_and_page_core_green\" -q`; then run the whole file (`... -m pytest tests/test_d64_batch_gate.py -q`) and record AC1's outcome separately without treating it as this task's verdict; then `git diff --name-only` and `git diff --name-only 9425555 -- tests/` from the repo root.",
-          "expected_result": "The DG116 node and AC3 pass; AC1's outcome is recorded in the result with its cause if red (`git diff HEAD` on `docs/requirements/requirements.md` shows 4 removed lines from another agent's concurrent edit \u2014 it clears on that commit). DG114/DG115/AC3 assertions are untouched; `git diff --name-only 9425555 -- tests/` names only `tests/test_d64_batch_gate.py`; `tests/test_lwc_overlays.py` and both guard files are unmodified; `docs/requirements/requirements.md` is reported as another agent's write and left alone."
-        }
-      ],
-      "expected_artifacts": [
-        "`tests/test_d64_batch_gate.py` \u2014 the DG116 clause compares `tests/` to the phase base with the graph-derived allowlist; `_phase_graph()`/`_phase_test_allowlist()`/`_scope_breaches()` helpers; the two new tests; every other assertion unchanged"
-      ],
-      "touches_files": [
-        "tests/test_d64_batch_gate.py"
-      ],
-      "doc_required": false,
-      "inputs": [
-        "`docs/tasks/task-graph.json` `meta.baseline_commit` (`956f9f8`) and every task's `touches_files` (P30: four P30 suites + this gate file; the file must be in its own allowlist or it reddens on its own edit)",
-        "the current DG116 tail: `git status --porcelain -- tests/`, ignoring `??`",
-        "the two D19/D20 fixture files the property protects: `tests/test_toolbar_scroll_d19.py`, `tests/test_toolbar_d20.py`"
-      ],
-      "outputs": [
-        "a batch gate that is green whether the phase is committed or uncommitted, and still red on a committed scope breach",
-        "the graph-recorded phase base as the single source for the fence, maintained by each phase's Task Manager"
-      ],
-      "status": "done",
-      "size": "S",
-      "context": {
-        "read_files": [
-          {
-            "path": "tests/test_d64_batch_gate.py",
-            "lines": "1-157",
-            "why": "edit: the DG116 tail of `test_p22_t5_ac2_shared_seam_record` plus new module helpers and two tests; read-only: the module docstring, AC1's requirements pin, the DG114/DG115 blocks and all of AC3"
-          },
-          {
-            "path": "tests/test_p30_fence.py",
-            "lines": "30-50",
-            "why": "read-only: the phase-delta convention \u2014 a git diff is a build artefact, not a pytest assertion; this repair is the deliberate exception because the clause must be green mid-phase"
-          }
-        ],
-        "contracts": [
-          {
-            "ref": "tests/test_d64_batch_gate.py:_git",
-            "status": "existing"
-          },
-          {
-            "ref": "tests/test_d64_batch_gate.py:test_p22_t5_ac2_shared_seam_record",
+            "ref": "ui/lwc_view.py:set_series",
             "status": "existing"
           },
           {
             "status": "new",
-            "module": "tests/test_d64_batch_gate.py",
-            "signature": "GRAPH = REPO / \"docs\" / \"tasks\" / \"task-graph.json\"\nD19_D20_FIXTURES = frozenset({\"tests/test_toolbar_scroll_d19.py\", \"tests/test_toolbar_d20.py\"})\n\ndef _phase_graph(graph_path: Path = GRAPH) -> tuple[str, frozenset[str]]:\n    \"\"\"(meta.baseline_commit, every task's tests/ touches_files) \u2014 the phase's declared base + test footprint.\"\"\"\n\ndef _phase_test_allowlist(graph_path: Path = GRAPH) -> frozenset[str]: ...\n\ndef _scope_breaches(repo: Path, base: str, allowlist: frozenset[str]) -> list[str]:\n    \"\"\"Sorted `tests/` paths that differ from `base` and are not in `allowlist` (untracked files never appear in git diff).\"\"\"\n\n# DG116 tail, replacing the `git status --porcelain -- tests/` block:\nbase, allowlist = _phase_graph()\n_git(\"merge-base\", \"--is-ancestor\", base, \"HEAD\")\nassert allowlist.isdisjoint(D19_D20_FIXTURES), ...\nbreaches = _scope_breaches(REPO, base, allowlist)\nassert not breaches, (...)"
-          }
-        ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#Phase P30",
-        "requirement_ids": [
-          "AC-D64.2"
-        ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest \"tests/test_d64_batch_gate.py::test_p22_t5_ac2_shared_seam_record\" \"tests/test_d64_batch_gate.py::test_p30_t6_dg116_phase_base_scope_fence\" \"tests/test_d64_batch_gate.py::test_p30_t6_dg116_allowlist_derivation\" -q",
-        "memory_refs": [
-          "offscreen"
-        ],
-        "needs_graphify": false,
-        "size": "S"
-      }
-    },
-    {
-      "id": "P30-T7",
-      "title": "P30-T7 (hash re-pin) \u2014 re-pin the protected requirements span after the owner-approved RG-P7-1 / RG-P7-2 / RG-D23-1 closures landed inside it",
-      "description": "The owner-approved 2026-11-20 record corrections (closure of `RG-P7-1`, `RG-P7-2` and `RG-D23-1`) edited `docs/requirements/requirements.md` inside the span pinned by `PROTECTED_SPAN_SHA256`, so the span's digest moved from `ffa6ff6f470f9175c8b5e813e7feed33e84185e9d80faec52e14367608c1ff3a` to `4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede` (boundaries unchanged: `text.index(\"This is an existing repository.\")` -> `text.index(\"\\n### D53 \")`; 531,306 -> 532,623 bytes) and three stale literals remain: `tests/test_p14_cache_guard.py` `PROTECTED_SPAN_SHA256` (line 84) and the hardcoded `expected` in `test_p28_t14_pin_matches_live_span` (line 454), and `tests/test_p15_surfacing.py` `PROTECTED_SPAN_SHA256` (line 77). Move exactly those three literals to the new digest and extend each site's audit comment (see AC-P30-07-AUDIT) \u2014 nothing else: span boundaries, extraction expressions, the exact-equality comparison and every marker/heading assertion stay byte-identical, and no containment or `startswith` relaxation is ever introduced. The three currently-red nodes (`test_p14_cache_guard.py::test_t34_history_markers_intact`, `::test_p28_t14_pin_matches_live_span`, `tests/test_p15_surfacing.py::test_t33_history_markers_intact`) fail on the digest assertion only.",
-      "agent": "build_worker",
-      "task_type": "build",
-      "dependencies": [],
-      "acceptance_criteria": [
-        {
-          "id": "AC-P30-07-PIN",
-          "criterion": "Given `docs/requirements/requirements.md` in its current owner-approved 2026-11-20 state, When the three pin literals are read, Then each equals `4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede` \u2014 the sha256 of the live span from `text.index(\"This is an existing repository.\")` up to (excluding) `text.index(\"\\n### D53 \")`, 532,623 bytes \u2014 and the previous value `ffa6ff6f470f9175c8b5e813e7feed33e84185e9d80faec52e14367608c1ff3a` occurs nowhere in either test file. (Measurable: the three literals read at their sites; `grep -c` for the old digest returns 0 in both files; live digest recomputed with `hashlib.sha256(span.encode()).hexdigest()`.)"
-        },
-        {
-          "id": "AC-P30-07-PIN-ONLY",
-          "criterion": "Given both guard files after this task, Then the pin stays a **pin only**: the span-extraction expressions (`start = text.index(\"This is an existing repository.\")`, `span = text[start : text.index(\"\\n### D53 \")]`) and the exact-equality comparison (`hashlib.sha256(span.encode()).hexdigest() == PROTECTED_SPAN_SHA256`) are byte-identical, no containment/`startswith`/tolerance form appears, no test is skipped, marked or loosened, and every marker/heading assertion in `test_t34_history_markers_intact` and `test_t33_history_markers_intact` is untouched. (Measurable: `test_p28_t14_repin_is_pin_only` passes, and `git diff -U0 956f9f8 -- tests/test_p14_cache_guard.py tests/test_p15_surfacing.py` changes only digest-literal lines and `#` comment lines.)"
-        },
-        {
-          "id": "AC-P30-07-AUDIT",
-          "criterion": "Given each of the three sites, Then its adjacent audit comment (a) names this re-pin's authorising record \u2014 the 2026-11-20 closure of `RG-P7-1`, `RG-P7-2` and `RG-D23-1`; (b) says what moved inside the span \u2014 the Current Tech Stack and Constraints rows now record the shipped LWC-only engine end state with pyqtgraph removed, the `This is an existing repository.` marker sentence is restated to match, and the D23.1 record carries its reconciliation; and (c) keeps the previous P28-T14 re-pin (`RG-P29-1`) as history rather than overwriting it, so the tokens `RG-P29-1`, `Q120`, `AC-D75.1` and `2026-11-20` remain and the Q120 / `AC-D75.1` edit stays marked as outside the pin. (Measurable: the comment block above each `PROTECTED_SPAN_SHA256 = (` greps for `RG-P7-1`, `RG-P7-2`, `RG-D23-1` and the four retained tokens, and `test_p28_t14_repin_is_pin_only`'s audit-trail assertions pass.)"
-        },
-        {
-          "id": "AC-P30-07-GUARDS",
-          "criterion": "Given the four P28-T14 guard nodes, Then all four pass: `test_p14_cache_guard.py::test_t34_history_markers_intact` (markers intact and span hash equal), `::test_p28_t14_pin_matches_live_span` (recorded pin == live span digest in both fences), `::test_p28_t14_repin_is_pin_only` (anchors kept, no relaxation, audit trail present) and `test_p15_surfacing.py::test_t33_history_markers_intact` \u2014 the first and third now green because the pin equals the live span again. (Measurable: the scoped pytest command reports 4 passed.)"
-        }
-      ],
-      "tests": [
-        {
-          "test_id": "P30-T7-01",
-          "linked_acceptance_criterion": [
-            "AC-P30-07-PIN",
-            "AC-P30-07-GUARDS"
-          ],
-          "type": "unit",
-          "description": "From the repo root run `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p14_cache_guard.py::test_t34_history_markers_intact tests/test_p14_cache_guard.py::test_p28_t14_pin_matches_live_span tests/test_p14_cache_guard.py::test_p28_t14_repin_is_pin_only tests/test_p15_surfacing.py::test_t33_history_markers_intact -q` before the edit (record the RED: the three digest-only failures) and again after it.",
-          "expected_result": "Before the edit exactly three nodes fail, each on the digest assertion (`live protected span digest 4de9f5... != recorded pin ffa6ff...` / `protected requirements history span changed`), while every marker/heading assertion in those same nodes passes. After the edit `4 passed` and 0 failed."
-        },
-        {
-          "test_id": "P30-T7-02",
-          "linked_acceptance_criterion": [
-            "AC-P30-07-PIN-ONLY"
-          ],
-          "type": "unit",
-          "description": "Run `tests/test_p14_cache_guard.py::test_p28_t14_repin_is_pin_only`, which re-reads both files and asserts the three exact anchors are still present inside each fence function and that no containment / `startswith` form appears.",
-          "expected_result": "PASS: every anchor (`start = text.index(...)`, the slice to `\\n### D53 `, the exact-equality comparison) is found in each fence body and neither relaxed form is present \u2014 the re-pin introduced no tolerance and no test was skipped or loosened."
-        },
-        {
-          "test_id": "P30-T7-03",
-          "linked_acceptance_criterion": [
-            "AC-P30-07-PIN-ONLY"
-          ],
-          "type": "manual",
-          "description": "From the repo root run `git diff -U0 956f9f8 -- tests/test_p14_cache_guard.py tests/test_p15_surfacing.py` and read every changed line.",
-          "expected_result": "Every changed line is either a `#` comment line or the digest literal itself (`PROTECTED_SPAN_SHA256 = ` value line, the parenthesised string line, or the `expected = (` value in `test_p28_t14_pin_matches_live_span`); no assertion, expression, import, signature or test decorator changed. `git diff --name-only 956f9f8` shows these two files as this task's only writes (other paths, e.g. `docs/requirements/requirements.md`, `tests/test_d64_batch_gate.py`, are other agents' concurrent writes \u2014 neither reverted nor counted)."
-        },
-        {
-          "test_id": "P30-T7-04",
-          "linked_acceptance_criterion": [
-            "AC-P30-07-AUDIT"
-          ],
-          "type": "manual",
-          "description": "Read the comment block immediately above each `PROTECTED_SPAN_SHA256 = (` in both files (and the comment above `expected = (` in `test_p28_t14_pin_matches_live_span` if one is added) \u2014 e.g. `sed -n '62,95p' tests/test_p14_cache_guard.py` and `sed -n '66,85p' tests/test_p15_surfacing.py`.",
-          "expected_result": "Each comment names the 2026-11-20 closure of `RG-P7-1`, `RG-P7-2` and `RG-D23-1` as the authorising record, states what moved inside the span (Current Tech Stack / Constraints LWC-only end state with pyqtgraph removed, the marker sentence restated, the D23.1 reconciliation), and retains the previous P28-T14 / `RG-P29-1` re-pin as history \u2014 `RG-P29-1`, `Q120`, `AC-D75.1`, `2026-11-20` all still present and the Q120 / `AC-D75.1` edit still marked outside the pin. No comment line quotes a `PROTECTED_SPAN_SHA256 = (` assignment form (that would break the guard's regex), and blank separator lines inside the block stay `#`-prefixed so the block remains contiguous."
-        }
-      ],
-      "expected_artifacts": [
-        "`tests/test_p14_cache_guard.py` \u2014 `PROTECTED_SPAN_SHA256` and the `expected` in `test_p28_t14_pin_matches_live_span` re-pinned to the new digest; audit comment extended, prior P28-T14 record retained",
-        "`tests/test_p15_surfacing.py` \u2014 `PROTECTED_SPAN_SHA256` re-pinned to the new digest; audit comment extended, prior P28-T14 record retained",
-        "a recorded RED-before / GREEN-after for the four guard nodes in `docs/build/results/P30-T7.json`"
-      ],
-      "touches_files": [
-        "tests/test_p14_cache_guard.py",
-        "tests/test_p15_surfacing.py"
-      ],
-      "doc_required": false,
-      "inputs": [
-        "the live span digest supplied by the Requirements Analyst: `4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede` (previous `ffa6ff6f470f9175c8b5e813e7feed33e84185e9d80faec52e14367608c1ff3a`; span boundaries unchanged, 531,306 -> 532,623 bytes)",
-        "the owner-approved 2026-11-20 requirements working-tree edit inside the span: marker sentence (line 416), Current Tech Stack / Constraints rows (lines 561+, 594+), and the D23.1 record's reconciliation",
-        "the P28-T14 guard suite in `tests/test_p14_cache_guard.py` (pin matches live span, pin-only, audit-trail assertions)"
-      ],
-      "outputs": [
-        "three digest literals equal to the live span digest",
-        "a green P28-T14 guard suite with the fences structurally unchanged",
-        "audit comments traceable to the 2026-11-20 RG-P7-1 / RG-P7-2 / RG-D23-1 closures, with the P28-T14 / RG-P29-1 re-pin preserved as history"
-      ],
-      "status": "done",
-      "size": "S",
-      "context": {
-        "read_files": [
-          {
-            "path": "tests/test_p14_cache_guard.py",
-            "lines": "60-90",
-            "why": "edit: the pin comment block and `PROTECTED_SPAN_SHA256` (line 84) \u2014 new digest + authorising-record comment; keep blank separator lines `#`-prefixed"
-          },
-          {
-            "path": "tests/test_p14_cache_guard.py",
-            "lines": "418-530",
-            "why": "edit: `expected` at line ~454 inside `test_p28_t14_pin_matches_live_span`; read-only: `test_t34_history_markers_intact`'s marker assertions and `test_p28_t14_repin_is_pin_only`'s anchors/audit-token list \u2014 do not change them"
-          },
-          {
-            "path": "tests/test_p15_surfacing.py",
-            "lines": "64-82",
-            "why": "edit: the pin comment block and `PROTECTED_SPAN_SHA256` (line 77) \u2014 same two changes as the p14 site"
-          },
-          {
-            "path": "tests/test_p15_surfacing.py",
-            "lines": "405-450",
-            "why": "read-only: `test_t33_history_markers_intact`'s marker assertions and exact-equality comparison \u2014 byte-identical after the edit"
-          }
-        ],
-        "contracts": [
-          {
-            "ref": "tests/test_p14_cache_guard.py:test_p28_t14_pin_matches_live_span",
-            "status": "existing"
-          },
-          {
-            "ref": "tests/test_p14_cache_guard.py:test_p28_t14_repin_is_pin_only",
-            "status": "existing"
-          },
-          {
-            "ref": "tests/test_p15_surfacing.py:test_t33_history_markers_intact",
-            "status": "existing"
+            "signature": "def _log_append(self, op: dict) -> None:",
+            "module": "ui/lwc_bridge.py"
           },
           {
             "status": "new",
-            "signature": "PROTECTED_SPAN_SHA256 = \"4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede\"",
-            "module": "tests/test_p14_cache_guard.py"
+            "signature": "def _drop_series_entries(self, series: str) -> None:",
+            "module": "ui/lwc_bridge.py"
+          },
+          {
+            "status": "new",
+            "signature": "def _slot_matches(self, idx: int, op: dict) -> bool:",
+            "module": "ui/lwc_bridge.py"
+          },
+          {
+            "status": "new",
+            "signature": "self._live_log_index: dict[str, dict[int, int]] = {}  # series -> ts -> _op_log slot",
+            "module": "ui/lwc_bridge.py"
           }
         ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#Phase P30",
+        "architecture_ref": "docs/architecture.md#Phase P31",
+        "plan_ref": "docs/plan.md#Phase P31",
         "requirement_ids": [
-          "AC-P28-03",
-          "RG-P7-1",
-          "RG-P7-2",
-          "RG-D23-1"
+          "D105",
+          "D106",
+          "D108",
+          "D69",
+          "R194"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p14_cache_guard.py::test_t34_history_markers_intact tests/test_p14_cache_guard.py::test_p28_t14_pin_matches_live_span tests/test_p14_cache_guard.py::test_p28_t14_repin_is_pin_only tests/test_p15_surfacing.py::test_t33_history_markers_intact -q",
+        "test_command": "node --test chart_assets/lwc/ && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p31_page_path.py tests/test_d69_d70_bridge_contract.py tests/test_p11_symbol_memory.py tests/test_d99_page_ready_delivery.py tests/test_lwc_bridge.py tests/test_lwc_time_parity.py tests/test_d67_forming_candle.py tests/test_lwc_popouts.py tests/test_d104_stale_claims.py tests/test_p7_w1_coalesce.py tests/test_lwc_alarms.py tests/test_lwc_studies.py -m 'not webengine' -q",
         "memory_refs": [
-          "offscreen"
+          "offscreen",
+          "lwc"
         ],
         "needs_graphify": false,
-        "size": "S"
-      }
+        "size": "M"
+      },
+      "generation": 3
     },
     {
-      "id": "P30-T8",
-      "title": "P30-T8 (record lockstep) \u2014 re-point the fence at the corrected map claim, make the three pin comments precise, and correct `memory_bytes`' docstring",
-      "description": "Close the three build-owned ESC-140/ESC-141/ESC-142 residues left after T1\u2013T7. (a) `tests/test_p30_fence.py`'s map case still asserts the withdrawn sentence `no existing suite is edited`, so Plan's corrected note makes the suite red (19 passed, 1 failed): re-point it at `Three existing suites are edited`, the two history-fence filenames and the re-pin digest fragment `4de9f5642c`, and make it fail again if the map regresses to the withdrawn claim. (b) Three pin comments claim the marker sentence 'was restated'; only the preamble sentence adjacent to it was corrected and the marker is byte-identical \u2014 reword the comments, changing no digest, boundary or assertion. (c) `LwcChartView.memory_bytes`' docstring still calls the bridge replay log 'the one structure that grows with traffic', contradicting AR-P30-6; make it describe the buckets actually measured. **Do not** edit `docs/codebase-map.md`, `usage.md` or anything under `docs/requirements/` (all owned by other agents, already done), and **do not** delete the map assertion, relax the digest pin, or add a test to the two history-fence files.",
+      "id": "P31-T4",
+      "title": "P31-04 \u2014 the fence and the phase record: history intact, the DG140 structural guard, the pins, the scope listing",
+      "description": "Land the phase's evidence as one suite that can fail for the right reason: the `D1`\u2013`D109` history fence, the frozen-value pins read off the live modules, DG140's structural guard (`ast` op-construction set, the session never talking to the page, its `QTimer` name set, the `tick_price`/`tick_size` consumer counts), and the scope record \u2014 the union of `git diff --name-only <meta.baseline_commit>` and untracked files inside the P31 allowlist, with any shipped `chart_assets/lwc/` change a red. The `docs/codebase-map.md` P31 note is Plan-owned and asserted read-only. G7 is recorded as owner-run and claimed by no case.",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [
-        "P30-T3",
-        "P30-T4",
-        "P30-T6",
-        "P30-T7"
+        "P31-T1",
+        "P31-T2",
+        "P31-T3"
       ],
       "acceptance_criteria": [
         {
-          "id": "AC-P30-08-MAP",
-          "criterion": "Given the corrected `docs/codebase-map.md` P30 note and `tests/test_p30_fence.py`, When `test_the_map_carries_the_p30_note_and_every_prior_annotation` runs, Then it asserts the note says `Three existing suites are edited`, names both history fences (`tests/test_p14_cache_guard.py`, `tests/test_p15_surfacing.py`) and cites the re-pin digest fragment `4de9f5642c`; it rejects the withdrawn present-tense claim `no existing suite is edited`; and it keeps every pre-existing assertion (the six suite names, `chart.test.js` + `harness is untouched`, `G7 is owner-run and not claimed`, every prior annotation). The check is a **re-point, never a deletion**: a note carrying the withdrawn claim and lacking the corrected one must make it fail."
+          "id": "AC-D109.3",
+          "criterion": "Given `docs/requirements/requirements.md`, Then the marker sentence `This is an existing repository.` is present, the `D1`\u2013`D104` defect record is present per id (a heading at its existing level), `AC-D1.1`\u2013`AC-D104.3` plus `AC-D105.1`\u2013`AC-D109.3` are present, A1\u2013A257 and R1\u2013R199 are present, every pre-existing phase `Status:` marker is present, and the `Current Tech Stack` section is present and names exactly one chart engine. (Measurable: marker/heading/id presence per artifact; a missing id fails.)"
         },
         {
-          "id": "AC-P30-08-COMMENTS",
-          "criterion": "Given the three pin comments \u2014 `tests/test_p14_cache_guard.py` above `PROTECTED_SPAN_SHA256 = (` and above `expected = (` inside `test_p28_t14_pin_matches_live_span`, and `tests/test_p15_surfacing.py` above `PROTECTED_SPAN_SHA256 = (` \u2014 When read, Then each says the **preamble sentence adjacent to the `This is an existing repository.` marker** was corrected to match and that the marker sentence itself is **byte-identical**, none says the marker sentence was restated, and nothing else moves: the three digest literals stay `4de9f5642c\u2026`, the span-extraction expressions and the exact-equality comparison stay byte-identical, every assertion stays, and both fence modules pass unchanged in substance."
+          "id": "PINS",
+          "criterion": "Given the live modules (not prose), Then `realtime_bars.RT_BAR_SECONDS == 5`; `LwBridge.COALESCE_MS == 33` and `LwBridge.LIVE_OPS == frozenset({\"update_bar\"})`; `ENVELOPE_VERSION == 1`; `CHANNELS` is unchanged; `S0_TICKS` is one of the registry's types and is in `_replay_subscriptions`' include set; `IBBridge.tick_price`'s signature is `(int, int, float)`; `MainWindow._LAST_TRADE_TICK_TYPE == 4`; `TickerSession.on_tick_price`'s signature is `(self, req_id, price, trade_ts=None)`; `BarAggregator.push`'s signature is unchanged and `push_tick` returns a 2-tuple; `LwcChartView.update_live_bar`'s signature is `(self, bar)`; `md_line_guard.MD_LINE_CAP == 100`; `_guard_md_lines`' and `SubscriptionManager.replay_all`'s signatures are unchanged. (Measurable: import + `inspect.signature`.)"
         },
         {
-          "id": "AC-P30-08-MEMORY",
-          "criterion": "Given `LwcChartView.memory_bytes`, When its docstring and its return value are read, Then the docstring no longer calls the bridge replay log `the one structure that grows with traffic`, names the five per-channel replay logs as **not counted** here (AR-P30-6) and as cleared by `release_resources`, and the returned dict is unchanged in shape: `set(result['buckets']) == MEMORY_BUCKETS` and top-level keys `bridge`, `bars`, `buckets`, `engine`, `read_only`, `total_bytes`."
+          "id": "DG140",
+          "criterion": "Given every module under `ui/`, `services/`, `data/` and `ibkr/` parsed with `ast`, Then the module set holding an op-construction dict literal (`\"op\" == \"update_bar\"` and a `series` key) is exactly {`ui/lwc_view.py`, `ui/lwc_bridge.py`}; `ui/ticker_session.py` has no `send_ops`/`send_channel` attribute and no op literal; its `QTimer` attribute-name set is exactly {`_history_wave_timer`, `_silence_timer`, `_wave_continue_timer`, `_prime_timer`} and it never names `COALESCE_MS`; `b.tick_price` has exactly three consumer connections and `tick_size` exactly one. (Measurable: `ast` per module; a structural failure names its own module.)"
         },
         {
-          "id": "AC-P30-08-SCOPE",
-          "criterion": "Given this task's footprint, When the working tree is diffed, Then exactly the four declared files changed \u2014 `tests/test_p30_fence.py`, `tests/test_p14_cache_guard.py`, `tests/test_p15_surfacing.py`, `ui/lwc_view.py` \u2014 and `docs/codebase-map.md`, `usage.md` and everything under `docs/requirements/` were not written by this task (another agent's concurrent write there is named in the result, never reverted)."
+          "id": "SCOPE",
+          "criterion": "Given the run's baseline commit read from `docs/tasks/task-graph.json` `meta.baseline_commit`, Then the union of `git diff --name-only <baseline>` and the untracked files is a subset of the P31 allowlist (the four production files, the four new `tests/` modules, the one new node suite, the two declared existing-suite edits, and `docs/`), any changed shipped `chart_assets/lwc/` file (`chart.js`, `envelope.js`, `primitives.js`, the vendored bundle) is a red, and `docs/codebase-map.md` carries the P31 note (four moved rows, five new suites, the no-new-module/no-shipped-page-asset statement, the G7 sentence). (Measurable: git listing + map text.)"
         }
       ],
       "tests": [
         {
-          "test_id": "P30-T8-01",
+          "test_id": "P31-T4-01",
+          "linked_acceptance_criterion": [
+            "AC-D109.3"
+          ],
           "type": "unit",
-          "linked_acceptance_criterion": "AC-P30-08-MAP",
-          "description": "Run the unmodified-by-name map case against the corrected map: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p30_fence.py::test_the_map_carries_the_p30_note_and_every_prior_annotation -q`. RED before the edit (the withdrawn sentence is gone from the map), GREEN after.",
-          "expected_result": "Before: one failing assertion on the withdrawn `no existing suite is edited` string (19 passed, 1 failed in the module). After: the case passes \u2014 the note carries `Three existing suites are edited`, both history-fence filenames and `4de9f5642c`, and the six-suite / `harness is untouched` / G7 assertions are still present and still asserted."
+          "description": "`tests/test_p31_fence.py`: the history fence reads `docs/requirements/requirements.md` and asserts each named artefact \u2014 the marker sentence, a heading per `D1`\u2013`D104`, every `AC-D*` id, A1\u2013A257, R1\u2013R199, each pre-existing phase `Status:` marker, and the `Current Tech Stack` section with exactly one chart engine.",
+          "expected_result": "Every named artefact is present; the test fails naming any missing id, heading or marker, and fails if the tech-stack section names zero or two chart engines."
         },
         {
-          "test_id": "P30-T8-02",
+          "test_id": "P31-T4-02",
+          "linked_acceptance_criterion": [
+            "PINS"
+          ],
           "type": "unit",
-          "linked_acceptance_criterion": "AC-P30-08-MAP",
-          "description": "`test_the_map_note_check_reddens_on_the_withdrawn_claim`: feed the live note and a regressed copy of it (with `P30_EDIT_CLAIM` replaced by `WITHDRAWN_MAP_CLAIM`) to `_p30_note_problems`.",
-          "expected_result": "The live note yields an empty problem list; the regressed copy yields both a `corrected claim missing` and a `withdrawn claim still present` problem \u2014 proving the re-pointed assertion is not a tautology and would re-redden on regression."
+          "description": "The pin assertions import the live modules and compare `inspect.signature` / constant values to the frozen contracts.",
+          "expected_result": "All pins match: `RT_BAR_SECONDS == 5`, `COALESCE_MS == 33`, `LIVE_OPS == frozenset({'update_bar'})`, `ENVELOPE_VERSION == 1`, `MD_LINE_CAP == 100`, the three signatures named in the AC, `_LAST_TRADE_TICK_TYPE == 4`, and `push_tick`'s 2-tuple shape."
         },
         {
-          "test_id": "P30-T8-03",
+          "test_id": "P31-T4-03",
+          "linked_acceptance_criterion": [
+            "DG140"
+          ],
           "type": "unit",
-          "linked_acceptance_criterion": "AC-P30-08-COMMENTS",
-          "description": "`test_the_repin_comments_say_the_marker_is_byte_identical`: for each `REPIN_COMMENT_SITES` entry, extract the contiguous `#` block above the named assignment (scoped to `test_p28_t14_pin_matches_live_span` for the `expected = (` site) and flatten its whitespace.",
-          "expected_result": "All three blocks contain `4de9f5642c`, `preamble sentence` and `byte-identical`, and none contains `marker sentence was restated`."
+          "description": "Parse every module under `ui/`, `services/`, `data/` and `ibkr/` with `ast` and collect the modules holding a dict literal with `\"op\": \"update_bar\"` and a `series` key.",
+          "expected_result": "The set is exactly {`ui/lwc_view.py`, `ui/lwc_bridge.py`}; a third module constructing an op fails and the message names it."
         },
         {
-          "test_id": "P30-T8-04",
-          "type": "integration",
-          "linked_acceptance_criterion": "AC-P30-08-COMMENTS",
-          "description": "Run both history fences in full: `pytest tests/test_p14_cache_guard.py tests/test_p15_surfacing.py -q`.",
-          "expected_result": "All cases pass, including the four P30-T7 guard nodes (`test_t34_history_markers_intact`, `test_p28_t14_pin_matches_live_span`, `test_p28_t14_repin_is_pin_only`, `test_t33_history_markers_intact`): the three digest literals still read `4de9f5642c\u2026` and the audit tokens (`RG-P29-1`, `Q120`, `AC-D75.1`, `2026-11-20`, the outside-the-pin marker) are still in each pin comment."
-        },
-        {
-          "test_id": "P30-T8-05",
-          "type": "manual",
-          "linked_acceptance_criterion": "AC-P30-08-COMMENTS",
-          "description": "Run `git diff -U0 -- tests/test_p14_cache_guard.py tests/test_p15_surfacing.py` (working tree vs HEAD, which already carries P30-T7's digest re-pin) and read every changed line.",
-          "expected_result": "Every added and removed line is a comment line (leading `#` after optional indentation). No digest literal, `start =` / `span =` boundary expression, equality-comparison line or assertion appears in the diff."
-        },
-        {
-          "test_id": "P30-T8-06",
+          "test_id": "P31-T4-04",
+          "linked_acceptance_criterion": [
+            "DG140"
+          ],
           "type": "unit",
-          "linked_acceptance_criterion": "AC-P30-08-MEMORY",
-          "description": "Read `LwcChartView.memory_bytes.__doc__` and, on a fresh `LwcChartView` (`qapp` fixture), call `memory_bytes()` and inspect the returned dict.",
-          "expected_result": "The docstring contains neither `the one structure that grows with traffic` nor any exclusive traffic-growth claim; it contains `per-channel` and `AR-P30-6`. `set(result['buckets']) == MEMORY_BUCKETS` and the six top-level keys are unchanged."
+          "description": "`ast` check over `ui/ticker_session.py`: no `send_ops`/`send_channel` attribute access and no op-construction dict literal.",
+          "expected_result": "Zero matches \u2014 the session never talks to the page."
         },
         {
-          "test_id": "P30-T8-07",
-          "type": "manual",
-          "linked_acceptance_criterion": "AC-P30-08-SCOPE",
-          "description": "Run `git diff --name-only` and `git status --porcelain` from the repo root after the edits.",
-          "expected_result": "The listing is exactly the four declared files. `docs/codebase-map.md`, `usage.md` and `docs/requirements/**` are absent from this task's changes; any concurrent write there (another agent's) is named in the result and left untouched."
+          "test_id": "P31-T4-05",
+          "linked_acceptance_criterion": [
+            "DG140"
+          ],
+          "type": "unit",
+          "description": "`ui/ticker_session.py`'s `QTimer` attribute names and `COALESCE_MS` reference, plus the `b.tick_price`/`b.tick_size` consumer-connection counts in `ui/main_window.py`.",
+          "expected_result": "`QTimer` names are exactly the four pre-P31 names, `COALESCE_MS` is absent, `tick_price` has exactly three consumer connections and `tick_size` exactly one."
+        },
+        {
+          "test_id": "P31-T4-06",
+          "linked_acceptance_criterion": [
+            "SCOPE"
+          ],
+          "type": "unit",
+          "description": "Read `meta.baseline_commit` from `docs/tasks/task-graph.json`; union `git diff --name-only <baseline>` with `git ls-files --others --exclude-standard` and compare to the P31 allowlist.",
+          "expected_result": "Every changed or new path is inside the allowlist; any shipped `chart_assets/lwc/` file other than the new `historical_row.test.js` fails as a red; the test lists the offending paths."
+        },
+        {
+          "test_id": "P31-T4-07",
+          "linked_acceptance_criterion": [
+            "SCOPE"
+          ],
+          "type": "unit",
+          "description": "Read `docs/codebase-map.md` and assert the P31 note's required content.",
+          "expected_result": "The P31 note names the four moved rows (`ibkr/realtime_bars.py`, `data/bar_aggregator.py`, `ui/ticker_session.py`, `ui/main_window.py`, `ui/lwc_bridge.py` as the moved set), the five new suites, the no-new-module / no-shipped-page-asset statement and the G7 owner-run sentence."
         }
       ],
       "expected_artifacts": [
-        "`tests/test_p30_fence.py` \u2014 the map case re-pointed at the corrected claim, plus a non-tautology case and a pin-comment precision case",
-        "`tests/test_p14_cache_guard.py` \u2014 comment wording only, in the two re-pin comment blocks",
-        "`tests/test_p15_surfacing.py` \u2014 comment wording only, in the one re-pin comment block",
-        "`ui/lwc_view.py` \u2014 `memory_bytes` docstring only (no bucket, no return-shape change)",
-        "a recorded RED-before / GREEN-after for `test_the_map_carries_the_p30_note_and_every_prior_annotation` in `docs/build/results/P30-T8.json`"
+        "`tests/test_p31_fence.py` \u2014 the history fence, the pins, the DG140 `ast` guard, the scope record and the map-note assertion; the module docstring records that G7 is owner-run and claimed by no case here.",
+        "A recorded diff listing (printed by the suite on failure only) against `meta.baseline_commit` \u2014 the run's actual commit, never a hand-typed one.",
+        "No production file and no existing test case changes; `docs/codebase-map.md` is read-only for this task (Plan-owned, denied to workers) and its P31 note is already present in the run baseline."
       ],
       "touches_files": [
-        "tests/test_p30_fence.py",
-        "tests/test_p14_cache_guard.py",
-        "tests/test_p15_surfacing.py",
-        "ui/lwc_view.py"
+        "tests/test_p31_fence.py"
       ],
       "doc_required": false,
       "inputs": [
-        "the corrected `docs/codebase-map.md` P30 note (Plan-owned, read-only)",
-        "P30-T7's re-pinned digest `4de9f5642c8eb\u2026` in both history fences",
-        "ESC-140 (map/fence lockstep), ESC-141 part 3 (pin comments), ESC-142 (memory_bytes docstring)"
+        "the P31 allowlist (plan \u00a7 P31-04 item 4) and the run's baseline commit in `docs/tasks/task-graph.json`",
+        "the live modules' constants and signatures (the pins)",
+        "`docs/codebase-map.md`'s P31 note, written by Plan at the run baseline"
       ],
       "outputs": [
-        "a map assertion that follows the corrected record and reddens on regression",
-        "three precise re-pin comments with the digest, boundaries and assertions byte-identical",
-        "a `memory_bytes` docstring that describes the buckets it measures"
+        "a fence suite that fails for its own reason per artefact, not on a raw string the tree does not contain",
+        "the recorded proof that no shipped page asset changed and no out-of-scope file moved"
       ],
-      "status": "done",
       "size": "S",
+      "status": "done",
       "context": {
         "read_files": [
-          {
-            "path": "tests/test_p30_fence.py",
-            "lines": "96-150",
-            "why": "extend: the suite/memory constants the new map-claim constants sit beside"
-          },
-          {
-            "path": "tests/test_p30_fence.py",
-            "lines": "585-630",
-            "why": "extend: `test_release_clears\u2026` (memory residual) and the map case this task re-points"
-          },
-          {
-            "path": "tests/test_p14_cache_guard.py",
-            "lines": "64-98",
-            "why": "edit: the authorising comment block above `PROTECTED_SPAN_SHA256` (site 1)"
-          },
-          {
-            "path": "tests/test_p14_cache_guard.py",
-            "lines": "455-475",
-            "why": "edit: the comment block above `expected = (` inside `test_p28_t14_pin_matches_live_span` (site 2)"
-          },
-          {
-            "path": "tests/test_p14_cache_guard.py",
-            "lines": "495-545",
-            "why": "read-only: the audit-trail tokens and outside-the-pin marker `test_p28_t14_repin_is_pin_only` requires the edited block to keep"
-          },
-          {
-            "path": "tests/test_p15_surfacing.py",
-            "lines": "64-92",
-            "why": "edit: the authorising comment block above `PROTECTED_SPAN_SHA256` (site 3)"
-          },
-          {
-            "path": "ui/lwc_view.py",
-            "lines": "3509-3532",
-            "why": "edit: `memory_bytes` docstring only \u2014 the bucket dict and return shape below are unchanged"
-          },
           {
             "path": "docs/codebase-map.md",
-            "lines": "688-708",
-            "why": "read-only: the corrected P30 note (Plan-owned \u2014 do not edit it) whose claims the re-pointed assertions read"
+            "lines": "718-771",
+            "why": "read-only: the P31 note the fence asserts (moved rows, five suites, no-shipped-page-asset statement, G7 sentence) \u2014 Plan-owned; never edit it"
+          },
+          {
+            "path": "ibkr/realtime_bars.py",
+            "lines": "1-55",
+            "why": "read-only: `RT_BAR_SECONDS` and `subscribe`'s signature for the pin assertions"
+          },
+          {
+            "path": "ui/lwc_bridge.py",
+            "lines": "90-125",
+            "why": "read-only: `ENVELOPE_VERSION`, `COALESCE_MS`, `LIVE_OPS`, `KNOWN_SERIES`, `CHANNELS` values the pins compare"
+          },
+          {
+            "path": "ui/ticker_session.py",
+            "lines": [
+              "203-260",
+              "455-545"
+            ],
+            "why": "read-only: the `QTimer` attributes and the session's method surface the structural guard parses"
+          },
+          {
+            "path": "ui/main_window.py",
+            "lines": "1195-1245",
+            "why": "read-only: `_md_line_count`/`_guard_md_lines` shapes the pins and the `tick_price` consumer count read"
+          },
+          {
+            "path": "services/md_line_guard.py",
+            "lines": "1-45",
+            "why": "read-only: `MD_LINE_CAP` for the pin"
           }
         ],
         "contracts": [
           {
-            "ref": "tests/test_p30_fence.py:test_the_map_carries_the_p30_note_and_every_prior_annotation",
+            "ref": "ibkr/realtime_bars.py:subscribe",
             "status": "existing"
           },
           {
-            "ref": "tests/test_p14_cache_guard.py:test_p28_t14_repin_is_pin_only",
+            "ref": "ui/lwc_bridge.py:LIVE_OPS",
             "status": "existing"
           },
           {
-            "ref": "ui/lwc_view.py:memory_bytes",
+            "ref": "ui/lwc_bridge.py:COALESCE_MS",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:ENVELOPE_VERSION",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_bridge.py:CHANNELS",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/main_window.py:_guard_md_lines",
+            "status": "existing"
+          },
+          {
+            "ref": "services/md_line_guard.py:MD_LINE_CAP",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/subscription_manager.py:S0_TICKS",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/subscription_manager.py:replay_all",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/bridge.py:tick_price",
+            "status": "existing"
+          },
+          {
+            "ref": "ibkr/bridge.py:tick_size",
             "status": "existing"
           },
           {
             "status": "new",
-            "module": "tests/test_p30_fence.py",
-            "signature": "P30_EDIT_CLAIM = \"Three existing suites are edited\"\nHISTORY_FENCES = (\"tests/test_p14_cache_guard.py\", \"tests/test_p15_surfacing.py\")\nP30_REPIN_DIGEST_FRAGMENT = \"4de9f5642c\"\nWITHDRAWN_MAP_CLAIM = \"no existing suite is edited\"  # present tense only: the note's own correction quotes it as \"was edited\""
+            "signature": "RT_BAR_SECONDS = 5",
+            "module": "ibkr/realtime_bars.py"
           },
           {
             "status": "new",
-            "module": "tests/test_p30_fence.py",
-            "signature": "def _p30_note_problems(note: str) -> list[str]  # [] == the note carries the corrected claim; otherwise one readable problem per failed claim (missing corrected claim, withdrawn claim present, each history fence not named, digest fragment missing)"
+            "signature": "_LAST_TRADE_TICK_TYPE = 4",
+            "module": "ui/main_window.py"
           },
           {
             "status": "new",
-            "module": "tests/test_p30_fence.py",
-            "signature": "REPIN_COMMENT_SITES = ((\"tests/test_p14_cache_guard.py\", \"PROTECTED_SPAN_SHA256 = (\", None), (\"tests/test_p14_cache_guard.py\", \"expected = (\", \"def test_p28_t14_pin_matches_live_span(\"), (\"tests/test_p15_surfacing.py\", \"PROTECTED_SPAN_SHA256 = (\", None))\ndef _comment_block_above(text: str, needle: str, scope: str | None = None) -> str  # contiguous '#' lines directly above needle (scoped when a scope anchor is given), whitespace-flattened"
+            "signature": "def on_tick_price(self, req_id: int, price: float, trade_ts: int | None = None) -> None:",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "tests/test_p14_cache_guard.py",
-            "signature": "pin-comment wording, all three blocks (the same wording in tests/test_p15_surfacing.py): \"\u2026 the preamble sentence adjacent to the \\\"This is an existing repository.\\\" marker was corrected to match \u2014 the marker sentence itself is byte-identical \u2014 and the D23.1 record carries its reconciliation.\"  Comment lines only: no digest literal, boundary expression or assertion moves."
+            "signature": "def _sync_tick_line(self) -> None:",
+            "module": "ui/ticker_session.py"
           },
           {
             "status": "new",
-            "module": "ui/lwc_view.py",
-            "signature": "memory_bytes docstring clause: \"\u2026 its drawing wire items and the bridge replay log (the transport replays it after a renderer restart) \u2014 the only traffic-growing structure these buckets count; the five per-channel replay logs are not counted here (AR-P30-6) and ``release_resources`` clears them.\""
+            "signature": "def push_tick(self, trade_ts: int, price: float) -> tuple[Bar | None, bool]:",
+            "module": "data/bar_aggregator.py"
+          },
+          {
+            "status": "new",
+            "signature": "def _replace_row(self, bar) -> None:",
+            "module": "ui/lwc_view.py"
+          },
+          {
+            "status": "new",
+            "signature": "self._live_log_index: dict[str, dict[int, int]] = {}",
+            "module": "ui/lwc_bridge.py"
           }
         ],
-        "architecture_ref": "docs/architecture.md#Phase P30",
-        "plan_ref": "docs/plan.md#Phase P30",
+        "architecture_ref": "docs/architecture.md#Phase P31",
+        "plan_ref": "docs/plan.md#Phase P31",
         "requirement_ids": [
-          "AC-D104.3"
+          "AC-D109.3",
+          "DG140",
+          "R199"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p30_fence.py tests/test_p14_cache_guard.py tests/test_p15_surfacing.py tests/test_d104_stale_claims.py -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p31_fence.py -q",
         "memory_refs": [
-          "offscreen"
+          "offscreen",
+          "lwc"
         ],
         "needs_graphify": false,
         "size": "S"
-      }
+      },
+      "generation": 1
     }
   ]
 }

@@ -22,6 +22,7 @@ avoid a ui.main_window import cycle.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import time
@@ -40,7 +41,7 @@ from ibkr.contracts import footprint_cache_key  # D39: resolved-contract key
 from ibkr.error_codes import IBKRNotReady
 from ibkr.pacing import PacingExceeded, pacing_manager
 from ibkr.stream_health import StreamHealth, StreamState
-from ibkr.subscription_manager import RT_BARS
+from ibkr.subscription_manager import RT_BARS, S0_TICKS
 from ibkr.utils import parse_ibkr_date
 from services.alarm_service import evaluate_alarms, evaluate_volume_burst
 from services.backfill_service import floor_bar_budget  # D42/S18 cap budget
@@ -226,6 +227,14 @@ class TickerSession(QObject):
         self._wall_now: Callable[[], int] = time.time
         self._rt_req_id: int | None = None
         self._rt_holders: int = 0
+        # P31 (D105/D107): this session's own trade-tick line reqId. The
+        # ingress filters by it exactly like ``_rt_req_id`` filters bars;
+        # P31-02 owns acquisition/release. Fixtures set it directly, the
+        # same seam the bar path's fixtures use for ``_rt_req_id``.
+        self._tick_req_id: int | None = None
+        # D107: one deferred PacingExceeded retry at a time — a second sync
+        # in the same turn must not stack a second singleShot.
+        self._tick_retry_pending: bool = False
         # S-P28-1: this session's live feed is owed on the next connect. Set
         # by the window gate's refusal and by a drop that invalidated an
         # in-flight load; cleared on a successful subscribe, on consumption
@@ -393,9 +402,14 @@ class TickerSession(QObject):
         self._drawings: list = []
         self._drawing_groups: list = []
 
-        # ── S0 generic-tick substrate (D37) ───────────────────────────
-        # One optional reqMktData per session; the generic list is the union
-        # of registered feature needs.
+        # ── Tick line (D107/D109) ──────────────────────────────────────
+        # One optional reqMktData per session, acquired after the bar line
+        # and refused first at the pool cap. ``_tick_req_id`` filters the
+        # ingress (``on_tick_price``); MainWindow owns the reqId → session
+        # routing map, and the lease is the derived predicate
+        # ``(views, _rt_holders)`` (P31-02's ``_sync_tick_line`` and its
+        # ``_subscribe_tick``/``_unsubscribe_tick``/``_reissue_tick``/
+        # ``_rebind_tick_req_id`` members).
 
     # ── Identity / lifecycle ───────────────────────────────────────────
 
@@ -411,6 +425,11 @@ class TickerSession(QObject):
     @property
     def rt_req_id(self) -> int | None:
         return self._rt_req_id
+
+    @property
+    def tick_req_id(self) -> int | None:
+        """P31 (D105/D107): the trade-tick line's reqId, or ``None``."""
+        return self._tick_req_id
 
     @property
     def last_chart_price(self) -> float | None:
@@ -458,12 +477,18 @@ class TickerSession(QObject):
                 monitor.on_session_attached(self)
 
     def detach_view(self, view) -> None:
-        """Unregister a view; teardown when orphaned and not monitored."""
+        """Unregister a view; teardown when orphaned and not monitored.
+
+        D109: the tick line is leased on ``(views, RT holders)``, so a
+        leaving view only releases it when the predicate turns false — a
+        pop-out close can never cancel the main chart's line.
+        """
         self._views = [(v, tf) for v, tf in self._views if v is not view]
         # D25: the last view closing may start headless monitoring.
         monitor = getattr(self._host, "alarm_monitor", None)
         if monitor is not None:
             monitor.on_session_detached(self)
+        self._sync_tick_line()
         if not self._views and not self.monitored:
             self._host._teardown_session(self.symbol)
 
@@ -487,17 +512,27 @@ class TickerSession(QObject):
                 self._unsubscribe_rt()
                 self._subscribe_rt(reset_backoff=True)
             self._rt_holders += 1
+            # D107: the tick line is acquired AFTER the bar line, so at the
+            # pool cap it is the one refused (the bar line is the floor).
+            self._sync_tick_line()
             return self._rt_req_id
         self._subscribe_rt()
         self._rt_holders = 1
+        self._sync_tick_line()
         return self._rt_req_id
 
     def release_rt(self) -> None:
-        """Release one RT hold; unsubscribe at zero holders."""
+        """Release one RT hold; unsubscribe at zero holders.
+
+        D109: the tick line follows the settled count through the same
+        derived predicate, so it is released only when nobody holds the
+        bars any more.
+        """
         if self._rt_holders > 0:
             self._rt_holders -= 1
         if self._rt_holders == 0:
             self._unsubscribe_rt()
+        self._sync_tick_line()
 
     def _sync_view(self, view, timeframe: str) -> None:
         """Initial full sync for a newly attached view (FR-5.5)."""
@@ -540,6 +575,8 @@ class TickerSession(QObject):
         """
         self._rt_holders = 0
         self._unsubscribe_rt()
+        # D109: a torn-down session never leaves its tick line behind.
+        self._unsubscribe_tick()
         self._cancel_history_requests()
         # P26/D72/D75: a torn-down session's parked queue dies with it — the
         # queue belongs to this session's triple and must never issue (the
@@ -616,13 +653,27 @@ class TickerSession(QObject):
             agg.drop_period_base()
 
     def _append_bar(self, timeframe: str, bar: Bar, is_new_candle: bool) -> None:
-        """Fold an aggregated bar into the series (capped)."""
+        """Fold an aggregated bar into the series: a ``ts``-keyed upsert.
+
+        P31 (D106/RC-1): ``ts`` is the row identity, for the bar path and the
+        tick path alike. Append when the series is empty or the bar is newer
+        than the tail; otherwise replace the row already at that ``ts`` in
+        place, so a late bar for the bucket that just closed lands on its own
+        row instead of creating a second observation. A ``ts`` the series
+        does not hold is a silent no-op (there is no row to correct — the cap
+        or a reload has taken it). ``is_new_candle`` stays in the signature
+        for the ``bar_updated`` contract but is **no longer the identity**.
+        """
         series = self._bars.setdefault(timeframe, [])
-        if is_new_candle or not series:
+        if not series or int(bar.ts) > int(series[-1].ts):
             series.append(bar)
         else:
-            series[-1] = bar
-        # D42/S18: floor-aware, mode-scoped cap (see set_bars).
+            i = bisect.bisect_left(
+                series, int(bar.ts), key=lambda b: int(b.ts))
+            if i < len(series) and int(series[i].ts) == int(bar.ts):
+                series[i] = bar
+        # D42/S18: floor-aware, mode-scoped cap (see set_bars). It serves
+        # both the tick and the bar path, so it must never leave this method.
         cap = floor_bar_budget(timeframe, self._wave_extended_hours)
         if len(series) > cap:
             del series[: len(series) - cap]
@@ -688,6 +739,143 @@ class TickerSession(QObject):
         self._rt_req_id = new_req_id
         self._host._register_req_id(new_req_id, self)
 
+    # ── Trade-tick line (D107/D109) ────────────────────────────────────
+    #
+    # One optional reqMktData per session (one per distinct symbol), acquired
+    # AFTER the bar line and leased by the same refcount the bars use. The
+    # lease is the derived predicate ``(views, holders)`` — never a second
+    # hold API — so a headless monitor holds nothing and a pop-out close can
+    # never cancel the main chart's line.
+
+    def _sync_tick_line(self) -> None:
+        """D107/D109: wanted iff a chart view is attached and the RT hold is live."""
+        wanted = bool(self._views) and self._rt_holders > 0
+        if wanted and self._tick_req_id is None:
+            self._subscribe_tick()
+        elif not wanted and self._tick_req_id is not None:
+            self._unsubscribe_tick()
+
+    def _subscribe_tick(self) -> None:
+        """Acquire this session's one trade-tick line (D107). Never raises.
+
+        The line is optional: a host without ``_guard_md_lines``/
+        ``md_manager``/``sub_manager`` (a stub or test double) simply has
+        none, and the bar path is untouched. A budget refusal is the
+        unchanged guard's answer — surfaced once by the host, never
+        remembered, never retried. A ``PacingExceeded`` defers exactly one
+        retry; ``IBKRNotReady``/``ValueError`` return quietly; every other
+        exception (including ``reqMktData``'s re-raised send failure) is
+        logged once and contained, because the tick line must never break
+        ``ensure_rt_subscribed`` (the bar line is the floor, F1).
+        """
+        if self._tick_req_id is not None or self._tick_retry_pending:
+            return
+        host = self._host
+        guard = getattr(host, "_guard_md_lines", None)
+        md = getattr(host, "md_manager", None)
+        subs = getattr(host, "sub_manager", None)
+        if guard is None or md is None or subs is None:
+            # Optional by construction: nothing to register the line with.
+            return
+        try:
+            if not guard(self.symbol, "trade ticks"):
+                return
+            contract = (
+                self._wave_contract or get_contract_for_symbol(self.symbol)
+            )
+            req_id = int(md.req_mkt_data(contract))
+            subs.subscribe(
+                self.symbol,
+                req_id,
+                S0_TICKS,
+                reissue=self._reissue_tick,
+                rebind=self._rebind_tick_req_id,
+            )
+            self._tick_req_id = req_id
+            register = getattr(host, "_register_tick_req_id", None)
+            if register is not None:
+                register(req_id, self)
+        except PacingExceeded as exc:
+            # One deferral at a time (never a retry loop). The retry
+            # re-checks the predicate, so a session torn down or detached
+            # while waiting acquires nothing.
+            self._tick_retry_pending = True
+            delay_ms = max(int(exc.wait_seconds * 1000), 250)
+            QTimer.singleShot(delay_ms, self._retry_tick_line)
+        except (IBKRNotReady, ValueError):
+            return
+        except Exception as exc:
+            _LOG.warning(
+                "Tick line subscribe failed for %s: %s: %s",
+                self.symbol, type(exc).__name__, exc,
+            )
+
+    def _retry_tick_line(self) -> None:
+        """The one deferred tick-line retry (D107); never raises."""
+        if not self._tick_retry_pending:
+            return
+        self._tick_retry_pending = False
+        self._sync_tick_line()
+
+    def _unsubscribe_tick(self) -> None:
+        """Release the trade-tick line (D109); idempotent at ``None``."""
+        self._tick_retry_pending = False
+        req_id = self._tick_req_id
+        if req_id is None:
+            return
+        # Clear first: a raising teardown path must not leave the line
+        # half-released or re-enter the cancel.
+        self._tick_req_id = None
+        host = self._host
+        unregister = getattr(host, "_unregister_tick_req_id", None)
+        if unregister is not None:
+            try:
+                unregister(req_id)
+            except Exception as exc:  # pragma: no cover - defensive
+                _LOG.debug(
+                    "Tick line routing cleanup failed for %s reqId=%s: "
+                    "%s: %s", self.symbol, req_id, type(exc).__name__, exc,
+                )
+        subs = getattr(host, "sub_manager", None)
+        if subs is not None:
+            try:
+                subs.unsubscribe(req_id)
+            except Exception as exc:  # pragma: no cover - defensive
+                _LOG.debug(
+                    "Tick line registry cleanup failed for %s reqId=%s: "
+                    "%s: %s", self.symbol, req_id, type(exc).__name__, exc,
+                )
+        md = getattr(host, "md_manager", None)
+        if md is not None:
+            try:
+                md.cancel_mkt_data(req_id)
+            except Exception as exc:  # pragma: no cover - defensive
+                _LOG.debug(
+                    "Tick line cancel failed for %s reqId=%s: %s: %s",
+                    self.symbol, req_id, type(exc).__name__, exc,
+                )
+
+    def _reissue_tick(self) -> int:
+        """Reconnect replay hook: a fresh reqMktData, no budget guard.
+
+        The replay pass already pre-checked the union budget (the option-leg
+        convention), so this is the plain acquire half of the pair.
+        """
+        md = getattr(self._host, "md_manager", None)
+        if md is None:
+            raise IBKRNotReady("no market-data manager for tick replay")
+        contract = self._wave_contract or get_contract_for_symbol(self.symbol)
+        req_id = int(md.req_mkt_data(contract))
+        self._tick_req_id = req_id
+        return req_id
+
+    def _rebind_tick_req_id(self, new_req_id: int) -> None:
+        """SubscriptionManager rebind hook for the tick line (D71 replay)."""
+        self._tick_req_id = new_req_id
+        register = getattr(self._host, "_register_tick_req_id", None)
+        if register is not None:
+            register(new_req_id, self)
+
     def resubscribe_rt(self) -> int:
         """D27.4 retry path: drop the failed subscription, start fresh."""
         self._unsubscribe_rt()
@@ -708,6 +896,46 @@ class TickerSession(QObject):
         for agg in self._aggregators.values():
             agg.push(ts, o, h, l, c, vol)
 
+    def on_tick_price(self, req_id: int, price: float,
+                      trade_ts: int | None = None) -> None:
+        """One trade print from this session's tick line (D105).
+
+        ``req_id`` must be this session's tick line — a foreign or unknown
+        reqId is ignored, exactly as the bar ingress ignores one. ``trade_ts``
+        exists for the ordering rule and for fixtures: ``tickPrice`` carries
+        no time, so production omits it and the session clock is used.
+        Nothing here evaluates an alarm, advances ``_last_chart_price``,
+        marks the stream live or persists anything (AC-D105.3).
+        """
+        if req_id != self._tick_req_id:
+            return
+        ts = int(trade_ts) if trade_ts is not None else int(self._wall_now())
+        for agg in list(self._aggregators.values()):
+            bar, is_new = agg.push_tick(ts, price)
+            if bar is not None:
+                self._emit_forming_bar(bar, is_new)
+
+    def _emit_forming_bar(self, bar, is_new: bool) -> None:
+        """Fan one tick-refined forming bar out through ``bar_updated``.
+
+        S-P31-5: the signal the bar path already emits is the one fan-out —
+        no window or pop-out code changes. A tick that would not move the
+        displayed candle (same ``ts`` and same six displayed fields) emits
+        nothing, which is what keeps a quiet tape nearly free (AP-P31-3).
+        The series is written first, so ``current_bar()``, a mid-bucket
+        attach and a pop-out all agree; ``_stamp_partial`` then
+        ``_append_bar`` are the same two steps the bar path uses.
+        """
+        previous = self._bars.get(bar.timeframe) or []
+        if (previous and previous[-1].ts == bar.ts
+                and (previous[-1].open, previous[-1].high, previous[-1].low,
+                     previous[-1].close, previous[-1].volume)
+                == (bar.open, bar.high, bar.low, bar.close, bar.volume)):
+            return                      # the candle did not move: no op, no signal
+        self._stamp_partial(bar)        # D67: open candle as today, completed row carries its flag
+        self._append_bar(bar.timeframe, bar, is_new)   # ts-keyed upsert
+        self.bar_updated.emit(bar, is_new)
+
     def _stamp_partial(self, bar: Bar) -> None:
         """Mark the forming calendar-period bar when its head is uncovered.
 
@@ -726,6 +954,20 @@ class TickerSession(QObject):
         agg = self._aggregators.get(bar.timeframe)
         if agg is None:
             bar.partial = False
+            return
+        # P31 (D106/RC-1/R199): a completed row that is not the open candle
+        # carries the marker it already had — recomputing it from the open
+        # candle's ``covering_since`` would ask the wrong bucket. The
+        # open-candle body below is unchanged.
+        open_bar = agg.current_bar()
+        if open_bar is None or int(open_bar.ts) != int(bar.ts):
+            series = self._bars.get(bar.timeframe) or []
+            i = bisect.bisect_left(
+                series, int(bar.ts), key=lambda b: int(b.ts))
+            if i < len(series) and int(series[i].ts) == int(bar.ts):
+                bar.partial = bool(getattr(series[i], "partial", False))
+            else:
+                bar.partial = False
             return
         first_open = first_session_open(
             agg.period_start(int(bar.ts)),

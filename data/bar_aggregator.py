@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import math
 from typing import Callable, Dict, List, Optional
 from data.models import Bar
 
@@ -44,6 +45,11 @@ class _AggState:
     # as ``period_start`` when the candle was adopted from a rendered period
     # row — so ``covering_since`` answers "is the period's head in here?".
     first_ts: int = 0
+    # P31 (D106/S-P31-1): True only while this candle's ``open`` was
+    # synthesised by a tick and no bar has confirmed it yet. The first bar
+    # into the state takes ``open`` and clears the flag; an adopted period
+    # base is created with it False so its ``open`` outranks a 5-second bar.
+    open_from_tick: bool = False
 
 
 # D27.8: timeframes whose aggregation anchors to America/New_York wall time
@@ -136,13 +142,33 @@ class BarAggregator:
         symbol: str,
         timeframe: str,
         on_bar_update: Optional[Callable[[Bar, bool], None]] = None,
+        bar_span_seconds: int = 5,
     ):
         self.symbol = symbol
         self.timeframe = timeframe
         self._period_seconds = TIMEFRAME_SECONDS.get(timeframe, 300)
         self._on_bar_update = on_bar_update
+        # P31 (D106/S-P31-1): the realtime bar span the tick ordering rule
+        # compares against (``RT_BAR_SECONDS`` in production). One source —
+        # no other module hardcodes the span.
+        self.bar_span_seconds = int(bar_span_seconds)
         self._state: Optional[_AggState] = None
         self._last_pushed_ts: Optional[int] = None
+        # P31 (D106): the bar-only watermark. It is the end of the last
+        # applied bar's span; a tick at or after it may apply, one inside it
+        # is bar-owned and ignored. Kept separate from ``_last_pushed_ts``
+        # and from ``_last_tick_ts`` so neither source can make the other
+        # look stale.
+        self._last_bar_span_end: Optional[int] = None
+        # P31 (D106): the last applied tick's time. Separate from the bar
+        # watermark; written only by ``push_tick``.
+        self._last_tick_ts: Optional[int] = None
+        # P31 (D106/S-P31-1/RC-1): the bucket the aggregator just closed, one
+        # slot. A late bar for the bucket that lost the boundary race is
+        # applied to this state and emitted for its own row instead of being
+        # dropped. Set on a rollover (from a bar or a tick), cleared by a bar
+        # for the open bucket and by adopt/drop_period_base.
+        self._closing: Optional[_AggState] = None
         # S-P25-1: True while ``_state`` came from ``adopt_period_base`` (a
         # rendered period row) rather than from live/prime pushes. Only such
         # a state may be dropped by ``drop_period_base``.
@@ -196,6 +222,10 @@ class BarAggregator:
             first_ts=ps,
         )
         self._state_from_base = True
+        # P31: a rendered period row is not a stream — there is no closed
+        # bucket to complete. Only adopt/drop and a bar for the open bucket
+        # null the retained slot; a rollover keeps it.
+        self._closing = None
 
     def drop_period_base(self) -> None:
         """Clear a base-derived state that no longer matches this period.
@@ -207,20 +237,34 @@ class BarAggregator:
         if self._state is not None and self._state_from_base:
             self._state = None
             self._state_from_base = False
+            self._closing = None
 
     def push(self, ts: int, o: float, h: float, l: float, c: float, vol: float):
         """Feed one 5-second bar from IBKR into the aggregator.
 
         Deduplication guard: if the same timestamp has already been pushed
         (e.g. after a reconnect replay), the bar is skipped.
+
+        P31 (D106/S-P31-1): the bucket a bar belongs to is classified three
+        ways, not two. ``ps == state.period_start`` merges into the open
+        candle. ``ps > state.period_start`` rolls. ``ps < state.period_start``
+        is the period-boundary case: a tick opened the next bucket a fraction
+        of a second before this bar (which belongs to the bucket that just
+        closed) was published. The closed bucket is retained in ``_closing``
+        and this bar completes **that** row and is emitted for it with
+        ``is_new=False`` — the bar is never dropped, because that would
+        shorten every candle by its final five seconds whenever the tick
+        line wins the race. A bar for any older bucket with no retained state
+        is ignored: there is no row to correct. The open candle is never
+        rolled backwards.
         """
         if self._last_pushed_ts is not None and ts <= self._last_pushed_ts:
             return  # skip duplicate / stale bar from replay
         ps = _bucket_start(ts, self._period_seconds, self.timeframe)
         is_new = False
+        emit_state: Optional[_AggState]
 
-        if self._state is None or ps != self._state.period_start:
-            # New candle period — emit the previous candle first
+        if self._state is None:
             is_new = True
             self._state = _AggState(
                 symbol=self.symbol,
@@ -231,26 +275,139 @@ class BarAggregator:
                 first_ts=ts,
             )
             self._state_from_base = False
-        else:
-            # Still within the same candle — merge
+            emit_state = self._state
+        elif ps == self._state.period_start:
+            # Still within the same candle — merge. The bar owns ``open``
+            # only when the candle's open came from a tick (and only then);
+            # an adopted period base's open always outranks a 5-second bar.
+            if self._state.open_from_tick:
+                self._state.open = o
+                self._state.open_from_tick = False
             self._state.high = max(self._state.high, h)
             self._state.low = min(self._state.low, l)
             self._state.close = c
             self._state.volume += vol
+            # An ordered stream: a bar for the open bucket proves no older
+            # bar can still arrive, so the retained slot is done.
+            self._closing = None
+            emit_state = self._state
+        elif ps > self._state.period_start:
+            # New candle period — retain the bucket just closed so a late
+            # bar for it can still complete its own row (RC-1).
+            self._closing = self._state
+            is_new = True
+            self._state = _AggState(
+                symbol=self.symbol,
+                timeframe=self.timeframe,
+                period_start=ps,
+                open=o, high=h, low=l, close=c, volume=vol,
+                first_ts=ts,
+            )
+            self._state_from_base = False
+            emit_state = self._state
+        else:
+            # ps < self._state.period_start — the period-boundary case.
+            if (self._closing is not None
+                    and ps == self._closing.period_start):
+                # Complete the bucket that just closed: widen, move close,
+                # add volume exactly once. ``open`` is untouched — that
+                # bucket already has bars.
+                self._closing.high = max(self._closing.high, h)
+                self._closing.low = min(self._closing.low, l)
+                self._closing.close = c
+                self._closing.volume += vol
+                emit_state = self._closing
+            else:
+                # No retained state for that bucket: there is no row to
+                # correct (a bar older than the retained one is a no-op).
+                return
 
         if self._on_bar_update:
             bar = Bar(
-                symbol=self._state.symbol,
-                timeframe=self._state.timeframe,
-                ts=self._state.period_start,
-                open=self._state.open,
-                high=self._state.high,
-                low=self._state.low,
-                close=self._state.close,
-                volume=self._state.volume,
+                symbol=emit_state.symbol,
+                timeframe=emit_state.timeframe,
+                ts=emit_state.period_start,
+                open=emit_state.open,
+                high=emit_state.high,
+                low=emit_state.low,
+                close=emit_state.close,
+                volume=emit_state.volume,
             )
             self._on_bar_update(bar, is_new)
+        # P31 (D106): the span this bar closed, and the bar-only replay
+        # guard. Both are written only here (after the callback); a tick
+        # touches neither.
+        self._last_bar_span_end = ts + self.bar_span_seconds
         self._last_pushed_ts = ts
+
+    def push_tick(self, trade_ts: int,
+                  price: float) -> tuple[Optional[Bar], bool]:
+        """Apply one trade print to the forming candle (D105/D106).
+
+        **Identity:** a candle is one row per
+        ``(symbol, timeframe, period_start)``. A tick never creates a second
+        observation of a span and never moves ``period_start`` backwards.
+
+        **Ordering:** a tick is applied only if its time is at or after the
+        end of the last applied bar's span (``_last_bar_span_end``) and not
+        older than the last applied tick (``_last_tick_ts``). The two
+        watermarks are separate: this method writes only ``_last_tick_ts``
+        and ``push`` writes only ``_last_pushed_ts`` — a shared watermark
+        would make the arriving bar look like a replay and drop it (D106
+        rule 6).
+
+        **Ownership:** the bar owns ``open`` once the bucket has a bar, owns
+        ``volume`` (the only source of it) and owns ``close`` at the instant
+        it is applied. A tick sets ``close``, extends ``high``/``low`` and
+        sets ``open`` only when it opens the bucket. An adopted week/month
+        base is mutated in place, never replaced.
+
+        Returns ``(bar, is_new)`` where ``bar`` is ``None`` for a stale tick
+        (a bar-owned span, older than the last applied tick, or an older
+        bucket) and ``is_new`` is True only when the tick opened a bucket.
+        """
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return (None, False)
+        if not math.isfinite(price) or price <= 0:
+            return (None, False)
+        ts = int(trade_ts)
+        if (self._last_bar_span_end is not None
+                and ts < self._last_bar_span_end):
+            return (None, False)  # a bar owns that span
+        if self._last_tick_ts is not None and ts < self._last_tick_ts:
+            return (None, False)  # older than the last applied tick
+        ps = _bucket_start(ts, self._period_seconds, self.timeframe)
+        if self._state is not None and ps < self._state.period_start:
+            # A tick never rolls the candle backwards and never opens an
+            # older bucket — the late bar for a closed bucket is a *bar*
+            # event, never a tick event.
+            return (None, False)
+        is_new = False
+        if self._state is None or ps > self._state.period_start:
+            # Retain the bucket the tick is closing so a late bar for it can
+            # still complete its own row.
+            self._closing = self._state
+            self._state = _AggState(
+                symbol=self.symbol,
+                timeframe=self.timeframe,
+                period_start=ps,
+                open=price, high=price, low=price, close=price,
+                volume=0.0,
+                first_ts=ts,
+                open_from_tick=True,
+            )
+            self._state_from_base = False
+            is_new = True
+        else:
+            # Refine the forming candle: never ``open``, ``volume`` or
+            # ``period_start``; never clear an adopted base (R199).
+            self._state.high = max(self._state.high, price)
+            self._state.low = min(self._state.low, price)
+            self._state.close = price
+        self._last_tick_ts = ts
+        return (self.current_bar(), is_new)
 
     def current_bar(self) -> Optional[Bar]:
         if self._state is None:
