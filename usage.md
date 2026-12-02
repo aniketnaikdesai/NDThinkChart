@@ -144,6 +144,8 @@ until it reconnects.
 2. Select timeframe (1 min – 1 month, including 1 week and 1 month)
 3. Click **Load Chart** or press Enter
 
+While a symbol is charted it also takes a live trade-tick feed, so the forming candle moves with each trade instead of only when a 5-second bar arrives; the arriving 5-second bar completes the candle (the bar owns its span, so volume lands once). One tick feed is held per symbol and released when the last view of that symbol closes; if the market-data line budget is exhausted, the tick feed is refused and the chart keeps updating from the 5-second bars.
+
 ### Chart Controls & Pan / Zoom (Phase D101)
 1. Four controls sit in the chart's top-right corner, just left of the price scale: **−** zoom out, **+** zoom in, **⌕** the magnifier, and **Reset** (back to the fresh framing for the loaded symbol)
 2. The **magnifier** is a toggle — with it on, drag a region on the chart to zoom into it. Its highlighted state says whether it is actually on, not merely what was last clicked: if the chart cannot honour the switch, the button does not claim it did
@@ -157,7 +159,7 @@ until it reconnects.
 
 ### Pop-out Charts
 1. The toolbar **Pop out** button (or Ctrl/Cmd+P) detaches the current ticker into a slim standalone chart window — up to 10 total
-2. Pop-outs follow their ticker in real time (bars, studies, zones, lines, alarms stay in sync); there is only one IBKR market-data subscription per symbol no matter how many windows show it
+2. Pop-outs follow their ticker in real time (bars, studies, zones, lines, alarms stay in sync); every window on a symbol shares that symbol's feeds, so opening another window never adds a subscription — a symbol that is both watched and charted still holds its separate quote, 5-second-bar and trade-tick lines
 3. Timeframe, mode and extended-hours are frozen at pop-out time; drawing, alarm placement and study changes happen in the main chart only (pop-outs are read-only views — zoom, pan and crosshair still work)
 4. Header context menu toggles always-on-top per window (off by default); pop-outs are restored after an app restart
 5. Alarms are evaluated per ticker, so an alarm fires even while the main chart shows a different symbol — including tickers with no visible chart, which are monitored headlessly
