@@ -126,8 +126,11 @@ MOVED_ROWS = (
 CHANNELS = ("studies", "interaction", "alarms", "drawings", "overlays")
 
 #: The P31 allowlist: six production files, four new pytest modules, the one
-#: new node suite, the two declared existing-suite edits, and ``docs/``.
+#: new node suite, the two declared existing-suite edits, the five
+#: re-baselined legacy suites the graph now declares (ESC-152), and ``docs/``.
 #: ``docs/`` is matched by prefix, not enumerated.
+#: ``test_every_graph_declared_tests_path_is_in_the_allowlist`` keeps this set
+#: in step with the task graph so an under-declared phase reddens here.
 P31_ALLOWLIST = frozenset(
     {
         "ibkr/realtime_bars.py",
@@ -143,6 +146,13 @@ P31_ALLOWLIST = frozenset(
         "chart_assets/lwc/historical_row.test.js",
         "tests/test_d69_d70_bridge_contract.py",
         "tests/test_p11_symbol_memory.py",
+        # ESC-152: the five re-baselined legacy suites declared in the P31
+        # graph's tests/ footprint (the delta was under-declared without them).
+        "tests/test_d27_reconnect.py",
+        "tests/test_d41_removal.py",
+        "tests/test_d45_removal.py",
+        "tests/test_d64_batch_gate.py",
+        "tests/test_p19_prefetch_depth.py",
     }
 )
 
@@ -507,9 +517,9 @@ def test_the_frozen_signatures_are_unchanged():
         "self", "symbol", "purpose",
     ]
 
-    replay_all = inspect.signature(SubscriptionManager.replay_all)
-    assert list(replay_all.parameters) == ["self", "include_types"]
-    assert replay_all.parameters["include_types"].default is None
+    replay_sig = inspect.signature(SubscriptionManager.replay_all)
+    assert list(replay_sig.parameters) == ["self", "include_types"]
+    assert replay_sig.parameters["include_types"].default is None
 
     assert list(inspect.signature(TickerSession._sync_tick_line).parameters) == [
         "self",
@@ -852,6 +862,31 @@ def test_release_resources_clears_the_live_log_index(qapp):
 
 def _in_allowlist(path: str) -> bool:
     return path in P31_ALLOWLIST or path.startswith("docs/")
+
+
+def test_every_graph_declared_tests_path_is_in_the_allowlist():
+    """ESC-152: the allowlist is a superset of the graph's tests/ footprint.
+
+    The phase delta was under-declared once: five legacy suites were edited
+    while absent from ``P31_ALLOWLIST``. Asserting the graph's own declaration
+    against the allowlist means a phase that declares a file the fence does
+    not allow reddens here, instead of tripping the footprint check later.
+    """
+    graph = json.loads(_text(TASK_GRAPH))
+    tasks = graph.get("tasks") or ()
+    if isinstance(tasks, dict):
+        tasks = tasks.values()
+    declared = {
+        path
+        for task in tasks
+        if isinstance(task, dict)
+        for path in task.get("touches_files") or ()
+        if path.startswith("tests/")
+    }
+    missing = sorted(path for path in declared if not _in_allowlist(path))
+    assert not missing, (
+        f"P31_ALLOWLIST is missing graph-declared tests/ paths: {missing}"
+    )
 
 
 def test_the_delta_scope_is_inside_the_p31_allowlist():

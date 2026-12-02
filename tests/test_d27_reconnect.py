@@ -211,25 +211,53 @@ def test_d27_3_drop_reconnect_reissues_with_rebound_reqids(monkeypatch, qapp):
                              100, 10.5, 5)
         assert win._last_chart_price == 10.5
 
+        # D107 re-baseline (ESC-148): two market-data owners are live — the
+        # watchlist row and the chart session's trade-tick line. Capture both
+        # pre-drop ids and their routing so the reconnect pair is checked by
+        # identity, not merely by count.
+        sess = win._sessions["TEST"]
+        watch_pre = md_id_1
+        tick_pre = sess.tick_req_id
+        assert tick_pre is not None, "the chart session opened no tick line"
+        assert tick_pre in win._tick_req_to_session
+        pre_mkt = list(fake.mkt_data)
+        assert set(pre_mkt) == {watch_pre, tick_pre}, (
+            f"unexpected pre-drop market-data lines: {pre_mkt!r}")
+
         # ---- simulated TWS drop + reconnect ----
         win._on_disconnected()
         win._on_connected()
 
         # Every live subscription re-issued with a NEW reqId...
         assert len(fake.rt_bars) == 2 and fake.rt_bars[1] != rt_id_1
-        # The only surviving market-data line is the watchlist row: the
-        # session's S0 generic-tick line went with its last consumer (the D38
-        # dividend markers), so nothing else is issued or re-issued.
-        _surviving_mkt_lines = len(win.watchlist_panel._req_to_row)
-        assert _surviving_mkt_lines == 1
-        assert len(fake.mkt_data) == 2 * _surviving_mkt_lines
-        first_row_req, rebound_req = fake.mkt_data
-        assert rebound_req != first_row_req, "the market-data line reused its reqId"
+        # P31 (ESC-148): the replay re-issues the tick line as well as the bar
+        # line, so both market-data owners — one watchlist row and one live
+        # session tick line — get exactly one fresh id each.
+        watch_rows = list(win.watchlist_panel._req_to_row)
+        assert len(watch_rows) == 1
+        watch_post = watch_rows[0]
+        assert len(win._tick_req_to_session) == 1
+        tick_post = next(iter(win._tick_req_to_session))
+        assert win._sessions["TEST"].tick_req_id == tick_post
+
+        post_mkt = fake.mkt_data[len(pre_mkt):]
+        assert len(fake.mkt_data) == 4, (
+            "expected one re-issue per market-data owner, got "
+            f"{fake.mkt_data!r}")
+        assert set(post_mkt) == {watch_post, tick_post}, (
+            "the re-issued market-data ids do not identify one fresh id per "
+            f"owner: {post_mkt!r}")
+        assert not (set(post_mkt) & set(pre_mkt)), (
+            "a market-data line reused its pre-drop reqId")
+        assert watch_post != watch_pre
+        assert tick_post != tick_pre
+        assert tick_post in win._tick_req_to_session
+        assert tick_pre not in win._tick_req_to_session
         rt_id_2 = fake.rt_bars[1]
 
         # ...and rebound to the live routing state.
         assert win._rt_req_id == rt_id_2, "stale RT reqId not rebound"
-        assert list(win.watchlist_panel._req_to_row)[0] == rebound_req
+        assert list(win.watchlist_panel._req_to_row)[0] == watch_post
         assert len(win.watchlist_panel._req_to_row) == 1
 
         # Bars flow on the rebound id with no manual reload...

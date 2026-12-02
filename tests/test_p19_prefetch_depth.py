@@ -502,7 +502,21 @@ def test_t02_pacing_exhaustion_falls_through_to_watchdog(monkeypatch, qapp):
         agg = session.aggregator_for(TF)
         agg.push(_et_ts(2026, 10, 2, 19, 55), 101.0, 101.5, 100.5,
                  101.25, 500.0)
-        assert len(session.get_bars(TF)) == seeded + 1
+        # AC-D106.1/ESC-149: a push for the seeded tail's own bucket is a
+        # ``ts``-keyed upsert — it replaces that row in place instead of
+        # appending a duplicate observation of 19:55.
+        rows = session.get_bars(TF)
+        assert len(rows) == seeded
+        assert int(rows[-1].ts) == _et_ts(2026, 10, 2, 19, 55)
+        assert rows[-1].close == 101.25
+        assert rows[-1].volume == 500.0
+
+        # A genuinely newer bucket appends exactly one row.
+        agg.push(_et_ts(2026, 10, 2, 20, 0), 101.25, 101.6, 101.0,
+                 101.5, 100.0)
+        rows = session.get_bars(TF)
+        assert len(rows) == seeded + 1
+        assert int(rows[-1].ts) == _et_ts(2026, 10, 2, 20, 0)
 
         # ... and a later trigger fires a fresh wave (nothing wedged).
         win._on_viewport_settled(visible, False)

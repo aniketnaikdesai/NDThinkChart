@@ -30,10 +30,13 @@ AC map (the wave file's ``tests`` array):
   over the whole series and never calls ``_tick_candle_cols``.
 * ``P31-T1-11`` — AC-D106.4: journey 88's edges (old buckets, cleared
   ``_closing``, an adopted week base, the prime leg).
+* ``P31-T1-13`` — ESC-155: ``update_live_bar``'s docstring names the
+  completed-row republish and never claims history is not resent.
 """
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -571,3 +574,17 @@ def test_i_prime_leg_bar_sets_the_span_and_a_later_tick_applies():
     session.on_tick_price(TICK_REQ, 107.0, trade_ts=BASE + 30)
     assert agg.current_bar().close == 107.0
     assert agg.current_bar().high == 107.0
+
+
+# ── P31-T1-13: the docstring names the completed-row republish ─────────────
+
+
+def test_j_update_live_bar_docstring_names_the_republish():
+    doc = inspect.getdoc(LwcChartView.update_live_bar)
+    assert doc is not None
+    # The tick path is the ops-only path; the completed-row path is an
+    # explicit series republish, not an ``update_bar`` (S-P31-8/AR-P31-15).
+    assert "set_bars" in doc
+    assert "set_volume" in doc
+    assert "republish" in doc
+    assert "never resent" not in doc

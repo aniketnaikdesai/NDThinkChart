@@ -2653,18 +2653,21 @@ class LwcChartView(QWidget):
         self._render_overlays()
 
     def update_live_bar(self, bar) -> None:
-        """Advance the forming bar via single-element ``update_bar`` ops.
+        """Advance the forming bar: one row per ``(series, ts)``.
 
-        A same-timestamp tick replaces the forming bar; a newer timestamp
-        appends a new period. A stale **tick** is still ignored (history is
-        never rewritten by a stale tick); an older **bar** — the bucket that
-        just closed after a tick opened the next one — republishes the
-        series instead, because the page's live ``series.update`` refuses a
-        time older than the series' last (S-P31-8). Only the tick's ops
-        cross — history is never resent. The ``ts`` is the bar's real UTC
-        time, the same domain as ``set_series`` (Q-20); a new period that
-        opens a within-session hole republishes the series so the hole keeps
-        its whitespace slots (AC-D21.4.4).
+        The tick path is the ops-only path: a same-timestamp tick replaces
+        the forming row through a single ``update_bar`` op, and a newer
+        timestamp appends one. A stale **tick** is still ignored (history is
+        never rewritten by a stale tick). The completed-row path — the bucket
+        that just closed after a tick opened the next one — is an explicit
+        series republish instead: ``_replace_row`` replaces the view's row at
+        that ``ts`` and calls ``set_series``, costing one ``set_bars`` and one
+        ``set_volume`` per bucket boundary per view. It cannot ride
+        ``update_bar`` because the page's live ``series.update`` refuses a
+        time older than the series' last (S-P31-8). The ``ts`` is the bar's
+        real UTC time, the same domain as ``set_series`` (Q-20); a new period
+        that opens a within-session hole republishes the series so the hole
+        keeps its whitespace slots (AC-D21.4.4).
         """
         if not self._bars:
             self.set_series(self._mode, [bar])

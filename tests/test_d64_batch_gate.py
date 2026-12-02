@@ -262,9 +262,12 @@ def test_p30_t6_dg116_allowlist_derivation():
     assert allowlist == expected, (
         f"phase allowlist drifted from the graph: {sorted(allowlist ^ expected)}"
     )
-    assert "tests/test_d64_batch_gate.py" in allowlist, (
-        "this gate file is part of the phase delta once edited"
-    )
+    # ESC-151: this gate is not required to edit itself. A phase that never
+    # touches this file must still pass; falsifiability stays in the probe —
+    # against no footprint at all, a gate edit is still named as a breach.
+    assert _breaches_from_names(
+        ["tests/test_d64_batch_gate.py"], frozenset()
+    ) == ["tests/test_d64_batch_gate.py"]
     assert allowlist.isdisjoint(D19_D20_FIXTURES), (
         f"D19/D20 fixture in the phase footprint: "
         f"{sorted(allowlist & D19_D20_FIXTURES)}"
@@ -272,9 +275,11 @@ def test_p30_t6_dg116_allowlist_derivation():
     assert _breaches_from_names(
         ["tests/test_toolbar_d20.py"], allowlist
     ) == ["tests/test_toolbar_d20.py"]
-    assert _breaches_from_names(
-        ["tests/test_d101_control_cluster.py"], allowlist
-    ) == []
+    # Positive probe derived from the phase's own footprint (never a P30-era
+    # filename): a declared path is admitted, so later phases stand.
+    if allowlist:
+        listed = sorted(allowlist)[0]
+        assert _breaches_from_names([listed], allowlist) == []
 
 
 # -- P22-T5-AC3: green gate + guard adjudication (re-pin, never weaken) -----

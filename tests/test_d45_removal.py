@@ -709,28 +709,35 @@ def test_zero_transmit_walkthrough(walkthrough):
 #: non-abort excepthook printed it. The watchlist's own handlers
 #: (``WatchlistPanel.on_tick_price``/``on_tick_size``) are a different object's
 #: and stay wired.
-_D41_REMOVED_SESSION_TICK_SLOTS = (
-    "_on_session_tick_price",
-    "_on_session_tick_size",
+#:
+#: P31 (D105/D107) gives the session a real trade-tick ingress again, so the
+#: price half is legitimately back — but only as a pair. ESC-147: a relay may
+#: exist iff its session counterpart exists; a one-sided relay is exactly the
+#: dead slot D41 removed.
+_D41_SESSION_TICK_RELAY_PAIRS = (
+    ("_on_session_tick_price", "on_tick_price"),
+    ("_on_session_tick_size", "on_tick_size"),
 )
 
 
 def test_no_dead_session_tick_relay(monkeypatch, qapp):
-    """D41: the two relays are gone and a tick no longer raises.
+    """D41/P31 (ESC-147): a session tick relay exists only paired with its
+    session slot, and a stray tick on a constructed window raises nothing.
 
     The static nets cannot see this: the slots are defined in ``ui/`` (so the
-    token scan finds nothing wrong) and their bodies only fail at *call* time.
-    ``hasattr`` is the right measure for the removal — no base class supplies
-    them — and a real offscreen window is the measure for the wiring: the
-    unknown reqId keeps the watchlist's own handler on its early-return path,
-    so any recorded exception is the dead relay's.
+    token scan finds nothing wrong) and a one-sided relay only fails at *call*
+    time. ``hasattr`` parity is the right measure in both directions (no base
+    class supplies either name); the behavioural half then emits an unknown
+    reqId against a real offscreen window and requires no recorded exception.
     """
     from ui.main_window import MainWindow
+    from ui.ticker_session import TickerSession
 
-    for name in _D41_REMOVED_SESSION_TICK_SLOTS:
-        assert not hasattr(MainWindow, name), (
-            f"MainWindow still has {name!r}; its TickerSession counterpart was "
-            "deleted (D41)")
+    for window_name, session_name in _D41_SESSION_TICK_RELAY_PAIRS:
+        assert hasattr(MainWindow, window_name) == hasattr(
+            TickerSession, session_name), (
+            f"MainWindow.{window_name} and TickerSession.{session_name} must "
+            "be present or absent together (D41/P31)")
 
     win, _fake = _make_window(monkeypatch, qapp)
     recorder = _RecordingExcepthook()
@@ -743,8 +750,8 @@ def test_no_dead_session_tick_relay(monkeypatch, qapp):
         win.close()
 
     assert not recorder.records, (
-        "a market-data tick raised on a constructed window after D41 removed "
-        f"the session tick handlers: {recorder.records!r}")
+        "a market-data tick raised on a constructed window: "
+        f"{recorder.records!r}")
 
 
 # ---------------------------------------------------------------------------

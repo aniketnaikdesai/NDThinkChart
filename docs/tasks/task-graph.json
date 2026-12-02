@@ -12,7 +12,7 @@
     {
       "id": "P31-T1",
       "title": "P31-01 \u2014 D105/D106: one candle per span, and the bar owns its span (tick ingress, aggregator state, session upsert, older-row republish)",
-      "description": "Add the tick-driven forming candle behind the existing bar path: `BarAggregator.push_tick` refines close/high/low of the in-progress bucket (never open, volume, period_start or `_last_pushed_ts`), `push` classifies an arriving bar as merge / roll / complete-the-retained-closed-bucket so a bar losing the period-boundary race completes that row instead of being dropped, `TickerSession.on_tick_price` fans one trade print out to every aggregator through `bar_updated`, and `_append_bar` becomes the `ts`-keyed upsert both paths share (floor cap kept). The view's older-`ts` branch stops emitting `update_bar` (the page refuses it and aborts the envelope) and republishes the series through the unchanged `set_series` \u2014 one `set_bars` + one `set_volume`, heikin recomputed over the whole series. Ticks never evaluate alarms, advance `_last_chart_price`, mark the stream live or persist anything.",
+      "description": "Add the tick-driven forming candle behind the existing bar path: `BarAggregator.push_tick` refines close/high/low of the in-progress bucket (never open, volume, period_start or `_last_pushed_ts`), `push` classifies an arriving bar as merge / roll / complete-the-retained-closed-bucket so a bar losing the period-boundary race completes that row instead of being dropped, `TickerSession.on_tick_price` fans one trade print out to every aggregator through `bar_updated`, and `_append_bar` becomes the `ts`-keyed upsert both paths share (floor cap kept). The view's older-`ts` branch stops emitting `update_bar` (the page refuses it and aborts the envelope) and republishes the series through the unchanged `set_series` \u2014 one `set_bars` + one `set_volume`, heikin recomputed over the whole series. Ticks never evaluate alarms, advance `_last_chart_price`, mark the stream live or persist anything. **Rework after the P31 review:** the P19 wave-watchdog case asserts the `ts`-keyed upsert (same-bucket push replaces in place, never appends a duplicate row) instead of the pre-P31 append (ESC-149), and `update_live_bar`'s docstring stops claiming history is never resent, naming the completed-row path's explicit series republish (ESC-155).",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [],
@@ -44,6 +44,14 @@
         {
           "id": "AC-D108.1",
           "criterion": "Given two aggregators (`1 min`, `15 mins`) on one session, When one tick arrives on the session's tick line, Then both forming rows advance and a tick on a foreign reqId (req_id + 1) moves neither \u2014 one tick sequence drives every loaded timeframe with no per-view ingress. (Measurable: both series' tails + emission counts.)"
+        },
+        {
+          "id": "ESC-149",
+          "criterion": "Given a session seeded with 8 ETH sessions x 192 five-minute bars (1536 rows, tail ts 19:55) and, after the history-wave watchdog fires, a push for that same 19:55 bucket at close 101.25 / volume 500.0, Then `session.get_bars(TF)` still holds 1536 rows, its tail ts is 19:55 and the tail's close/volume are 101.25/500.0 (the `ts`-keyed upsert replaced in place, AC-D106.1); a push for a genuinely newer bucket (20:00) appends exactly one row. (Measurable: row count + tail ts/close/volume.)"
+        },
+        {
+          "id": "ESC-155",
+          "criterion": "Given `LwcChartView.update_live_bar`'s docstring, Then it describes the tick path as the ops-only path and the completed-row path as an explicit series republish (one `set_bars` + one `set_volume` per bucket boundary per view), and contains no claim that history is never resent. (Measurable: `inspect.getdoc`.)"
         }
       ],
       "tests": [
@@ -146,6 +154,24 @@
           "type": "unit",
           "description": "New suite case (i), journey 88's edges: a bar two buckets old; a bar older than the retained bucket; a bar for the open bucket followed by one for the closed bucket; a `1 week` adopted base under a tick and under a rollover; a prime-leg bar (`on_historical_bar` -> `push`) and a tick after it.",
           "expected_result": "The two-buckets-old and older-than-retained bars change no row and emit nothing; the open-bucket bar clears `_closing` so the following closed-bucket bar is ignored; the adopted week base is mutated not replaced, and a rollover retains the closed state in `_closing` (only `adopt_period_base`/`drop_period_base` null it); the prime-leg bar sets `_last_bar_span_end` and a later tick applies while a `trade_ts` inside the primed span is applied only because no realtime bar owns it."
+        },
+        {
+          "test_id": "P31-T1-12",
+          "linked_acceptance_criterion": [
+            "ESC-149"
+          ],
+          "type": "integration",
+          "description": "`tests/test_p19_prefetch_depth.py`'s watchdog case: after the watchdog strand-finalize, push `_et_ts(2026, 10, 2, 19, 55)` (the seeded tail's ts) with close 101.25 / volume 500.0, then push `_et_ts(2026, 10, 2, 20, 0)`.",
+          "expected_result": "After the same-bucket push: `len(session.get_bars(TF)) == seeded` (1536), the tail ts is still 19:55, and its close/volume are 101.25/500.0. After the 20:00 push: `seeded + 1` rows with 20:00 as the tail."
+        },
+        {
+          "test_id": "P31-T1-13",
+          "linked_acceptance_criterion": [
+            "ESC-155"
+          ],
+          "type": "unit",
+          "description": "In `tests/test_d105_d106_tick_candle.py`: read `inspect.getdoc(LwcChartView.update_live_bar)` and assert its wording.",
+          "expected_result": "The docstring names the explicit republish (`set_bars` + `set_volume`) for the completed-row path and contains no substring 'never resent'."
         }
       ],
       "expected_artifacts": [
@@ -154,14 +180,16 @@
         "`ui/ticker_session.py` \u2014 `_tick_req_id` + `tick_req_id` property + the S0 comment rule; `on_tick_price(req_id, price, trade_ts=None)`; `_emit_forming_bar(bar, is_new)` with the content-equality predicate; `_append_bar` becomes the `ts`-keyed upsert (`bisect_left(..., key=int(b.ts))`, replace in place, absent ts a no-op) that keeps the existing `floor_bar_budget` cap; `_stamp_partial` gains the completed-row carry branch while its open-candle body is byte-identical.",
         "`ui/lwc_view.py` \u2014 `update_live_bar`'s older-`ts` guard now calls the new `_replace_row`, which replaces the row in `_bars` and calls the unchanged `set_series(self._mode, list(self._bars))`; the docstring's out-of-order sentence splits into stale-tick (ignored) and older-bar (republished). `update_last_bar`, `set_series` and `_tick_candle_cols` untouched.",
         "`tests/test_d105_d106_tick_candle.py` \u2014 new suite, cases (a), (b), (c), (d), (e), (e2), (e3), (f), (g), (h), (i).",
-        "No existing suite edited; the exit-condition suites green against the recorded baseline commit with zero diff."
+        "`tests/test_p19_prefetch_depth.py` \u2014 only the wave-watchdog case's post-watchdog bar push becomes the `ts`-upsert assertion (unchanged length, tail ts 19:55, pushed close/volume) plus a genuinely-newer-bucket append (ESC-149); the wave/watchdog assertions above it are byte-identical.",
+        "`tests/test_d105_d106_tick_candle.py` \u2014 one added case reading `update_live_bar`'s docstring (ESC-155); every existing case unchanged."
       ],
       "touches_files": [
         "ibkr/realtime_bars.py",
         "data/bar_aggregator.py",
         "ui/ticker_session.py",
         "ui/lwc_view.py",
-        "tests/test_d105_d106_tick_candle.py"
+        "tests/test_d105_d106_tick_candle.py",
+        "tests/test_p19_prefetch_depth.py"
       ],
       "doc_required": false,
       "inputs": [
@@ -213,14 +241,6 @@
             "why": "edit: `update_live_bar`'s older-`ts` guard (2661-2664) and the new `_replace_row` beside it; read-only: `set_series` (2577) must be called unchanged, and `_tick_candle_cols` (3684) stays a last-row helper"
           },
           {
-            "path": "tests/test_d67_forming_candle.py",
-            "lines": [
-              "120-175",
-              "250-300"
-            ],
-            "why": "read-only: the duck-typed `make_host()` + fake rt/sub/md managers and the session/view fixture shape the new suite mirrors"
-          },
-          {
             "path": "tests/test_bar_aggregator.py",
             "lines": "1-92",
             "why": "read-only: direct-`BarAggregator` test conventions and bucket fixtures the new cases extend"
@@ -229,6 +249,16 @@
             "path": "data/models.py",
             "lines": "1-80",
             "why": "read-only: the `Bar` fields (`ts`, `open`, `high`, `low`, `close`, `volume`, `partial`, `timeframe`) the new rows construct"
+          },
+          {
+            "path": "tests/test_p19_prefetch_depth.py",
+            "lines": "455-515",
+            "why": "edit: the watchdog case's post-watchdog bar push (ESC-149) \u2014 same-bucket push asserts the `ts`-keyed upsert, never an append; read-only: the wave/watchdog assertions above it"
+          },
+          {
+            "path": "tests/test_d105_d106_tick_candle.py",
+            "lines": "1-40",
+            "why": "edit: add the `update_live_bar` docstring case (ESC-155); read-only: the suite's existing fixtures"
           }
         ],
         "contracts": [
@@ -319,7 +349,7 @@
           "R198",
           "R199"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d105_d106_tick_candle.py tests/test_bar_aggregator.py tests/test_d67_forming_candle.py tests/test_d27_aggregator_priming.py tests/test_p7_w1_coalesce.py tests/test_d28_2_sessions.py tests/test_p13_hold_fix.py tests/test_lwc_alarms.py tests/test_lwc_time_parity.py tests/test_d60_follow_offset.py tests/test_lwc_popouts.py tests/test_d57_chevron.py -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d105_d106_tick_candle.py tests/test_p19_prefetch_depth.py tests/test_bar_aggregator.py tests/test_d67_forming_candle.py tests/test_d27_aggregator_priming.py tests/test_p7_w1_coalesce.py tests/test_d28_2_sessions.py tests/test_p13_hold_fix.py tests/test_lwc_alarms.py tests/test_lwc_time_parity.py tests/test_d60_follow_offset.py tests/test_lwc_popouts.py tests/test_d57_chevron.py -q",
         "memory_refs": [
           "offscreen",
           "lwc"
@@ -332,7 +362,7 @@
     {
       "id": "P31-T2",
       "title": "P31-02 \u2014 D107/D109: one budgeted tick line per symbol, acquired after the bar line, released only by its own holders",
-      "description": "Give each `TickerSession` an optional `S0_TICKS` line whose lifecycle is one derived predicate: `_sync_tick_line()` = `bool(_views) and _rt_holders > 0`, called at the end of `ensure_rt_subscribed`, `release_rt`, `detach_view` and from `teardown`. `_subscribe_tick` acquires after the bar line through the unchanged `_guard_md_lines` (tick line refused first at the cap, refusal never remembered) and can never raise \u2014 `PacingExceeded` defers exactly one retry, `IBKRNotReady`/`ValueError` return, any other exception warns and returns. `MainWindow` gains the `_LAST_TRADE_TICK_TYPE = 4` filter, the tick-only `_tick_req_to_session` routing map, the third `tick_price` consumer, the tick term in `_md_line_count`, the `S0_TICKS` retire resolver and a debug-only `_on_error` branch so a dead tick line is never a chart error.",
+      "description": "Give each `TickerSession` an optional `S0_TICKS` line whose lifecycle is one derived predicate: `_sync_tick_line()` = `bool(_views) and _rt_holders > 0`, called at the end of `ensure_rt_subscribed`, `release_rt`, `detach_view` and from `teardown`. `_subscribe_tick` acquires after the bar line through the unchanged `_guard_md_lines` (tick line refused first at the cap, refusal never remembered) and can never raise \u2014 `PacingExceeded` defers exactly one retry, `IBKRNotReady`/`ValueError` return, any other exception warns and returns. `MainWindow` gains the `_LAST_TRADE_TICK_TYPE = 4` filter, the tick-only `_tick_req_to_session` routing map, the third `tick_price` consumer, the tick term in `_md_line_count`, the `S0_TICKS` retire resolver and a debug-only `_on_error` branch so a dead tick line is never a chart error. **Rework after the P31 review:** the three legacy fences P31's tick line and tick relay supersede are re-baselined to the shipped design without weakening their ACs \u2014 D41's forbidden-request set and no-`225` rule stay, with a recorder that keeps the generic-tick argument so the check is not vacuous (ESC-146); D45's relay fence states presence-parity with the session counterpart and keeps the behavioural half (ESC-147); D27's reconnect expectation is derived from both market-data line owners (ESC-148).",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [
@@ -358,6 +388,18 @@
         {
           "id": "AC-D109.2",
           "criterion": "Given a pop-out attach that raises after acquiring its hold, Then the holder count returns to its pre-attach value and the main chart's tick line, reqId and routing entry are untouched; Given an attach that raises before acquiring, Then nothing is released. (Measurable: recorded acquisition state + holder count before/after.)"
+        },
+        {
+          "id": "ESC-146",
+          "criterion": "Given a `MainWindow` whose `md_manager.client` is the test's own recorder, When the chart loads one symbol and then switches to a second, Then the forbidden-request set is empty, every recorded `reqMktData` is attributed either to a watchlist row or to a session tick line registered in `_tick_req_to_session` / `session.tick_req_id`, no recorded generic-tick argument carries `\"225\"` (the recorder keeps the arguments, so the check can fail), and the superseded symbol's tick line is cancelled exactly once at the switch. (Measurable: recorder call log with arguments + cancel log + routing registry.)"
+        },
+        {
+          "id": "ESC-147",
+          "criterion": "Given each D41 relay name, Then `hasattr(MainWindow, name) == hasattr(TickerSession, counterpart)` for `_on_session_tick_price`/`on_tick_price` and `_on_session_tick_size`/`on_tick_size`, and a `bridge.tick_price.emit` on the session's live tick reqId advances the forming row with nothing raised, while an unknown reqId (9999) stays silent. (Measurable: `hasattr` parity both ways + excepthook recorder + row read.)"
+        },
+        {
+          "id": "ESC-148",
+          "criterion": "Given one watchlist row and one live session tick line before a simulated drop, When the connection is re-established, Then `len(fake.mkt_data) == 2 * (watchlist rows + live session tick lines)`, the ids group per owner into a distinct pre/post pair (watchlist 5->8, session tick 7->10), the post-drop tick reqId is in `_tick_req_to_session` and the pre-drop one is not; the watchlist-only premise is not restored. (Measurable: call log grouped by owner + routing map.)"
         }
       ],
       "tests": [
@@ -450,18 +492,50 @@
           "type": "integration",
           "description": "New suite case (i): an `_on_error` for the tick reqId, then the same error for the bar reqId.",
           "expected_result": "The tick-reqId error produces no status message, no retry and no shortfall entry; the bar-reqId error still reaches the stream-failure path."
+        },
+        {
+          "test_id": "P31-T2-11",
+          "linked_acceptance_criterion": [
+            "ESC-146"
+          ],
+          "type": "integration",
+          "description": "`tests/test_d41_removal.py::test_removed_requests_are_never_issued`: `_RecordingClient.reqMktData` keeps `(reqId, args, kwargs)`, `cancelMktData` records its reqId; load TEST, then switch to TEST2.",
+          "expected_result": "`forbidden == []`; every recorded market-data reqId is a watchlist row or a session tick line registered in `win._tick_req_to_session` / the session's `tick_req_id`; no recorded string argument contains '225'; TEST's tick reqId appears once in the cancel log."
+        },
+        {
+          "test_id": "P31-T2-12",
+          "linked_acceptance_criterion": [
+            "ESC-147"
+          ],
+          "type": "integration",
+          "description": "`tests/test_d45_removal.py::test_no_dead_session_tick_relay`: assert the hasattr parity per name pair, then emit `tick_price` on the live session tick reqId and on 9999 inside the excepthook recorder.",
+          "expected_result": "Both pairs are either present on both sides or absent on both; the live-reqId emit moves the forming row's close and raises nothing; the 9999 emit records no exception."
+        },
+        {
+          "test_id": "P31-T2-13",
+          "linked_acceptance_criterion": [
+            "ESC-148"
+          ],
+          "type": "integration",
+          "description": "`tests/test_d27_reconnect.py`'s rebound-reqid case: one watchlist row + one live session tick line, drop + reconnect, then group `fake.mkt_data` by owner.",
+          "expected_result": "`len(fake.mkt_data) == 2 * (1 + 1)`; the watchlist group is (5, 8) and the session-tick group is (7, 10), each a distinct pre/post pair; 10 is in `_tick_req_to_session`, 7 is not."
         }
       ],
       "expected_artifacts": [
         "`ui/ticker_session.py` \u2014 `_tick_req_id`, `_tick_retry_pending`, `tick_req_id` property; `_subscribe_tick` (never raises; optional-by-construction host lookups; refusal not remembered; `S0_TICKS` subscribe with `reissue`/`rebind`; `_register_tick_req_id` when present), `_unsubscribe_tick` (idempotent), `_reissue_tick`, `_rebind_tick_req_id`, `_retry_tick_line`, `_sync_tick_line`; the four call sites' tails and one-sentence docstrings; the S0 comment points at the rule.",
         "`ui/main_window.py` \u2014 module constant `_LAST_TRADE_TICK_TYPE = 4`; `_tick_req_to_session` + `_register_tick_req_id`/`_unregister_tick_req_id`/`_retire_tick_subscription`; `set_cancel_hook(S0_TICKS, ...)`; the tick term in `_md_line_count`; `_on_session_tick_price` + `b.tick_price.connect(...)` after the watchlist connections (`tick_size` gains no consumer); `_on_error`'s tick branch before the session lookup.",
         "`tests/test_d107_d109_tick_line.py` \u2014 new suite, cases (a), (b), (c), (d), (d2), (e), (f), (g), (h), (i) against a real `MainWindow` with a recorder in place of the market-data calls.",
-        "No existing suite edited; the exit-condition suites green against the recorded baseline commit with zero diff."
+        "`tests/test_d41_removal.py` \u2014 `_RecordingClient.reqMktData` keeps the arguments and `cancelMktData` records the reqId; only `test_removed_requests_are_never_issued`'s market-data half is re-baselined (ESC-146).",
+        "`tests/test_d45_removal.py` \u2014 only `test_no_dead_session_tick_relay`'s name check and its behavioural half are re-baselined (ESC-147).",
+        "`tests/test_d27_reconnect.py` \u2014 only the post-drop market-data expectation is re-derived from both owners (ESC-148)."
       ],
       "touches_files": [
         "ui/ticker_session.py",
         "ui/main_window.py",
-        "tests/test_d107_d109_tick_line.py"
+        "tests/test_d107_d109_tick_line.py",
+        "tests/test_d41_removal.py",
+        "tests/test_d45_removal.py",
+        "tests/test_d27_reconnect.py"
       ],
       "doc_required": false,
       "inputs": [
@@ -510,14 +584,19 @@
             "why": "read-only: the `MainWindow` construction + fake-client fixture pattern the new suite uses"
           },
           {
-            "path": "tests/test_d67_forming_candle.py",
-            "lines": "120-175",
-            "why": "read-only: the fake rt/sub/md manager shapes a session-only fixture needs"
+            "path": "tests/test_d41_removal.py",
+            "lines": "220-395",
+            "why": "edit: `_RecordingClient` (223-247), `_make_window` (249-270) and the market-data half of `test_removed_requests_are_never_issued` (349-392) \u2014 keep the argument so the '225' check can fail (ESC-146); read-only: the forbidden-request recorder"
           },
           {
-            "path": "tests/test_d24_popouts.py",
-            "lines": "1-55",
-            "why": "read-only: the pop-out open/close flow and holder assertions the new suite extends"
+            "path": "tests/test_d45_removal.py",
+            "lines": "700-745",
+            "why": "edit: `_D41_REMOVED_SESSION_TICK_SLOTS` and `test_no_dead_session_tick_relay`'s hasattr loop (712-735) become the counterpart-parity check (ESC-147); read-only: `_RecordingExcepthook`"
+          },
+          {
+            "path": "tests/test_d27_reconnect.py",
+            "lines": "185-235",
+            "why": "edit: the post-drop market-data expectation (220-229) is regrouped per owner (ESC-148); read-only: the RT reqId assertions above it"
           }
         ],
         "contracts": [
@@ -666,7 +745,7 @@
           "R193",
           "R197"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d107_d109_tick_line.py tests/test_d24_popouts.py tests/test_d28_2_sessions.py tests/test_d68_hold_balance.py tests/test_p13_hold_fix.py tests/test_d25_alarm_monitor.py tests/test_p7_w4_deferral.py tests/test_d84_d88_readiness.py tests/test_d89_d90_stream_budget.py tests/test_d71_replay_transaction.py tests/test_d65_option_chain.py -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d107_d109_tick_line.py tests/test_d41_removal.py tests/test_d45_removal.py tests/test_d27_reconnect.py tests/test_d24_popouts.py tests/test_d28_2_sessions.py tests/test_d68_hold_balance.py tests/test_p13_hold_fix.py tests/test_d25_alarm_monitor.py tests/test_p7_w4_deferral.py tests/test_d84_d88_readiness.py tests/test_d89_d90_stream_budget.py tests/test_d71_replay_transaction.py tests/test_d65_option_chain.py -q",
         "memory_refs": [
           "offscreen",
           "lwc"
@@ -1003,7 +1082,7 @@
     {
       "id": "P31-T4",
       "title": "P31-04 \u2014 the fence and the phase record: history intact, the DG140 structural guard, the pins, the scope listing",
-      "description": "Land the phase's evidence as one suite that can fail for the right reason: the `D1`\u2013`D109` history fence, the frozen-value pins read off the live modules, DG140's structural guard (`ast` op-construction set, the session never talking to the page, its `QTimer` name set, the `tick_price`/`tick_size` consumer counts), and the scope record \u2014 the union of `git diff --name-only <meta.baseline_commit>` and untracked files inside the P31 allowlist, with any shipped `chart_assets/lwc/` change a red. The `docs/codebase-map.md` P31 note is Plan-owned and asserted read-only. G7 is recorded as owner-run and claimed by no case.",
+      "description": "Land the phase's evidence as one suite that can fail for the right reason: the `D1`\u2013`D109` history fence, the frozen-value pins read off the live modules, DG140's structural guard (`ast` op-construction set, the session never talking to the page, its `QTimer` name set, the `tick_price`/`tick_size` consumer counts), and the scope record \u2014 the union of `git diff --name-only <meta.baseline_commit>` and untracked files inside the P31 allowlist, with any shipped `chart_assets/lwc/` change a red. The `docs/codebase-map.md` P31 note is Plan-owned and asserted read-only. G7 is recorded as owner-run and claimed by no case. **Rework after the P31 review:** the P28 readiness scan's bare-name hit is removed by renaming the pin's local (`replay_all` -> `replay_sig`) while the `Attribute` pin stays falsifiable (ESC-150); the P30 gate assertion stops requiring a file a phase need not edit (ESC-151); and the allowlist is widened to every `tests/` path the graph declares, with the fence asserting that invariant so an under-declared phase reddens instead of a rework tripping the footprint check (ESC-152).",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [
@@ -1027,6 +1106,18 @@
         {
           "id": "SCOPE",
           "criterion": "Given the run's baseline commit read from `docs/tasks/task-graph.json` `meta.baseline_commit`, Then the union of `git diff --name-only <baseline>` and the untracked files is a subset of the P31 allowlist (the four production files, the four new `tests/` modules, the one new node suite, the two declared existing-suite edits, and `docs/`), any changed shipped `chart_assets/lwc/` file (`chart.js`, `envelope.js`, `primitives.js`, the vendored bundle) is a red, and `docs/codebase-map.md` carries the P31 note (four moved rows, five new suites, the no-new-module/no-shipped-page-asset statement, the G7 sentence). (Measurable: git listing + map text.)"
+        },
+        {
+          "id": "ESC-150",
+          "criterion": "Given `tests/test_p31_fence.py` and the P28 readiness scan over `ui/`, `ibkr/` and `tests/`, Then the scan reports zero hits (no bare `Name` node named `replay_all` anywhere in the tree), while the pin still resolves `SubscriptionManager.replay_all` through an `Attribute` node and asserts its parameter list and `include_types=None` default, so removing the live method still reddens the pin. (Measurable: the scan's own case + the pin's assertions.)"
+        },
+        {
+          "id": "ESC-151",
+          "criterion": "Given the DG116 derivation case in `tests/test_d64_batch_gate.py`, Then it requires only `allowlist == expected` (the graph's `tests/` footprint), the D19/D20 disjointness and the `_breaches_from_names` probes \u2014 no unconditional assertion that this gate file is a member \u2014 so a phase that does not edit the gate passes, and `_breaches_from_names([\"tests/test_d64_batch_gate.py\"], frozenset())` still reports the breach. (Measurable: the case's assertions + the probe.)"
+        },
+        {
+          "id": "ESC-152",
+          "criterion": "Given the P31 task graph, Then every `tests/` path declared in any task's `touches_files` is a member of `P31_ALLOWLIST` (the five re-baselined legacy suites included), the delta-scope case passes with the rework's edits present, and `tests/test_d84_d88_readiness.py` is edited by no task (ESC-150's fix lives in the fence). (Measurable: graph read + `P31_ALLOWLIST` membership + the git-listing case.)"
         }
       ],
       "tests": [
@@ -1092,15 +1183,45 @@
           "type": "unit",
           "description": "Read `docs/codebase-map.md` and assert the P31 note's required content.",
           "expected_result": "The P31 note names the four moved rows (`ibkr/realtime_bars.py`, `data/bar_aggregator.py`, `ui/ticker_session.py`, `ui/main_window.py`, `ui/lwc_bridge.py` as the moved set), the five new suites, the no-new-module / no-shipped-page-asset statement and the G7 owner-run sentence."
+        },
+        {
+          "test_id": "P31-T4-08",
+          "linked_acceptance_criterion": [
+            "ESC-150"
+          ],
+          "type": "unit",
+          "description": "Run the P28 readiness scan case (`tests/test_d84_d88_readiness.py::test_p28_t2_05_dead_replay_absent_everywhere`) after renaming the fence pin's local.",
+          "expected_result": "The scan reports zero hits across `ui/`, `ibkr/`, `tests/`; the fence's pin still asserts `SubscriptionManager.replay_all`'s `[self, include_types]` parameters and the `None` default through the `Attribute` node."
+        },
+        {
+          "test_id": "P31-T4-09",
+          "linked_acceptance_criterion": [
+            "ESC-151"
+          ],
+          "type": "unit",
+          "description": "`tests/test_d64_batch_gate.py -k allowlist_derivation`, plus `_breaches_from_names(['tests/test_d64_batch_gate.py'], frozenset())`.",
+          "expected_result": "The derivation case passes under the P31 graph; the probe still returns `['tests/test_d64_batch_gate.py']`, so an undeclared gate edit is still a breach."
+        },
+        {
+          "test_id": "P31-T4-10",
+          "linked_acceptance_criterion": [
+            "ESC-152"
+          ],
+          "type": "unit",
+          "description": "In `tests/test_p31_fence.py`: for every `path` in the graph's `tests/` footprint assert `_in_allowlist(path)`; then run the delta-scope case.",
+          "expected_result": "No graph-declared `tests/` path is missing from `P31_ALLOWLIST` (it names the five re-baselined suites), and the delta-scope case is green."
         }
       ],
       "expected_artifacts": [
         "`tests/test_p31_fence.py` \u2014 the history fence, the pins, the DG140 `ast` guard, the scope record and the map-note assertion; the module docstring records that G7 is owner-run and claimed by no case here.",
         "A recorded diff listing (printed by the suite on failure only) against `meta.baseline_commit` \u2014 the run's actual commit, never a hand-typed one.",
-        "No production file and no existing test case changes; `docs/codebase-map.md` is read-only for this task (Plan-owned, denied to workers) and its P31 note is already present in the run baseline."
+        "No production file and no existing test case changes; `docs/codebase-map.md` is read-only for this task (Plan-owned, denied to workers) and its P31 note is already present in the run baseline.",
+        "`tests/test_d64_batch_gate.py` \u2014 only the DG116 derivation case's unconditional gate-membership assertion changes (ESC-151); the gate's other cases are untouched.",
+        "`tests/test_p31_fence.py` \u2014 the pin's local renamed (ESC-150), `P31_ALLOWLIST` widened by the five re-baselined suites and this gate (ESC-152), and one case asserting every graph-declared `tests/` path is in the allowlist (ESC-152)."
       ],
       "touches_files": [
-        "tests/test_p31_fence.py"
+        "tests/test_p31_fence.py",
+        "tests/test_d64_batch_gate.py"
       ],
       "doc_required": false,
       "inputs": [
@@ -1148,6 +1269,20 @@
             "path": "services/md_line_guard.py",
             "lines": "1-45",
             "why": "read-only: `MD_LINE_CAP` for the pin"
+          },
+          {
+            "path": "tests/test_p31_fence.py",
+            "lines": [
+              "120-175",
+              "480-530",
+              "840-915"
+            ],
+            "why": "edit: `P31_ALLOWLIST` (131-147, ESC-152), the `replay_all` signature pin's local name (510-512, ESC-150) and the delta-scope case (857-910); read-only: the history fence"
+          },
+          {
+            "path": "tests/test_d64_batch_gate.py",
+            "lines": "255-275",
+            "why": "edit: the DG116 derivation case's unconditional gate-membership assertion (ESC-151); read-only: the rest of the gate"
           }
         ],
         "contracts": [
@@ -1238,7 +1373,7 @@
           "DG140",
           "R199"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p31_fence.py -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p31_fence.py tests/test_d64_batch_gate.py -q",
         "memory_refs": [
           "offscreen",
           "lwc"

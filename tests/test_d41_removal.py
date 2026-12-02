@@ -221,11 +221,17 @@ def test_no_removed_app_identifier_in_tests():
 # ---------------------------------------------------------------------------
 
 class _RecordingClient:
-    """Records subscription calls; hands out nothing."""
+    """Records subscription calls (arguments included) and cancels; hands out
+    nothing."""
 
     def __init__(self):
         self.rt_bars: list[int] = []
-        self.mkt_data: list[int] = []
+        # ESC-146: (reqId, args, kwargs) — the generic-tick argument must be
+        # kept here because the window's md manager talks to this fake, not to
+        # the monkeypatched ``IBApiClient.reqMktData``; without it the "225"
+        # check below is vacuous.
+        self.mkt_data: list[tuple[int, tuple, dict]] = []
+        self.cancelled_mkt: list[int] = []
 
     def reqRealTimeBars(self, reqId, *a, **k):
         self.rt_bars.append(reqId)
@@ -234,10 +240,10 @@ class _RecordingClient:
         pass
 
     def reqMktData(self, reqId, *a, **k):
-        self.mkt_data.append(reqId)
+        self.mkt_data.append((reqId, a, k))
 
     def cancelMktData(self, reqId):
-        pass
+        self.cancelled_mkt.append(reqId)
 
     def reqHistoricalData(self, *a, **k):
         pass
@@ -359,6 +365,12 @@ def test_removed_requests_are_never_issued(monkeypatch, qapp):
         win.load_chart()
         # D27.9: the live RT feed attaches after priming completes.
         win._on_historical_data_end(win._prime_req_id)
+        # D107: the chart itself is a market-data consumer — a live view plus
+        # an RT hold opens exactly one trade-tick line for this symbol.
+        sess_test = win._sessions["TEST"]
+        tick_test = sess_test.tick_req_id
+        assert tick_test is not None, "the chart session opened no tick line"
+        assert win._tick_req_to_session.get(tick_test) is sess_test
         # Drive the remaining controls, including a symbol switch.
         win.ext_hours_btn.setChecked(True)
         win.symbol_input.setText("TEST2")
@@ -369,21 +381,53 @@ def test_removed_requests_are_never_issued(monkeypatch, qapp):
         assert issued["forbidden"] == [], (
             f"removed requests were issued: {issued['forbidden']}")
 
+        # ESC-146: the window's md manager talks to ``fake``, not to the
+        # monkeypatched class method, so the generic-tick argument lives in
+        # ``fake.mkt_data``. Read it from there (the class-level recorder stays
+        # as a belt-and-braces catch) — otherwise the "225" rule can never
+        # fail.
+        recorded_strings = [
+            x
+            for _req_id, args, kwargs in fake.mkt_data
+            for x in list(args) + list(kwargs.values())
+            if isinstance(x, str)
+        ]
+        recorded_strings += [
+            x for a, k in issued["mkt_data"]
+            for x in list(a) + list(k.values()) if isinstance(x, str)
+        ]
         # No generic-ticks string may carry the removed "225" auction need.
         # (Only STRING arguments are inspected, so a reqId of 225 cannot
         # false-positive.)
-        strings = [x for a, k in issued["mkt_data"]
-                   for x in list(a) + list(k.values()) if isinstance(x, str)]
-        assert not [s for s in strings if "225" in s], (
-            f'the removed "225" auction need is still requested: {strings}')
+        assert not [s for s in recorded_strings if "225" in s], (
+            f'the removed "225" auction need is still requested: '
+            f"{recorded_strings}")
 
-        # ...while the RT bar line still issues. (It is issued on the
-        # recording fake the RT manager was handed, hence both sources.) The
-        # session opens no market-data line any more: S0's last consumer was
-        # the D38 dividend markers, removed with them.
+        # ...while the RT bar line still issues.
         assert issued["rt"] or fake.rt_bars, "the RT bar line stopped issuing"
-        assert not issued["mkt_data"] and not fake.mkt_data, (
-            "a chart-only session opened a market-data line with no consumer")
+
+        # D107 re-baseline (ESC-146): a chart with a live view and an RT hold
+        # owns exactly ONE market-data line per symbol — the session's
+        # trade-tick line — and a symbol switch retires the superseded line.
+        sess_test2 = win._sessions["TEST2"]
+        tick_test2 = sess_test2.tick_req_id
+        assert tick_test2 is not None, "the second chart opened no tick line"
+        assert win._tick_req_to_session.get(tick_test2) is sess_test2
+        assert tick_test2 != tick_test, "the switched symbol reused the tick line"
+
+        watch_rows = set(win.watchlist_panel._req_to_row)
+        recorded_ids = [req_id for req_id, _a, _k in fake.mkt_data]
+        assert len(recorded_ids) == 2, (
+            f"expected one tick line per charted symbol, got {fake.mkt_data!r}")
+        assert set(recorded_ids) == {tick_test, tick_test2}
+        assert set(recorded_ids) <= ({tick_test, tick_test2} | watch_rows), (
+            "a market-data line was not attributable to a watchlist row or a "
+            f"session tick line: {fake.mkt_data!r}")
+
+        assert fake.cancelled_mkt.count(tick_test) == 1, (
+            "the superseded symbol's tick line was not cancelled exactly once: "
+            f"{fake.cancelled_mkt!r}")
+        assert tick_test not in win._tick_req_to_session
     finally:
         win.close()
 
