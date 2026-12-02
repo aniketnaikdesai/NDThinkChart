@@ -1854,9 +1854,10 @@
     "severity": "blocking",
     "observed": "tests/test_d41_removal.py:385 fails: `assert not issued['mkt_data'] and not fake.mkt_data` -> fake.mkt_data == [2, 4]. Re-run confirms the two acquisitions are the P31 session tick lines for the two loads (TEST reqId 2, TEST2 reqId 4), one per symbol: TickerSession._sync_tick_line (ui/ticker_session.py:750-756) opens one S0_TICKS reqMktData iff `bool(self._views) and self._rt_holders > 0`, and P31/D105 makes the chart itself the consumer. The first line is released at the symbol switch (MainWindow._set_chart_data -> old_session.release_rt() at ui/main_window.py:3450-3452 -> holders 0 -> _sync_tick_line -> _unsubscribe_tick -> md.cancel_mkt_data). AC-D41.2 (requirements.md:3971-3975) forbids reqHistoricalTicks/reqTickByTickData/reqMktDepth/cancelMktDepth and reqMktData carrying generic '225' - not a plain tick line - so this fence is stricter than its own AC and its premise ('a chart-only session has no market-data consumer') is false by design. SECOND DEFECT in the same test: the '225' half inspects issued['mkt_data'], which is always empty because _make_window swaps win.md_manager.client for its own _RecordingClient (tests/test_d41_removal.py:259-260), so the monkeypatched IBApiClient.reqMktData (:351) never receives a call; and _RecordingClient.reqMktData (:236-237) discards the generic-tick argument. The '225' assertion is vacuous.",
     "expected": "Re-baseline the fence to the new design without weakening the D41 guarantee: (a) `forbidden == []` stays; (b) record the generic-tick argument in _RecordingClient.reqMktData and assert no market-data line requests '225'; (c) assert every recorded market-data line is either a watchlist row or a session tick line registered in MainWindow._tick_req_to_session / session.tick_req_id (one per session with a view and an RT hold), instead of requiring none at all; (d) record cancelMktData and assert the superseded symbol's line is cancelled at the switch (no leak).",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.482154+00:00",
-    "suggested_direction": "Edits tests/test_d41_removal.py only; add that path to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4 owns that file) or the fence's delta-scope test (tests/test_p31_fence.py:857-888) reddens."
+    "suggested_direction": "Edits tests/test_d41_removal.py only; add that path to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4 owns that file) or the fence's delta-scope test (tests/test_p31_fence.py:857-888) reddens.",
+    "verified": "Rework 8729985. tests/test_d41_removal.py:223-246 `_RecordingClient.reqMktData` now stores `(reqId, args, kwargs)` and `cancelMktData` records `cancelled_mkt`; :381-399 builds `recorded_strings` from `fake.mkt_data` (the object `MarketDataManager.req_mkt_data` actually calls, since `_make_window` swaps `win.md_manager.client`) plus the class-level recorder. FALSIFIABILITY reproduced first-hand: I patched `MarketDataManager.req_mkt_data` to pass generic_ticks='225' -> the test RED with `the removed \"225\" auction need is still requested: ['225', '225']`. Design assertions re-read: TEST tick_req_id registered in `_tick_req_to_session` (:365-373), TEST2 gets a different id, exactly two recorded ids, set == {tick_test, tick_test2}, each attributable to a watchlist row or session tick line, `cancelled_mkt.count(tick_test) == 1`, `tick_test not in _tick_req_to_session` (:381-420). Live-tree probe (temp DB, per the isolation rule): TEST tick=2, switch cancels [2], TEST2 tick=4, map [4]. Test green in the 33-node targeted run and in the full-suite pass (test_verification.json exit 0)."
   },
   {
     "id": "ESC-147",
@@ -1866,9 +1867,10 @@
     "severity": "blocking",
     "observed": "tests/test_d45_removal.py:730-733 fails: hasattr(MainWindow, '_on_session_tick_price') is True while the fence asserts the name is absent. P31/D105 reintroduces the relay (ui/main_window.py:4490-4502, wired at :964) together with its counterpart TickerSession.on_tick_price (ui/ticker_session.py:899-916), and routes it only via _tick_req_to_session (an unknown reqId is a no-op). The original D41 defect was a relay that OUTLIVED its counterpart (AttributeError per tick), not the existence of the name; the counterpart now exists. `_on_session_tick_size` remains absent, matching TickerSession.on_tick_size's absence. The behavioural half never ran (the test aborts at the hasattr).",
     "expected": "Re-baseline per name to the invariant that caused the defect: hasattr(MainWindow, name) == hasattr(TickerSession, counterpart) for (_on_session_tick_price / on_tick_price) and for (_on_session_tick_size / on_tick_size); keep the no-exception half and strengthen it to emit bridge.tick_price on the session's real tick_req_id (forming bar moves, nothing raises) as well as an unknown 9999 (silence). Keep the record that D41 removed these and P31 reintroduced the price relay.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.503343+00:00",
-    "suggested_direction": "Edits tests/test_d45_removal.py only; add it to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4) or the delta-scope test reddens."
+    "suggested_direction": "Edits tests/test_d45_removal.py only; add it to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4) or the delta-scope test reddens.",
+    "verified": "Rework 8729985. tests/test_d45_removal.py:712-723 replaces the name-absence tuple with `_D41_SESSION_TICK_RELAY_PAIRS` and asserts `hasattr(MainWindow, window_name) == hasattr(TickerSession, session_name)` for both (price, size) pairs; the behavioural half still emits tick_price and tick_size on 9999 under a recording excepthook. FALSIFIABILITY both directions reproduced first-hand: (a) adding `TickerSession.on_tick_size` while the window lacks the slot -> RED with the pair message; (b) deleting `TickerSession.on_tick_price` while the window keeps the relay -> RED. The routed-path guarantee the suggested direction asked to add to this test already exists in tests/test_d107_d109_tick_line.py:231-236 (emit on the session's real tick_req_id moves the forming close; a non-LAST type does not; an unknown reqId is a no-op), so no guarantee is orphaned; tick_size has no session counterpart and no relay, which is the parity the test pins. Green in the targeted run and the full suite."
   },
   {
     "id": "ESC-148",
@@ -1878,9 +1880,10 @@
     "severity": "blocking",
     "observed": "tests/test_d27_reconnect.py:225 fails `assert len(fake.mkt_data) == 2 * _surviving_mkt_lines` (4 == 2). Re-run ids: [5, 7, 8, 10] = pre-drop watchlist row 5 + session tick line 7, post-drop watchlist 8 + session tick line 10; each owner is re-issued exactly once, which is correct for one tick line per session. The premise at :220-222 ('the only surviving market-data line is the watchlist row: the session's S0 generic-tick line went with its last consumer') is exactly what P31/D107 reverses - the chart is now a consumer. The positional unpack at :226 (`first_row_req, rebound_req = fake.mkt_data`) also assumes two lines.",
     "expected": "Derive the expectation from both line owners: len(fake.mkt_data) == 2 * (watchlist rows + live session tick lines); group the ids per owner and assert each group is a distinct pre/post pair (watchlist [5,8], session tick [7,10]); assert the post-drop tick reqId is in _tick_req_to_session and the pre-drop one is not. Do not restore the 'watchlist-only' premise.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.522862+00:00",
-    "suggested_direction": "Edits tests/test_d27_reconnect.py only; add it to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4) or the delta-scope test reddens."
+    "suggested_direction": "Edits tests/test_d27_reconnect.py only; add it to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4) or the delta-scope test reddens.",
+    "verified": "Rework 8729985. tests/test_d27_reconnect.py:214-257 pins by identity, not count: pre-drop `{watch_pre, tick_pre}` = {5, 7}; post-drop slice `{watch_post, tick_post}` = {8, 10}; `len(fake.mkt_data) == 4`; `post ∩ pre` empty; watch_post != watch_pre and tick_post != tick_pre; routing transferred (`tick_post in _tick_req_to_session`, `tick_pre not in`); `watchlist_panel._req_to_row` rebound to watch_post. A double-issue is still RED (len 5), a missing re-issue is RED (len 3), an id reuse is RED on the disjointness/inequality asserts. Green in the targeted run and the full suite."
   },
   {
     "id": "ESC-149",
@@ -1890,9 +1893,10 @@
     "severity": "blocking",
     "observed": "tests/test_p19_prefetch_depth.py:505 fails (1536 == 1536+1). The seed is 8 ETH sessions x 192 five-minute bars = 1536 with the last seeded ts = 2026-10-02 19:55; the test pushes exactly that ts (:503). Pre-P31 _append_bar did `if is_new_candle or not series: append`, so a fresh aggregator appended a SECOND 19:55 row (1537). P31's ts-keyed upsert (ui/ticker_session.py:655-679, verified in diff 563532f..4c417b6) replaces the row in place -> 1536, which is AC-D106.1's one-row-per-span identity. The expectation is stale and encoded the duplicate-row bug; this is not a regression.",
     "expected": "Assert the upsert, not a tail append: either push a genuinely newer bucket (e.g. _et_ts(2026, 10, 2, 20, 0)) and keep seeded + 1, or keep the 19:55 push and assert len == seeded, the last row's ts is still 19:55, and its close/volume are the pushed 101.25/500.0. Do not restore the unconditional append.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.541546+00:00",
-    "suggested_direction": "Edits tests/test_p19_prefetch_depth.py only; add it to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4) or the delta-scope test reddens."
+    "suggested_direction": "Edits tests/test_p19_prefetch_depth.py only; add it to P31_ALLOWLIST in tests/test_p31_fence.py (P31-T4) or the delta-scope test reddens.",
+    "verified": "Rework 8729985. tests/test_p19_prefetch_depth.py:502-519 now asserts the shipped `ts`-keyed upsert (ui/ticker_session.py:655-679): the same 19:55 push keeps `len(rows) == seeded` (1536) with tail ts 19:55, close 101.25, volume 500.0, then a 20:00 push appends exactly one row (`seeded + 1`, tail 20:00). The pre-P31 append would have produced 1537 at the first assert, so the guard is discriminating; the graph records it as P31-T1-12. Green in the targeted run and the full suite."
   },
   {
     "id": "ESC-150",
@@ -1902,9 +1906,10 @@
     "severity": "blocking",
     "observed": "tests/test_d84_d88_readiness.py:473 fails with hits ['tests/test_p31_fence.py:line 510: name replay_all', ':511', ':512']. The readiness scan flags any ast.Name named replay_all (tests/test_d84_d88_readiness.py:429-430); the P31 fence binds inspect.signature(SubscriptionManager.replay_all) to a local variable named replay_all (tests/test_p31_fence.py:510-512). That is the legitimate SubscriptionManager.replay_all (P26's transactional pass), not the deleted RealtimeBarsManager.replay_all; the detector's bare-Name rule is over-broad for a local variable, but the P28 readiness guard must not be weakened.",
     "expected": "Rename the local in tests/test_p31_fence.py (e.g. `replay_sig = inspect.signature(SubscriptionManager.replay_all)` ... `replay_sig.parameters`), leaving only the Attribute node on SubscriptionManager. The signature pin stays falsifiable: AttributeError if the live method is removed, and the parameter list and include_types=None default are still asserted.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.562210+00:00",
-    "suggested_direction": "Optional later hygiene (not this rework): narrow the readiness detector's bare-Name rule to call targets/definitions; do not touch it while red."
+    "suggested_direction": "Optional later hygiene (not this rework): narrow the readiness detector's bare-Name rule to call targets/definitions; do not touch it while red.",
+    "verified": "Rework 8729985. tests/test_p31_fence.py:517-521 binds `replay_sig = inspect.signature(SubscriptionManager.replay_all)`; the P28 detector now returns [] for the fence source (my probe), while a real use still returns ['line 1: attribute mgr.replay_all'] and the readiness self-check remains two-sided. The pin stays an Attribute node and therefore stays falsifiable: deleting `SubscriptionManager.replay_all` makes `inspect.signature(...)` raise AttributeError (probe), and the parameter list plus `include_types=None` are unchanged. test_d84_d88_readiness::test_p28_t2_05 green in the targeted run and the full suite."
   },
   {
     "id": "ESC-151",
@@ -1914,9 +1919,10 @@
     "severity": "blocking",
     "observed": "tests/test_d64_batch_gate.py:265 fails `assert 'tests/test_d64_batch_gate.py' in allowlist`. _phase_test_allowlist() is the P31 graph's tests/ footprint (six P31 test files); P31 did not edit the gate, so the gate is correctly absent. The assertion was added by P30-T6 on the premise that the gate joins the allowlist once edited; it encodes a P30-specific fact in a shared, phase-spanning gate. The preceding `allowlist == expected` and the `_scope_breaches(repo, base, allowlist) == []` case already fail if the gate is edited without being declared.",
     "expected": "Delete the unconditional assertion (redundant), or make it conditional on the gate actually being in the phase delta / graph's tests/ footprint (`if 'tests/test_d64_batch_gate.py' in expected: assert ...`). A phase that does not edit the gate must not be required to list it.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.580899+00:00",
-    "suggested_direction": "Edits tests/test_d64_batch_gate.py; add that path to P31-T4's touches_files and to P31_ALLOWLIST in tests/test_p31_fence.py."
+    "suggested_direction": "Edits tests/test_d64_batch_gate.py; add that path to P31-T4's touches_files and to P31_ALLOWLIST in tests/test_p31_fence.py.",
+    "verified": "Rework 8729985. tests/test_d64_batch_gate.py:262-279 deletes the unconditional self-inclusion and the P30-era `test_d101_control_cluster.py` positive probe. It keeps `allowlist == expected` (graph-derived; live set = 11 tests/ paths incl. the five re-baselined suites), the D19/D20 disjointness, and a real-breach probe (`tests/test_toolbar_d20.py` vs the live allowlist -> named), and adds a gate-edit-vs-empty-footprint probe which I ran: `_breaches_from_names(['tests/test_d64_batch_gate.py'], frozenset()) == ['tests/test_d64_batch_gate.py']`. The positive probe now uses the phase's own first listed path, so later phases stand. Green in the targeted run and the full suite."
   },
   {
     "id": "ESC-152",
@@ -1926,9 +1932,10 @@
     "severity": "blocking",
     "observed": "P31's declared delta does not name the existing suites its behaviour changes. Six legacy suites fail (tests/test_d41_removal.py:385, test_d45_removal.py:730, test_d27_reconnect.py:225, test_d64_batch_gate.py:265, test_d84_d88_readiness.py:473, test_p19_prefetch_depth.py:505), yet none of test_d41_removal.py, test_d45_removal.py, test_d27_reconnect.py, test_p19_prefetch_depth.py, test_d64_batch_gate.py is in any P31 task's touches_files, and tests/test_p31_fence.py's P31_ALLOWLIST (only test_d69_d70_bridge_contract.py and test_p11_symbol_memory.py declared) omits them. The plan's revision record declares only the P25 log narrowing (plan.md:9621-9623, RC-4), not the D41/D45-era fences that P31's session tick line (D107) and session tick relay (D105) supersede. Consequence: a BUILD rework editing these files is a worker_selfcheck footprint violation, and P31-T4's own delta-scope case (test_p31_fence.py:857-888) reddens for each of them.",
     "expected": "Widen the graph so the re-baselines are declared scope: P31-T1 <- tests/test_p19_prefetch_depth.py; P31-T2 <- tests/test_d41_removal.py, tests/test_d45_removal.py, tests/test_d27_reconnect.py; P31-T4 <- tests/test_d64_batch_gate.py; and add those five paths to P31_ALLOWLIST. Record in the phase revision notes that the D41/D45 'no session tick line / no session tick relay' fences are re-baselined by D105/D107 while the ACs themselves (AC-D41.2's forbidden request set) are unchanged, not superseded.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.599119+00:00",
-    "suggested_direction": "P31-T4 already depends on T1/T2/T3; a superset allowlist is harmless to the scope case, so it may land before or after the test edits."
+    "suggested_direction": "P31-T4 already depends on T1/T2/T3; a superset allowlist is harmless to the scope case, so it may land before or after the test edits.",
+    "verified": "Rework 8729985. task-graph.json now declares the five suites (T1 += tests/test_p19_prefetch_depth.py; T2 += tests/test_d41_removal.py, test_d45_removal.py, test_d27_reconnect.py; T4 += tests/test_d64_batch_gate.py) — read from the live graph. P31_ALLOWLIST adds the same five (tests/test_p31_fence.py:149-157). New case `test_every_graph_declared_tests_path_is_in_the_allowlist` (tests/test_p31_fence.py:867-891) asserts every graph-declared tests/ path is allowed. FALSIFIABILITY reproduced first-hand: dropping tests/test_d27_reconnect.py from the allowlist RED with `P31_ALLOWLIST is missing graph-declared tests/ paths: ['tests/test_d27_reconnect.py']`. `test_the_delta_scope_is_inside_the_p31_allowlist` is green against the rework delta (docs/ prefix covers the review files; no chart_assets change). Full suite green."
   },
   {
     "id": "ESC-153",
@@ -1938,8 +1945,9 @@
     "severity": "nice-to-have",
     "observed": "chart_assets/lwc/all.js requires only four suites (chart, envelope, volume_scale, gestures); five suites on disk are never run by the documented directory gate (controls, follow_offset, historical_row, interaction.controls, tz_format). P31 adds the sixth omitted suite, historical_row.test.js (the P31-03 page case), and proves it only by an explicit per-file invocation (tests/test_p31_fence.py:46-57, 162-169, 949-962). P31 could not fix it: tests/test_p31_fence.py's delta-scope case reddens for any chart_assets/lwc/ path other than historical_row.test.js (the lwc_extra check at :893-902), so all.js was outside the phase's permitted delta.",
     "expected": "A separate non-P31 task owns chart_assets/lwc/all.js: make the directory gate load every *.test.js in the directory so `node --test chart_assets/lwc/` is a real gate, then update the fence's recorded gap note. Recorded, not blocking this phase.",
-    "status": "open",
-    "opened": "2026-12-02T20:27:35.617331+00:00"
+    "status": "addressed",
+    "opened": "2026-12-02T20:27:35.617331+00:00",
+    "verified": "Addressed by record (not fixed, by the Task Manager's explicit decision). docs/tasks/task_manager_notes_P31.md:195-208 records the gap and why it is not P31 work (outside the permitted chart_assets/lwc delta by design; the fence's lwc_extra check exists to prove that), and hands it to a later phase that owns chart_assets/. I re-verified the record is present and that tests/test_p31_fence.py:162-169 + 949-962 still name the five omitted suites (controls, follow_offset, historical_row, interaction.controls, tz_format) and the standalone invocation, so nothing was silently dropped; all.js is unchanged (still four requires). Record nit for the next TM touch: the note says 'lists four suites while six exist' — nine *.test.js files exist on disk (four loaded, five omitted); the fence's own note is accurate. ORCHESTRATOR: relay this to Plan / the chart_assets-owning phase."
   },
   {
     "id": "ESC-154",
@@ -1949,9 +1957,10 @@
     "severity": "nice-to-have",
     "observed": "usage.md documents live charts/ticks but not the two user-visible changes P31 ships: the forming intraday candle now advances on each trade print (D105) instead of only on the arriving 5-second bar, and each charted symbol with a visible view now consumes one additional budgeted market-data line (the S0_TICKS tick line, D107; counted by MainWindow._md_line_count, warned at 90-99 and refused at 100). usage.md:160 ('there is only one IBKR market-data subscription per symbol no matter how many windows show it') reads as a whole-app claim and is misleading for a symbol that is both watched and charted (watchlist quote line + session tick line). No user doc was touched by the phase (precheck doc_candidates: USAGE.txt/usage.md untouched).",
     "expected": "One short bullet in the chart/live section of usage.md (and USAGE.txt if it carries the same claim): the in-progress candle updates on every trade print; a charted symbol with a visible view uses one extra market-data line, shown against the 90/100-line warning/refusal. Correct usage.md:160 to scope it to windows/pop-outs (views share one line) or state that a watched+charted symbol has two lines. Docs only.",
-    "status": "open",
+    "status": "addressed",
     "opened": "2026-12-02T20:27:35.635569+00:00",
-    "suggested_direction": "Plan owns usage.md/USAGE.txt; if the orchestrator prefers the pending_doc_sync route, this is the alternative to a BUILD edit."
+    "suggested_direction": "Plan owns usage.md/USAGE.txt; if the orchestrator prefers the pending_doc_sync route, this is the alternative to a BUILD edit.",
+    "verified": "Addressed by transfer, NOT fixed in the tree: usage.md and USAGE.txt are unchanged (no intra-bar/tick-line bullet; usage.md:160 unchanged). docs/tasks/task_manager_notes_P31.md:210-226 records the gap and routes it to Plan with the two exact edits, because usage.md/USAGE.txt are Plan-owned and docs/pending_doc_sync.md is denied to build workers — my original BUILD routing was wrong and the Task Manager corrected it. No P31 code or test depends on this. ORCHESTRATOR: relay ESC-154 to Plan at the next drafting pass; the doc gap remains real until then."
   },
   {
     "id": "ESC-155",
@@ -1961,7 +1970,8 @@
     "severity": "nice-to-have",
     "observed": "ui/lwc_view.py:2655-2668's update_live_bar docstring ends 'Only the tick's ops cross - history is never resent', but the same method's new older-ts branch (D106/S-P31-8) calls _replace_row -> set_series, which resends the whole series (set_bars + set_volume) once per bucket boundary per view. The sentence contradicts the behaviour the phase deliberately ships (AR-P31-15 accepts the cost).",
     "expected": "Reword so the tick path is the 'ops cross' path and the completed-row path is an explicit series republish (one set_bars + one set_volume per boundary per view), matching _replace_row's docstring and S-P31-8. Docstring only.",
-    "status": "open",
-    "opened": "2026-12-02T20:27:35.653834+00:00"
+    "status": "addressed",
+    "opened": "2026-12-02T20:27:35.653834+00:00",
+    "verified": "Rework 8729985. ui/lwc_view.py:2655-2673 now describes the tick path as ops-only and the completed-row path as an explicit series republish (one set_bars + one set_volume per bucket boundary per view) and contains no 'history is never resent' claim. New pinned case tests/test_d105_d106_tick_candle.py::test_j_update_live_bar_docstring_names_the_republish asserts set_bars/set_volume/republish present and 'never resent' absent; green in the targeted run and the full suite. Docstring-only change (no code line in the rework's ui/ diff other than the docstring)."
   }
 ]

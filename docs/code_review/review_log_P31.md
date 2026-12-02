@@ -164,3 +164,48 @@ Prior escalations: **140 entries, 140 addressed, 0 open** before this pass; noth
 **The suite is RED and the phase is not gate-ready.** Nothing here asks for a code revert: the shipped D105–D109 behaviour is the plan's, and every failing assertion is a fence/premise the phase legitimately invalidated. But until ESC-152 is applied and ESC-146…151 land green, `REVIEW_COMPLETE` below certifies only that the phase has been *reviewed* — the orchestrator must pause on these open blocking escalations and must not advance.
 
 Status: REVIEW_COMPLETE
+
+---
+
+# P31 rework verification pass — `8729985` [2026-12-02]
+
+- **Basis:** `docs/code_review/test_verification.json` — **pass, exit 0, 229.82 s**, `truncated_log: false`; the log contains **zero** `FAILED`/`ERROR` lines and reaches 100%. I re-ran the six formerly-red nodes plus the whole P31 fence and the new docstring case (**33 tests**) — all green.
+- **Commit contents:** `tests/*` (the six re-baselines + one new docstring case), `ui/lwc_view.py` (**docstring only**), `docs/tasks/*`, `docs/code_review/*`. No production behaviour changed since `4c417b6`: `git diff --name-only 4c417b6..8729985 -- ibkr data ui services config chart_assets` = `ui/lwc_view.py` (docstring block). `chart_assets/lwc/chart.js` SHA-256 is identical in both commits (`3b50f72…`).
+- **Mock-endpoint scan on the rework diff:** zero `mock|fake|stub|simulat` hits in the production paths.
+
+## 1. Per-finding close-out (all ten verified first-hand)
+
+| id | verdict | what I verified (and how it can still fail) |
+|---|---|---|
+| ESC-146 | **addressed** | `_RecordingClient.reqMktData` now keeps `(reqId, args, kwargs)` and `cancelMktData` records; the `"225"` check reads `fake.mkt_data` — the fake `md_manager.client` actually calls. **Mutation:** forcing `generic_ticks="225"` in `MarketDataManager.req_mkt_data` turned the test RED (`… ['225', '225']`), so the check is no longer vacuous. Attribution: 2 recorded ids == `{tick_test, tick_test2}`, both registered in `_tick_req_to_session`; `cancelled_mkt.count(tick_test) == 1`; pre-drop id gone from the map. Temp-DB probe: tick 2 → switch cancels [2] → tick 4, map [4]. |
+| ESC-147 | **addressed** | Parity assertion for both (price, size) pairs, plus the 9999 behavioural half. **Mutations both directions RED:** adding `TickerSession.on_tick_size` (window side missing) and deleting `TickerSession.on_tick_price` (window side present) each fail with the pair message. The routed-path guarantee lives in `test_d107_d109_tick_line.py:231-236` (real tick id moves the forming close; non-LAST ignored), so the "strengthen it" suggestion is covered without a second home. |
+| ESC-148 | **addressed** | Identity-pinned: pre `{5,7}`, post `{8,10}`, `len == 4`, post ∩ pre empty, one fresh id per owner, watchlist rebound, tick routing transferred. **A double-issue (5), a missing re-issue (3), or an id reuse all still go RED.** |
+| ESC-149 | **addressed** | Same-19:55 push keeps 1536 rows and replaces the tail (ts 19:55, close 101.25, vol 500.0); 20:00 appends one (1537). A tail-append regression reddens at the first assert. Recorded as P31-T1-12. |
+| ESC-150 | **addressed** | `replay_sig` rename; the P28 scan over the fence source returns `[]`, while a real `mgr.replay_all()` still returns a hit (guard intact). The pin is still an `Attribute` node — deleting `SubscriptionManager.replay_all` makes `inspect.signature` raise **AttributeError** (probe), and the parameter/default pins are unchanged. |
+| ESC-151 | **addressed** | Self-inclusion and the P30-era d101 probe replaced with phase-derived probes. **Real breach still named:** `_breaches_from_names([gate], frozenset()) == [gate]` and `tests/test_toolbar_d20.py` still fails against the live allowlist. The positive probe now takes the phase's own first declared path. |
+| ESC-152 | **addressed** | Graph now declares all five suites (T1←p19; T2←d41/d45/d27; T4←d64), read from `task-graph.json`; `P31_ALLOWLIST` names the same five; the new `test_every_graph_declared_tests_path_is_in_the_allowlist` pins the invariant. **Mutation:** dropping `tests/test_d27_reconnect.py` from the allowlist RED with `P31_ALLOWLIST is missing graph-declared tests/ paths: [...]`. The delta-scope case is green against this diff. |
+| ESC-153 | **addressed by record** | `task_manager_notes_P31.md:195-208` records the decision and hands it to a chart_assets-owning phase; the fence still names the five omitted suites and the standalone invocation; `all.js` unchanged (correctly not fixed inside P31). *Record nit:* the note says "four suites while six exist" — nine `*.test.js` files exist (four loaded, five omitted); the fence's own note is accurate. |
+| ESC-154 | **addressed by transfer — NOT fixed in the tree** | `usage.md`/`USAGE.txt` are unchanged. `task_manager_notes_P31.md:210-226` records the gap and routes it to **Plan** with the two exact edits (Plan owns the files; `pending_doc_sync.md` is denied to build workers), correcting my BUILD routing. No code/test depends on it; the doc gap stays real until Plan folds it. |
+| ESC-155 | **addressed** | `update_live_bar`'s docstring now names the completed-row republish (`set_bars` + `set_volume` per boundary per view) and has no "never resent" claim; pinned by the new `test_j_update_live_bar_docstring_names_the_republish`. |
+
+## 2. Phase-final duties re-check
+
+The rework changed no production code, so the judgments stand, and I re-confirmed the code paths are untouched since `4c417b6`:
+
+- **`_closing`/supersede** (`data/bar_aggregator.py`): unchanged. No volume loss under the ordered 5-second-bar stream; the one-slot / out-of-order window remains the declared AR-P31-13 bound.
+- **One-log rule** (`ui/lwc_bridge.py`): unchanged; replace drops in place, index rebuilt from survivors, `_slot_matches` guards a shifted slot.
+- **Lease predicate** (`ui/ticker_session.py`): unchanged; `bool(_views) and _rt_holders > 0`, covered by the ten-case d107/d109 suite.
+- **`chart_assets/lwc/chart.js`:** byte-identical across `4c417b6` and `8729985` (SHA-256 match), and no other shipped page asset changed.
+- **G7:** still owner-run and unclaimed — no test or record asserts a live TWS run; the fence's no-claim statement is unchanged.
+- **Mock endpoints:** scan clean (see above).
+
+## 3. Close-out
+
+`escalations.json`: **150 entries, 150 addressed, zero open.** ESC-146…155 were flipped only after the checks above; none was closed on the worker's say-so. Two are *addressed by record/transfer*, not by a code change, and must not be lost:
+
+- **ESC-153** — relay to Plan / the next chart_assets-owning phase (fix `all.js` to load every `*.test.js`).
+- **ESC-154** — relay to Plan's next drafting pass (usage bullet + line 160 scoping).
+
+Neither blocks P31: both are `nice-to-have`, outside the phase's permitted delta, and covered by explicit owner records. With the full suite green and every blocking finding closed on evidence, **P31 is gate-ready to close.** G7 remains an owner-run acceptance item and is untouched by this verdict.
+
+Status: REVIEW_COMPLETE

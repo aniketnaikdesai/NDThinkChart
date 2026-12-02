@@ -837,3 +837,34 @@ Build: Status: READY_FOR_REVIEW; review: REVIEW_COMPLETE; findings logged: 1.
 - 0ff7964 P27 build: planner request identity, confined window rule, reachable prime retry, gate-before-stamp, refund retirement (D77-D83)
 - 8fdc27f P27: plan approved after RC-1..RC-3 revision (present_days confinement, P17 supersession, 615s bound)
 - 623809e Q-80: freeze the clock for the deferred-prime retry tests (removes a 5s-per-5min wall-clock flake)
+## P31 — 2026-12-02
+
+Build: Status: READY_FOR_REVIEW; review: REVIEW_COMPLETE; findings logged: 0.
+
+### Done
+- P31-T1 — Rework ESC-149: P19 watchdog asserts the ts-keyed upsert (same 19:55 push replaces in place, 20:00 appends one); ESC-155: update_live_bar docstring names the explicit set_bars+set_volume completed-row republish.
+- P31-T2 — P31-02 verified green: the task's full test command exits 0 with every case passing. The re-baselined fences now guarantee: D41 records the real reqMktData arguments (generic-tick args retained so the '225' check can actually fail) and asserts one tick line per symbol, attributed either to a watchlist row or to a session tick line in _tick_req_to_session/session.tick_req_id, with the superseded symbol's tick line cancelled exactly once at a switch; D45 asserts presence-parity for each relay name against its TickerSession counterpart (_on_session_tick_price/on_tick_price, _on_session_tick_size/on_tick_size) and keeps the behavioural half (a live-reqId tick_price emit advances the forming row, 9999 stays silent); D27 pins the reconnect identity per owner — watchlist 5->8 and session tick 7->10 as distinct pre/post pairs, 10 present in _tick_req_to_session and 7 absent. ESC-154 (usage.md/USAGE.txt doc bullets, Plan-owned and outside touches_files) remains a docs-only flag, not edited here. The P31 fence's allowlist case (ESC-152/P31-T4) is not part of this task's command.
+- P31-T3 — P31-03 complete: the bridge replay log collapses both entry shapes (one replace per series plus its live run, stale-index-safe), release_resources clears the live index, and the view/page-path, bridge-contract, symbol-memory and historical_row suites are green; the last pass fixed the two test-side failures in tests/test_p31_page_path.py.
+- P31-T4 — ESC-152 landed: the final P31_ALLOWLIST is the six production files (ibkr/realtime_bars.py, data/bar_aggregator.py, ui/ticker_session.py, ui/main_window.py, ui/lwc_bridge.py, ui/lwc_view.py), the four new pytest modules (tests/test_d105_d106_tick_candle.py, tests/test_d107_d109_tick_line.py, tests/test_p31_page_path.py, tests/test_p31_fence.py), chart_assets/lwc/historical_row.test.js, the two declared suite edits (tests/test_d69_d70_bridge_contract.py, tests/test_p11_symbol_memory.py), the five re-baselined legacy suites (tests/test_d27_reconnect.py, tests/test_d41_removal.py, tests/test_d45_removal.py, tests/test_d64_batch_gate.py, tests/test_p19_prefetch_depth.py) and docs/; the new invariant is RED with 'P31_ALLOWLIST is missing graph-declared tests/ paths' when any graph-declared tests/ path is absent; ESC-151 replaced the gate self-inclusion and P30-era d101 probes with phase-agnostic _breaches_from_names probes; ESC-150's replay_sig rename is in place and readiness is green; ESC-153 (the all.js node-gate gap) remains a recorded gap with NODE_GATE_GAP_SUITES naming the five suites.
+
+### Recent commits (unscoped)
+- 8729985 P31 rework: fence allowlist widened to the real delta, phase-agnostic gate probes, replay_sig rename (ESC-146..152)
+- 4c417b6 P31 build: tick-driven forming candle — retained closing bucket, supersede republish, tick-line lease, one log rule (D105-D109)
+- 563532f P31: plan approved after four validation rounds (tick-driven forming candle)
+- b9daca6 Q-83: session bands only shade bars they cover and never extrapolate across days
+- 7b8735c P31 requirement: tick-driven forming candle (D105-D109, Q122, DG137-DG140)
+- 963b341 Q-82: seed the restored timezone as the first interaction op so the first painted frame is Eastern (Q-81)
+- 02268ab P30 close-out: changelog, review log, ESC-144/145 addressed
+- 82527c1 P30 rework: correct the map's re-pin clause and the usage guide's refusal scope (ESC-144/145)
+- 0348a62 P30 rework: record-lockstep fence repair, precise pin comments, memory_bytes docstring, AC-D104.3 qualified (ESC-140/141/142/143)
+- f68b00b P30: engine-claim sweep, batch-gate base compare, requirements stack record + hash re-pin (D104, RG-P7-1/2, RG-D23-1)
+- 9425555 P30 build: restored control cluster with honest latch, dismissed popup, identity-restored selection, engine-claim sweep (D101-D104)
+- 956f9f8 P29 close-out: changelog, review log, ESC-138/139 addressed, memory correction
+- f7a8be4 P29 build: hermetic connect guard so the suite cannot depend on TWS being down (P29-T6)
+- 7b32e02 P29 docs: describe the brief-drop re-seed and name the renamed D97 case (ESC-138/139); P30 plan approved
+- dcfdd60 P29 build: atomic store writes, crossing rule, session-gated outage baseline, log-only page delivery (D96-D100)
+- 3b92ce6 P28 close-out: changelog, review log, ESC-137 addressed
+- 2bb9a62 P28 rework: re-pin the requirements history hash to the owner-approved RG-P29-1 span (ESC-137 close-out)
+- 8e5516f P28 rework: anchor the seam-shape gate at the phase tip so it always runs (ESC-137)
+- b7914c3 P28 rework: AST usage scan for the dead replay, readiness guard on RT errors, seam completion + shape gate (ESC-133/134/135/136)
+- e7ac594 P29: plan approved (persisted writes atomic, alarm crossing rule, outage gate, page-ready ordering)
