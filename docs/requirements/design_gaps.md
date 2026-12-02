@@ -1774,3 +1774,27 @@ history of the choice.
 - **Why it matters:** four places describe what the app is, and they drifted independently as the order path was removed (D45/D46). A fix that corrects three leaves the fourth contradicting them, and nothing tests the class of claim.
 - **Suggested resolution:** name the owner of each string in the phase (title → the window; guard message → the settings module; guides → the docs), assert the exact strings where they are produced, and add a narrow grep criterion for the retired claim ("trades live only") so the class cannot come back in a fifth place.
 - **Status:** open (non-blocking; `AC-D92.1` is the gate, the ownership split is Plan's).
+
+## DG137 — P31 / D105: tick silence has no state of its own, and the bar badge is the only liveness signal
+- **Where it shows up:** Phase P31 / D105 / F1 / `AC-D105.3`; `ibkr/stream_health.py`, `ui/ticker_session.py::on_realtime_bar`.
+- **Why it matters:** once ticks exist, "the stream is live" can mean two different things (bars arriving, ticks arriving). If a tick were allowed to mark the bar stream live, a broken bar line could hide behind ticks and the forming candle would freeze with a green badge. If a second state is added instead, the badge, the status wording and the retry paths all grow a case.
+- **Suggested resolution:** the default recorded in F1 — bars remain the only liveness signal, a silent tick line is invisible (the bar cadence is the fallback), and `AC-D105.3` pins the one-way rule. A future "ticks stalled, bar cadence only" indicator is additive, with its own requirement.
+- **Status:** open (non-blocking; F1 + `AC-D105.3` fix the behaviour, the indicator is an owner choice).
+
+## DG138 — P31 / D105: the timeframe scope of tick refinement is a product choice, not a technical one
+- **Where it shows up:** Phase P31 / D105 / F2 / `AC-D105.2`; `ibkr/market_data.py:10-20`.
+- **Why it matters:** a `1 day` candle's close is the last trade, so ticks are meaningful there, but the visual difference between 5-second and sub-second refresh on a daily candle is negligible. A per-timeframe exception would double the fan-out paths and the fixtures for near-zero benefit.
+- **Suggested resolution:** uniform for all nine timeframes (A255). If the owner wants `1 day`+ excluded later, it is a scope edit in the fan-out and one fixture — recorded here so it is not "discovered" as a defect.
+- **Status:** open (non-blocking; F2/A255 record the default and the override cost).
+
+## DG139 — P31 / D106: which price the forming candle shows between the last tick and the bar edge is a documented rule now, but not a user-facing one
+- **Where it shows up:** Phase P31 / D106 rules 3–5 / F3; `ui/lwc_view.py::update_live_bar`.
+- **Why it matters:** two honest answers are possible — "last trade" (tick-driven, the owner's intent) and "last 5-second close" (bar-only, today's). They differ by up to one span, and the bar edge will visibly snap the close to the bar's official value. Nothing in the UI explains that snap, so a user may read it as a glitch. On disconnect the candle freezes with a close that is no longer "the last trade"; the existing outage message covers the feed, not the candle.
+- **Suggested resolution:** the F3 default (last trade between bars, bar close at the edge, freeze on disconnect, ignore pre-outage ticks on reconnect) plus one recorded note in the user guide if the snap is ever reported. No price smoothing and no synthetic tick may be introduced.
+- **Status:** open (non-blocking; F3 fixes the rule, the wording is optional).
+
+## DG140 — P31 / D109: two live channels now describe the same candle, and only one of them is coalesced
+- **Where it shows up:** Phase P31 / D105 / F4 / `AC-D105.2`; `ui/lwc_bridge.py` (`COALESCE_MS`, `LIVE_OPS`), `ui/lwc_view.py::update_live_bar`.
+- **Why it matters:** the bar path and the tick path both end in `update_bar`. If the tick path grows its own timer, its own flush, or a `set_series` shortcut "for smoothness", the 33 ms last-tick-wins rule stops being the page's rate limit and two writers race on one row. The bridge is the only place that knows the page's pacing, so a second transport would be invisible to it.
+- **Suggested resolution:** one transport, stated as a hard constraint (F4): ticks and bars both go through `update_live_bar` → `send_ops`, and the bridge's coalesce remains the only rate control. A code-level fence that fails on a second `send_ops`/timer path for ticks is the structural guard; Plan decides whether to add it.
+- **Status:** open (non-blocking; F4 + the `AC-D105.2` burst bound assert the outcome).
