@@ -1289,9 +1289,22 @@ def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None,
     load; the bands themselves
     come from the unchanged ``session_bands`` and are mapped through the same
     display-x axis the candles use (``AC-D21.4.3``), so a band lands on the
-    session actually shown and never covers a collapsed gap. A band whose
-    mapped end does not exceed its start draws nothing (the reference
-    ``SessionOverlay`` skips it).
+    session actually shown and never covers a collapsed gap.
+
+    Q-83: only a band that actually shades bars is emitted. ``session_bands``
+    clips its pre/post windows to the load's global ``[t_min, t_max]``, so an
+    RTH-only load still yields a window for every calendar day although no bar
+    sits in any of them — and there is no extended session to shade. A band is
+    kept only when at least one **plotted** bar's ``ts`` lies inside its
+    half-open window ``[start_ts, end_ts)``: the service defines pre as
+    ``[04:00, 09:30)`` (the 09:30 RTH open bar is not a pre-market bar), so a
+    bar exactly on the window's end never makes an otherwise empty band count.
+    Its mapped span must also stay on the axis
+    (``0 <= from < to <= n - 1``, ``n`` = plotted bar count): the fractional
+    index extrapolates the edge slope, so an unguarded window in empty time
+    reaches into the following day's candles instead of shading its own.
+    A band failing either guard draws nothing (the reference
+    ``SessionOverlay`` skips degenerate spans too).
     """
     if not ext_hours or not bars or is_daily_or_coarser(timeframe):
         return []
@@ -1301,12 +1314,32 @@ def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None,
         # roots render no session bands in either toggle mode.
         return []
     xs, indices, cmap = drawing_axis(plotted, timeframe, ext_hours, symbol)
+    n = len(xs)
+    rows = list(plotted or [])
     regions: list = []
     for band in session_bands(bars, timeframe or ""):
+        try:
+            start_ts = int(band["start_ts"])
+            end_ts = int(band["end_ts"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        # Q-83 (1): the band must shade at least one plotted bar inside its
+        # half-open window (the service's pre window ends at the 09:30 open).
+        covered = False
+        for bar in rows:
+            try:
+                if start_ts <= int(bar.ts) < end_ts:
+                    covered = True
+                    break
+            except (AttributeError, TypeError, ValueError):
+                continue
+        if not covered:
+            continue
         kind = band.get("kind")
-        start = _drawing_frac(xs, indices, band["start_ts"], cmap)
-        end = _drawing_frac(xs, indices, band["end_ts"], cmap)
-        if end <= start:
+        start = _drawing_frac(xs, indices, start_ts, cmap)
+        end = _drawing_frac(xs, indices, end_ts, cmap)
+        # Q-83 (2): never extrapolate a band off the axis or into a neighbour.
+        if end <= start or start < 0 or end > n - 1:
             continue
         regions.append({
             "shape": "region", "kind": kind, "from": start, "to": end,

@@ -550,3 +550,98 @@ class TestRendererBoundary:
         assert bar_ops, "the bar transport carries the candles/volume ops"
         assert all(op.get("series") in {"candles", "volume"} for op in bar_ops)
         assert all(op["series"] == "overlays" for op in view.overlay_ops)
+
+
+# ── Q-83 · session bands shade only bars they cover ─────────────────────────
+#
+# ``session_bands`` clips its pre/post windows to the load's global range, so
+# a load with no bar in a window still yields that window. The renderer must
+# not shade it: the fractional-index extrapolation would paint the window
+# across the following day's candles.
+
+
+def _session_day_bars(days, minutes, start_utc_hour, steps, timeframe,
+                      start_utc_minute=0):
+    """Bars from ``start_utc_hour`` for ``steps`` intervals of ``minutes``."""
+    out = []
+    price = 200.0
+    for day in days:
+        start = datetime(2026, 9, day, start_utc_hour, start_utc_minute,
+                         tzinfo=timezone.utc)
+        for i in range(steps):
+            ts = int((start + timedelta(minutes=minutes * i)).timestamp())
+            open_ = price
+            close = price + (1.5 if i % 7 else -2.0)
+            out.append(Bar(symbol=SYMBOL, timeframe=timeframe, ts=ts,
+                           open=open_, high=max(open_, close) + 0.5,
+                           low=min(open_, close) - 0.5, close=close,
+                           volume=100.0 + i))
+            price = close
+    return out
+
+
+def _rth_only_bars(days=(21, 22, 23, 24)):
+    """Four RTH-only 1-minute sessions (09:30-15:59 ET): no pre/post bars."""
+    return _session_day_bars(days, 1, 13, 390, "1 min",
+                             start_utc_minute=30)  # 13:30 UTC = 09:30 ET
+
+
+def _full_session_bars(days=DAYS):
+    """Full 04:00-20:00 ET 15-minute sessions, the 20:00 close included."""
+    return _session_day_bars(days, 15, 8, 65, TIMEFRAME)  # 08:00 UTC = 04:00 ET
+
+
+def _utc_minutes(day, minutes):
+    """Epoch seconds for ``minutes`` past UTC midnight of 2026-09-``day``."""
+    base = datetime(2026, 9, day, 0, 0, tzinfo=timezone.utc)
+    return int((base + timedelta(minutes=minutes)).timestamp())
+
+
+def test_Q83_rth_only_load_returns_no_session_regions():
+    """No bar inside a window -> no band (the empty-window bug)."""
+    bars = _rth_only_bars()
+    # The service still emits its clipped windows — that is its own contract.
+    assert SS.session_bands(bars, "1 min") != []
+    assert LV.session_regions(bars, bars, "1 min", True) == []
+
+
+def test_Q83_full_session_bands_map_inside_the_axis():
+    """Bars in every window -> exactly pre 04:00-09:30 and post 16:00-20:00."""
+    bars = _full_session_bars()
+    regions = LV.session_regions(bars, bars, TIMEFRAME, True)
+    assert [r["kind"] for r in regions] == ["pre", "post", "pre", "post"]
+
+    _xs, indices, _cmap = LV.drawing_axis(bars, TIMEFRAME, True)
+    n = len(bars)
+    period = 15 * 60
+    bounds = {"pre": (8 * 60, 13 * 60 + 30),    # 04:00 / 09:30 ET
+              "post": (20 * 60, 24 * 60)}       # 16:00 / 20:00 ET
+    for row, day in zip(regions, (24, 24, 25, 25)):
+        assert 0 <= row["from"] < row["to"] <= n - 1
+        start_min, end_min = bounds[row["kind"]]
+        assert LV.ts_for_fractional_index(
+            row["from"], bars, indices, period) == _utc_minutes(day, start_min)
+        assert LV.ts_for_fractional_index(
+            row["to"], bars, indices, period) == _utc_minutes(day, end_min)
+
+
+def test_Q83_no_region_crosses_a_day_with_no_bars():
+    """Every emitted span is backed by plotted bars from a single session."""
+    bars = _full_session_bars()
+    _xs, indices, _cmap = LV.drawing_axis(bars, TIMEFRAME, True)
+    regions = LV.session_regions(bars, bars, TIMEFRAME, True)
+    assert regions
+    for region in regions:
+        covered = [pos for pos, idx in enumerate(indices)
+                   if region["from"] <= idx <= region["to"]]
+        assert covered, region
+        days = {datetime.fromtimestamp(bars[pos].ts - TZ_OFFSET,
+                                       tz=timezone.utc).date()
+                for pos in covered}
+        assert len(days) == 1, region
+
+    # The bar-free case: the following RTH-only days get no band at all, so
+    # no shaded window can reach into them.
+    assert LV.session_regions(_rth_only_bars(), _rth_only_bars(),
+                              "1 min", True) == []
+
