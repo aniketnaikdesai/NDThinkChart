@@ -717,18 +717,70 @@ Chromium) is asserted by no suite here, because offscreen Chromium cannot raster
 (`tests/test_lwc_render_smoke.py`'s measured note).
 
 
+**P31 note (2026-12-02) — D105–D109: tick-driven forming candle; no new production module.** Skeleton
+re-run against the **P30 build tree** (HEAD `b9daca6`, base `02268ab`, plus the Q-82/Q-83 deltas):
+**310 code files, 23 test-impact rows**. **P31 adds no production module and no dependency, migration,
+settings key, wire version, second transport or shipped page asset** (no `chart_assets/lwc/` production file
+changes — the completed-row update rides the page's existing `set_bars`/`set_volume` path); it adds five
+suites with the build — four `tests/` modules (test_d105_d106_tick_candle, test_d107_d109_tick_line,
+test_p31_page_path, test_p31_fence) and one node suite (chart_assets/lwc/historical_row.test.js, which boots
+the real chart.js against a fake Lightweight Charts that refuses an older-`ts` update) — so the index
+shape is unchanged and every annotation above carries forward.
+
+| Row moved by P31 | What the row now means | Status |
+|---|---|---|
+| `ibkr/realtime_bars.py` | exports `RT_BAR_SECONDS = 5` (the API's only bar size, now named once) and passes it to the wire call; the one source of the bar *span* the tick ordering rule compares against | `[changed in P31]` |
+| `data/bar_aggregator.py` | two-source state: `push` (bar) records the span it closed (`_last_bar_span_end`) and where the candle's `open` came from (`_AggState.open_from_tick`), takes `open` from its own first bar, and retains the bucket it just closed (`_closing`) so a late bar for it completes **that** row instead of being dropped; new `push_tick(trade_ts, price)` refines `close`/`high`/`low` (and `open` only when it opens the bucket) with a **separate** `_last_tick_ts`, never touching `_last_pushed_ts`; `bar_span_seconds` constructor kwarg (default 5). Two production callers push bars (the RT ingress and the prime leg) | `[changed in P31]` |
+| `ui/ticker_session.py` | the symbol's tick plane: `on_tick_price` (the one ingress, filtered by its own `_tick_req_id`), `_append_bar`'s `ts`-keyed upsert + `_stamp_partial` (open-candle recompute, completed-row carry) + `bar_updated` as the one fan-out (no alarm, no `_last_chart_price`, no persistence, no liveness mark), and the tick line's lifecycle (`_subscribe_tick`/`_unsubscribe_tick`/`_reissue_tick`/`_rebind_tick_req_id`/`_sync_tick_line`) gated on `(views, _rt_holders)` and driven from `ensure_rt_subscribed`/`release_rt`/`detach_view`/`teardown`; the S0 comment is now the rule | `[changed in P31]` |
+| `ui/main_window.py` | the window's half of the tick line: `_LAST_TRADE_TICK_TYPE = 4`, the tick-only `_tick_req_to_session` routing map, `_on_session_tick_price` (the third `tick_price` consumer), the tick term in `_md_line_count`, the `S0_TICKS` retire resolver, and the `_on_error` debug branch. `_guard_md_lines` and `_replay_subscriptions` are untouched (the replay set already named the tag) | `[changed in P31]` |
+| `ui/lwc_bridge.py` | the replay log keeps, per series, **one replace entry (the newest) plus the live `update_bar` entries that followed it** — one rule over both entry shapes: a replace drops that series' earlier entries and the live index is rebuilt from the survivors, and a live key rewrites its slot in place (`_live_log_index` series → ts → slot, stale index verified), so a `1 min` chart's ~390 boundary republishes cannot grow the recovery source so the recovery source is bounded by candle rows rather than tick count without changing what replay produces; `flush`, `_stage`, `_live_buf`, `ENVELOPE_VERSION`, `CHANNELS` and the envelopes are unchanged (P25/D69's "every accepted op" claim is narrowed for live ops — the one contract this phase revises) | `[changed in P31]` |
+| `ui/lwc_view.py` | two narrow changes: `update_live_bar`'s older-`ts` branch now calls a new `_replace_row` that replaces the row and **republishes the series through the unchanged `set_series`** (one `set_bars` + one `set_volume`, heikin recomputed over the whole series — the page's `series.update` refuses an older time, so the row cannot ride `update_bar`), and `release_resources` clears the bridge's live-log index map. `update_live_bar`'s same-`ts`/newer-`ts` branches, `update_last_bar`, `set_series`, the study model and the Q-83 session-band mapping are untouched | `[changed in P31]` |
+
+**Not touched by P31 (deliberately):** `ui/popout_window.py` (the shared session fans ticks out through
+`bar_updated`, so a same-symbol pop-out is tick-driven with no window code), `ui/watchlist_panel.py` (its
+`tick_price` slot keeps working; the new connection is additive), `ibkr/subscription_manager.py`,
+`ibkr/market_data.py`, `services/md_line_guard.py`, `services/alarm_monitor.py`, `data/bar_cache.py`,
+`ibkr/stream_health.py`, and `chart_assets/lwc/**`.
+
+**Stale status cells (this note is the authority):** the `ui/` combined row, the `data/` combined row and
+the `ibkr/` combined row still show their P5/P6 status for the files above; P31 changes them in place
+without moving any path.
+
+**Test rows / selection for P31.** **Two existing suites are edited, both declared, and neither is a
+behaviour re-baseline.** S-P31-6 narrows the `_op_log` fidelity claim, so `tests/test_d69_d70_bridge_contract.py`
+gets one docstring sentence plus `test_ac2`'s log-fidelity assertions (the early same-series replace is
+asserted absent, the newest present, order kept, and `apply_ops_to_bars(log) == apply_ops_to_bars(arrival)`
+added); and `tests/test_p11_symbol_memory.py`'s fresh-frame case loses its "log grows by append" slice
+(`before = len(log); log[before:]`) for a read of the now-bounded log's tail, because a replace collapses
+into one entry per series (the asserted frame-after-rows behaviour is the same). Every other case in both
+files and in every other suite is unchanged and must stay green. A change to `data/bar_aggregator.py`
+should select `test_bar_aggregator`, `test_d67_forming_candle`, `test_d27_aggregator_priming`,
+`test_p7_w1_coalesce` and `test_d105_d106_tick_candle`; a change to `ui/ticker_session.py` should select
+`test_d28_2_sessions`, `test_p13_hold_fix`, `test_d68_hold_balance`, `test_d24_popouts`,
+`test_d25_alarm_monitor`, `test_p7_w4_deferral` and `test_d105_d106_tick_candle` +
+`test_d107_d109_tick_line`; a change to `ui/main_window.py` should select `test_d107_d109_tick_line`,
+`test_d24_popouts`, `test_d84_d88_readiness`, `test_d89_d90_stream_budget`, `test_d71_replay_transaction`
+and `test_d65_option_chain`; a change to `ui/lwc_bridge.py` should select `test_lwc_bridge`,
+`test_d69_d70_bridge_contract`, `test_d99_page_ready_delivery`, `test_lwc_time_parity`,
+`test_p7_w1_coalesce` and `test_p31_page_path`; a change to `ui/lwc_view.py` should select `test_lwc_alarms`, `test_lwc_time_parity`, `test_p21_follow_offset`,
+`test_d57_chevron` (the forming path, now with the older-`ts` republish) and the new node suite
+chart_assets/lwc/historical_row.test.js (run the chart_assets/lwc node tests), and `release_resources`'s callers
+`test_lwc_popouts`, `test_d24_popouts`, `test_d85_d91_popout_ownership` and `test_d104_stale_claims`. **G7 is owner-run and not claimed:** whether live TWS accepts both a tick line
+and an RT-bar line for one contract without a duplicate-subscription error, and whether the candle visibly
+moves between bar edges in a real window, is asserted by no suite here.
+
 <!-- MAP-SKELETON:BEGIN -->
 ## Module index (generated — do not hand-edit inside the skeleton markers)
 
 - `(root)` — main.py, probe_D53_4phase.py, probe_deep.py, probe_live_backfill.py
-- `chart_assets/lwc/` — alarms.js, all.js, chart.js, chart.test.js, envelope.js, envelope.test.js, follow_offset.test.js, gestures.js, gestures.test.js, interaction.js, lightweight-charts.standalone.production.js, overlays.js, primitives.js, studies.js, tz_format.test.js, volume_scale.test.js
+- `chart_assets/lwc/` — alarms.js, all.js, chart.js, chart.test.js, controls.test.js, envelope.js, envelope.test.js, follow_offset.test.js, gestures.js, gestures.test.js, interaction.controls.test.js, interaction.js, lightweight-charts.standalone.production.js, overlays.js, primitives.js, studies.js, tz_format.test.js, volume_scale.test.js
 - `config/` — __init__.py, instance_lock.py, paths.py, settings.py
 - `data/` — __init__.py, alarm_store.py, bar_aggregator.py, bar_cache.py, db.py, db_backup.py, drawing_store.py, models.py, popout_store.py, study_store.py
 - `ibkr/` — __init__.py, bridge.py, client.py, contracts.py, error_codes.py, id_manager.py, market_data.py, pacing.py, realtime_bars.py, stream_health.py, subscription_manager.py, utils.py
 - `packaging/` — __init__.py
 - `services/` — __init__.py, alarm_monitor.py, alarm_service.py, backfill_service.py, chart_model.py, contract_lookup_service.py, drawing_service.py, gap_vix_service.py, ict_service.py, indicator_service.py, market_calendar.py, md_line_guard.py, option_ladder.py, option_spread_engine.py, session_service.py, sound_service.py, symbol_search.py, time_collapse_service.py, volume_baseline.py
 - `spikes/lwc/` — spike_probe.py
-- `tests/` — conftest.py, test_add_symbol_dialog_d22.py, test_alarm_d21.py, test_alarm_service.py, test_alarm_store.py, test_backfill_progress.py, test_backfill_service.py, test_bar_aggregator.py, test_chart_model.py, test_chart_mouse_router.py, test_chart_view_seam.py, test_contract_lookup_d22.py, test_d10_d13_integration.py, test_d21_flash_lifetime.py, test_d23_nonregression.py, test_d24_9_popout_persistence.py, test_d24_alarm_full_chain.py, test_d24_popouts.py, test_d24_smoke_gate.py, test_d25_alarm_monitor.py, test_d27_aggregator_priming.py, test_d27_backfill_granularity.py, test_d27_et_anchoring.py, test_d27_phantom_alarms.py, test_d27_reconnect.py … (+186 more)
+- `tests/` — conftest.py, test_add_symbol_dialog_d22.py, test_alarm_d21.py, test_alarm_service.py, test_alarm_store.py, test_backfill_progress.py, test_backfill_service.py, test_bar_aggregator.py, test_chart_model.py, test_chart_mouse_router.py, test_chart_view_seam.py, test_contract_lookup_d22.py, test_d101_control_cluster.py, test_d102_d103_surface_state.py, test_d104_stale_claims.py, test_d10_d13_integration.py, test_d21_flash_lifetime.py, test_d23_nonregression.py, test_d24_9_popout_persistence.py, test_d24_alarm_full_chain.py, test_d24_popouts.py, test_d24_smoke_gate.py, test_d25_alarm_monitor.py, test_d27_aggregator_priming.py, test_d27_backfill_granularity.py … (+191 more)
 - `ui/` — __init__.py, add_symbol_dialog.py, alarm_dialog.py, alarm_edit_dialog.py, chart_controls.py, chart_mouse_router.py, chart_view.py, dock_layout.py, drawing_groups_dialog.py, drawing_settings_common.py, drawing_tools.py, horizontal_line_settings_dialog.py, lwc_bridge.py, lwc_host.py, lwc_view.py, main_window.py, option_spreads_panel.py, popout_window.py, studies_dialog.py, ticker_session.py, toast.py, visual_conventions.py, watchlist_panel.py, zone_settings_dialog.py
 - `ui/overlays/` — __init__.py
 
@@ -760,5 +812,5 @@ Chromium) is asserted by no suite here, because offscreen Chromium cannot raster
 
 ## Graph summary (generated)
 
-- graphify-out/graph.json: 9033 nodes, 19477 edges
+- graphify-out/graph.json: 10231 nodes, 22363 edges
 <!-- MAP-SKELETON:END -->

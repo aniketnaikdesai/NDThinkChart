@@ -10580,7 +10580,7 @@ and the `docs/codebase-map.md` P25 note.
 | S-P25-2 | **The partial marker is one series marker on the forming candle, carried by one directive op.** Python emits `{"op": "set_partial", "ts": <int>, "partial": <bool>}` — a non-series directive beside the existing `set_visible_range`, accepted by `_check_op_shape`, ignored by `apply_ops_to_bars`, ordered after the data ops. `chart.js` lifts it before `describeOp`, stores one marked time, and re-applies a single `createSeriesMarkers(candleSeries, [...])` entry (`position: "aboveBar"`, `shape: "circle"`, one named colour constant distinct from the up/down colours) after every rows application, so a replace, a replay and a re-render all restore it (a mark whose time is not in the current rows is not applied). `partial: true` sets the marked time — moving any previous mark — and `partial: false` clears it only when `ts` equals it; the view drives that transition toward `(forming ts, forming.partial)` on every emitting tick, which is what clears the just-completed candle on a period rollover and marks the new forming bar only if it is itself partial, and `set_series` re-states the replacement's last row in the same op batch. Rationale: DG129 sanctions a per-candle visual treatment on the same series and one named surface; a marker changes no value, adds no widget, and is observable in both directions (the op in Python, the marker in the page under `node --test`). Alternative: a warm/bordered candle body (rejected — per-bar colour would change the data op's column set, i.e. the wire shape, and reads as a value treatment); a status-line word (rejected — not on the candle, disappears with the next message); hiding the candle (rejected — Q119's default keeps the live price); a new channel envelope (rejected — the bar path's envelope contract is pinned by `test_lwc_page_wiring.py`). | `[new in P25]` — implements `AC-D67.2`, A220, DG129 |
 | S-P25-3 | **Coverage is one comparison against the period's first session open, and the flag rides the existing bar.** `services/market_calendar.py::first_session_open(period_start, now_ts, ext_hours)` returns the first ET session open in `[period_start, now]` (holiday-aware via `trading_days`, `None` before any session opens). `TickerSession._on_aggregated_bar` stamps `partial = agg.covering_since > first_open` on the forming `Bar` it already emits (only for `1 week` / `1 month`; every other timeframe stamps `False`), using the load's `_wave_extended_hours` so RTH and ETH are never mixed (A221). The flag travels on `Bar.partial` — transient, `compare=False`, never persisted — so **no new signal, no new slot, and no signature change** on `bar_updated` (which `ui/main_window.py`, both pop-outs and the alarm monitor all connect). A base-backed candle has `covering_since == period_start`, i.e. covered; a prime/live-only candle is covered exactly when its first bar is at or before the period's first session open ("the period begins today" case). The private clock seam `_wall_now` (default `time.time()`, assigned at session creation from `MainWindow._now_ts` — `get_or_create_session`, before both `set_bars` paths) makes "the current period" test-driveable, including under `tests/test_d48_mode_parity.py`'s patched `_now_ts`. Rationale: this answers AC-D67.2's question (is the period's head in the candle?) with one integer comparison, needs no gap arithmetic (a no-trade minute is not a hole), and keeps the defect's second half — a silent marker-less candle — impossible to reintroduce by adding a signal someone forgets to connect. Alternative: a new `forming_partial` signal per view (rejected — four connect sites and a slot per view, for a boolean that already rides the bar); a separate `partial_timeframes` set on the session (rejected — duplicate state that can drift from the aggregator); counting expected vs actual bars (rejected — a halt would read as missing data). | `[new in P25]` — implements `AC-D67.2`, A221, DG129 |
 | S-P25-4 | **A pop-out releases at most the hold it acquired — a pop-out-local latch, session API frozen.** `PopoutChartWindow` keeps `self._hold_acquired` (written only where `ensure_rt_subscribed()` returned, cleared where it is released) and `self._closed` (set by `detach`, consulted by `_retry_rt_subscribe` before it acquires). `attach`'s unwind reads the same instance attribute instead of the local, `detach` releases only when it is set, and a retry that fires after close acquires nothing. `TickerSession.ensure_rt_subscribed` / `release_rt` / `_rt_holders` are untouched. Rationale: the defect is that `detach` does not consult the acquisition state the attach path already tracks (D68's own words); and `tests/test_p13_hold_fix.py` fences the session's shape — `["self"]` parameters, no `acquire_rt`, no `release_rt_for`, no `_rt_owners` — so an owner-keyed refcount would fail a shipped test. Alternative: owner-keyed session holds (rejected — the P13 fence, and it would re-open D49.5); releasing in `closeEvent` only when a retry timer exists (rejected — the timer is not the acquisition); making `release_rt` clamp at the number of attached views (rejected — session state guessing on behalf of an owner). | `[new in P25]` — implements `AC-D68.1`, `AC-D68.2`, A223; `[extends P13: D49.2's transactional attach pattern]` |
-| S-P25-5 | **Staging keeps arrival order; one full replace per series wins; directives stay last.** `_stage` assigns a monotonically increasing sequence to every accepted op and stores `(seq, op)`: live ops in `_live_buf[(series, ts)]` (last-tick-wins keeps the newest seq, counting a coalesce as today), everything else in `_outbox`. `flush` builds one list, then (i) for each series keeps only the **last** full-replace op (`set_bars` / `set_volume` / `clear`) and drops that series' ops with a smaller sequence, (ii) emits the survivors in ascending sequence, (iii) appends the non-series directives (`set_visible_range`, `set_partial`) in arrival order. `_op_log` and therefore every replay keep plain arrival order and full fidelity. Rationale: the defect is an arbitrary concatenation of two buffers; ordering by arrival fixes the stale-update-after-replace case at its cause, preserves P18's frame-after-rows rule by kind rather than by luck, and makes `AC-D69.2`'s "no series emitted twice" true by construction (a series can carry exactly one replace per window). Alternative: emit the live buffer **before** the outbox (rejected — inverts the same bug, and a `update_bar` → `set_bars` window would then apply the stale update last); drop every live op whenever a replace is staged (rejected — a newer update that arrived after the replace would be lost); per-series FIFOs (rejected — more state for the same guarantee); put the sequence on the op dicts (rejected — `_op_log` shares those dicts and the page would see an unknown key). | `[new in P25]` — implements `AC-D69.1`, `AC-D69.2`, A224 |
+| S-P25-5 | **Staging keeps arrival order; one full replace per series wins; directives stay last.** `_stage` assigns a monotonically increasing sequence to every accepted op and stores `(seq, op)`: live ops in `_live_buf[(series, ts)]` (last-tick-wins keeps the newest seq, counting a coalesce as today), everything else in `_outbox`. `flush` builds one list, then (i) for each series keeps only the **last** full-replace op (`set_bars` / `set_volume` / `clear`) and drops that series' ops with a smaller sequence, (ii) emits the survivors in ascending sequence, (iii) appends the non-series directives (`set_visible_range`, `set_partial`) in arrival order. `_op_log` and therefore every replay keep plain arrival order and full fidelity. Rationale: the defect is an arbitrary concatenation of two buffers; ordering by arrival fixes the stale-update-after-replace case at its cause, preserves P18's frame-after-rows rule by kind rather than by luck, and makes `AC-D69.2`'s "no series emitted twice" true by construction (a series can carry exactly one replace per window). Alternative: emit the live buffer **before** the outbox (rejected — inverts the same bug, and a `update_bar` → `set_bars` window would then apply the stale update last); drop every live op whenever a replace is staged (rejected — a newer update that arrived after the replace would be lost); per-series FIFOs (rejected — more state for the same guarantee); put the sequence on the op dicts (rejected — `_op_log` shares those dicts and the page would see an unknown key). | `[new in P25]` — implements `AC-D69.1`, `AC-D69.2`, A224. **`[narrowed by P31 — S-P31-6; see § Phase P31]`** the staging/`flush` rule above is unchanged and stands; the log's "`_op_log` and therefore every replay keep plain arrival order and full fidelity" clause is superseded for **both entry shapes**: per series the log keeps one replace entry (the newest) plus the live entries that followed it, and one live entry per `(series, ts)` within that run. A tick-driven forming bar would otherwise grow the recovery source at the tick rate, and its boundary republish at 390 × the series per session |
 | S-P25-6 | **Whitespace is not a bar in either branch, on either side, and the parity is proved against the page.** Python: `apply_ops_to_bars`'s `update_bar` branch stops writing a row whose `close` is `None` and **removes** that timestamp if present (`by_ts.pop(ts, None)`); the `set_bars` branch keeps its `if c is not None` filter, so one rule governs both. Page: `envelope.js::mergeRows` applies the same rule — the `set_bars`/`set_volume` branch **skips** a whitespace row and the `update_bar` branch **deletes** that time (candles test `open`/`close`, volume tests `value`) — and `chart.js::upsertRow` sends `{time}` only to the library for a whitespace row, never a null-valued point; `applyRows`/`seriesRows`/`barRows` and `lwSnapshot()` are unchanged. The parity runs the same ops through `apply_ops_to_bars` and, in `node --test`, through the real `lwApplyOps` + `window.lwSnapshot()`, over both the whitespace `update_bar` fixture and the whitespace-row `set_bars` fixture. Rationale: `AC-D70.1` requires **both** "the series contains no row for that timestamp" **and** "the result equals the page's merge" — the page's fold was the outlier, so the fold had to move, not the criterion (re-stating it would be a requirements change); and `mergeRows` is not the display fold (`applyRows` renders through `seriesRows`/`barRows`), so the change costs no gap slot. Alternative: leave the page as-is and relax the parity (rejected — contradicts the criterion's first clause and the glossary's "not a bar"); filter only `upsertRow`'s snapshot (rejected — the fold would still disagree and the criterion names the merge); edit `barRows`/`seriesRows` (rejected — the replace path already agrees and the display slots must survive); treat the update branch as "documented differently" (rejected — the docstring already says skipped; the code is the outlier). | `[new in P25]` — implements `AC-D70.1`, `AC-D70.2`, A224, R164 |
 
 ### Quick-lane folds (from `docs/pending_doc_sync.md`, folded 2026-11-19)
@@ -12297,3 +12297,481 @@ sentence), the two new node suites (and the fake environment the second one buil
 | S-P30-3 | **A transient surface is dismissed by the state that owns it.** `WatchlistPanel._apply_collapsed_visual` calls `clear_search_results()` when the panel is collapsed (one site, every collapse path), and `show_search_results` clears and returns while collapsed instead of populating. Rationale: `_search_popup` is a top-level `Qt.Popup`, so hiding `header_bar`/`table` cannot hide it, and `set_search_enabled(False)` was the only thing that ever cleared it — a collapse left a floating list with no anchor and potentially stale items. The second guard is what `AC-D102.2` needs: a result already in flight arrives through `MainWindow._on_search_finished` after the collapse, and the display decision — not the service — is the one place that can refuse it (A248). Alternative: cancel the in-flight lookup in the search service (rejected — A248 and a service change for a widget-lifecycle bug); hide the popup from `_on_header_toggled` only (rejected — `set_collapsed`/the collapsed bar/title handle would each need it, and `_apply_collapsed_visual` is already the single visual owner). | `[new in P30]` — implements `AC-D102.1`, `AC-D102.2`, Journey 83, A248, R188 |
 | S-P30-4 | **Re-created content restores what the user owns, by identity.** `DrawingGroupsDialog.reload()` captures the selected drawing ids before it clears the list and re-selects the surviving ids afterwards (matched on `UserRole`, never on row index). Rationale: `_on_group_item_changed` reloads after every checkbox toggle, and `reload()` `clear()`s the list, so the selection the Assign/Ungroup/Delete buttons read is destroyed by an operation that has nothing to do with the selection; fixing it in `reload()` covers the checkbox path and the `_commit()` path with one rule, and id-matching is what makes `AC-D103.2` true when a reload reorders or shrinks. Alternative: restore only in `_on_group_item_changed` (rejected — `_commit()` rebuilds the same list and would keep wiping the selection after Assign/Ungroup); restore by row index (rejected — A249: a reload may reorder); keep the items and update in place (rejected — a second rebuild path beside `reload()`). | `[new in P30]` — implements `AC-D103.1`, `AC-D103.2`, Journey 84, A249, R189 |
 | S-P30-5 | **Words follow the code; the release follows its own promise.** The seven present-tense claims that a second engine (or a retired item) exists are corrected to the shipped LWC-only state — `ui/main_window.py`'s `_eastern_offset` and `build_main_chart_view`, `ui/popout_window.py`'s module docstring / `BAR_BYTES` / `popout_view` / `view_memory_estimate`, and one sentence in `services/chart_model.py`'s `heikin_ashi` docstring — and the dead re-host branches stay; `LwcChartView.release_resources` additionally clears `bridge._channel_logs` (all five channels) and `_channel_queue`, so "the per-channel replay logs go" is true. Rationale: all seven wording sites were stale prose over correct code — the seventh, `services/chart_model.py:273`, is a present-tense claim whose bound "until P6-13" has passed, so it is rewritten rather than allow-listed, and the sweep enumerates all twenty `pyqtgraph` hits in twelve files by class, asserting the twelve allow-listed ones stay and the eight stale ones go — and the release site (`release_resources`) was correct prose over an incomplete body: a docstring that overstates cleanup is how a leak gets certified as fixed. The channel logs are the structure that grows with traffic on a live pop-out, and the caller's contract (close releases, DG90) is what makes the body the wrong half there. Alternative: reword `release_resources` to match the shorter release (rejected — it would bless the leak and contradict DG90's caller); delete the dead factory branch (rejected — out of D104's scope, and it is harmless); allow-list `services/chart_model.py:273` as history (rejected — it asserts a *present* item, which `AC-D104.1` forbids); a broader wording sweep across the tree (rejected — R190: marked history and negative statements stay). | `[new in P30]` — implements `AC-D104.1`, `AC-D104.2`, Journey 85, R190, AR-P30-6; `[extends P6-13 / Phase 11: the pyqtgraph removal stands — no engine code returns, and ui/chart_view.py's removal record is untouched]` |
+
+## Phase P31 — Tick-driven forming candle: one candle per `(symbol, timeframe, period_start)`, one line per symbol, and the bar always wins its span (D105–D109) — drafted 2026-12-02
+
+> Companion: `docs/plan.md` § *Phase P31* (traceability, four waves, assumptions **AP-P31-1…10**,
+> flagged issues **FI-P31-1**/**FI-P31-2**).
+> Requirements input: `docs/requirements/requirements.md` (`Status: READY_FOR_PLAN`) — **Phase P31
+> (D105–D109)**, Journeys 86–91, `AC-D105.1`–`AC-D109.3`, A251–A257, R192–R199, F1–F4 (defaults
+> adopted), **G7** (owner-run live TWS gate, named and never claimed), `open_questions.md` Q122,
+> `design_gaps.md` DG137–DG140.
+> **Baseline: HEAD `b9daca6`** (P30 close-out `02268ab` + Q-82 `963b341` + Q-83 `b9daca6`). The Q-83
+> delta touches `ui/lwc_view.py`'s session-band mapping; P31 edits the same file in two other places —
+> `update_live_bar`'s older-`ts` branch plus the new `_replace_row` (P31-01) and `release_resources`'s
+> `dict.clear()` (P31-03) — so the two are orthogonal in content but not disjoint in file, and every wave
+> that edits the file re-reads it at the baseline rather than trusting this survey.
+>
+> **Verification note.** `verify_cache.py check --phase P31` reports `changed (phase mismatch)` for ten of
+> the thirteen surveyed files and `new` for `services/md_line_guard.py` and `config/settings.py` — no
+> surviving P31 entry — so every site below was read directly in the working tree at `b9daca6`:
+> `ui/ticker_session.py` (whole file: the S0 comment at `:396-398`, `attach_view`/`detach_view`
+> `:441-468`, `ensure_rt_subscribed`/`release_rt` `:470-500`, `_subscribe_rt`/`_unsubscribe_rt`
+> `:632-695`, `on_realtime_bar` `:699-709`, `_stamp_partial` `:711-737`, `_on_aggregated_bar` `:739-772`,
+> `_append_bar` `:618-628`), `data/bar_aggregator.py` (whole file), `ibkr/realtime_bars.py` (whole file),
+> `ibkr/subscription_manager.py` (whole file), `ibkr/market_data.py` (`req_mkt_data` `:85-113`),
+> `services/md_line_guard.py` (whole file), `ibkr/pacing.py` (`PacingManager.__init__`),
+> `config/settings.py` (`MAX_REQ_PER_SEC = 50`), `ui/main_window.py` (the bridge wiring `:941-953`,
+> `get_or_create_session` `:1120-1136`, `_md_line_count`/`_guard_md_lines` `:1214-1238`, the RT and
+> option retire hooks `:1144-1174`, `_attach_live_feed` `:3575-3600`, `_on_error` `:3156-3196`,
+> `_replay_subscriptions` `:2178-2222`, the option spot/leg acquire pattern `:2468-2555`),
+> `ui/lwc_bridge.py` (`COALESCE_MS`/`LIVE_OPS` `:96-103`, `send_ops`/`_stage`/`flush` `:417-553`,
+> `handle_page_ready`/`_replay_channels` `:707-745`), `ui/lwc_view.py` (`update_last_bar` `:2340-2348`,
+> `update_live_bar` `:2655-2772`, `release_resources` `:3655-3662`), `ui/popout_window.py`
+> (`attach`/`detach`, `_on_bar_updated` `:599-602`), `ui/watchlist_panel.py::on_tick_price` `:1149`.
+> Isolation was checked in the tree, not inferred — and stated exactly, because a wrong "only" is how a
+> worker skips a producer:
+> - **`BarAggregator.push` has two production callers:** `TickerSession.on_realtime_bar` (5-second RT bars)
+>   and `TickerSession.on_historical_bar`'s **prime leg** (`ui/ticker_session.py` — `'5 secs'` bars, and
+>   `'1 min'` bars on the coarse timeframes, `prime_aggregator`). Both now write `_last_bar_span_end`, so the
+>   tick-ordering rule must be stated **for the prime path too**: a `'5 secs'` prime records the true
+>   5-second span; a `'1 min'` prime records a span 55 s short of the data it covers. That is deliberately
+>   accepted, not fixed with span plumbing, because the error is **safe by direction** — a live tick later
+>   than a primed bar is newer data, so applying it can only move the forming candle forward; a tick *inside*
+>   the primed minute (only possible through the `trade_ts` fixture seam) belongs to the same minute anyway,
+>   so widening `high`/`low` with it is still true (AP-P31-10).
+> - **`{"op": "update_bar"}` has two construction sites:** the literals in `LwcChartView.update_live_bar`
+>   (the production page path, plus the new `_replace_row`) and the `candle_update_op` builder in
+>   `ui/lwc_bridge.py` (a production module's op builder, used by fixtures). The DG140 fence therefore names
+>   those two modules as the allowed construction sites rather than asserting a raw-string count (RC-6).
+> - **`b.tick_price` has two consumer sites today** (`ui/main_window.py:948` watchlist, `:1008` option
+>   spreads), so the session's routing slot is the **third**.
+
+### Relationship to prior phases
+
+Five defects, five rules, stated once so nothing is silently revised. An unlabeled decision below is
+`[new in P31]`.
+
+- **`[new in P31: a tick refines the forming candle; it never creates a second observation of a span]`** —
+  the identity/ordering rule (D105 + D106), stated over the structures that already exist. A candle is one
+  row per `(symbol, timeframe, period_start)`: `BarAggregator.push` keys its state on the bucket start
+  (`data/bar_aggregator.py:219-232`), `TickerSession._append_bar` writes `series[-1]`, and the view's
+  `update_live_bar` upserts by `bar.ts` (`ui/lwc_view.py::update_live_bar`) into the bridge's single-row
+  `(series, ts)` live buffer (`ui/lwc_bridge.py:441-450`). So there is exactly **one** row identity
+  available and no second one may be invented — a tick-built copy of a forming candle and the arriving
+  5-second bar covering it must carry the **same** `ts`. The rule that follows: the **bar owns `open`
+  once the bucket has a bar** (its `open` wins when it is the bucket's first bar), owns `volume` (the only
+  source of it), owns `close` at the instant it is applied, and shares `high`/`low` with the ticks (the
+  true max/min over the bucket); a tick sets `close`, extends `high`/`low`, and sets `open` **only** when
+  it opens the bucket (no observation yet). And the two watermarks are **separate**: `push`'s
+  `_last_pushed_ts` (`:217`) stays the *bar* replay guard and a tick must never advance it — a shared
+  watermark would make the arriving bar look like a replay and drop it, which is the same ghost of
+  omission with the opposite sign (`input: AC-D106.4`, R192). The ordering half: a tick is applied only
+  if its time is at or after the end of the last applied bar span (`bar.ts + RT_BAR_SECONDS`), and only if
+  it is not older than the last applied tick; between bars, ticks apply in arrival order. **And a bar is
+  never dropped because a tick got there first** — the case this phase exists to get right, and the one an
+  ordering rule alone gets wrong. At a period boundary a tick at `12:01:00` opens the `12:01` bucket a
+  fraction of a second before IBKR publishes the previous bucket's last 5-second bar (`ts = 12:00:55`).
+  That bar belongs to the bucket that just **closed**, so the aggregator retains that bucket's state
+  (`_closing`, one slot) and applies the late bar to it — widening `high`/`low`, adding `volume` once,
+  moving `close` — and emits it as an update to **its own** row, while the open candle is never rolled
+  backwards. The consumers carry that through: the session upserts by `ts` (never by tail position), and
+  the view **republishes that series** instead of ignoring the row, because the page's live path
+  (`series.update`) refuses a time older than the series' last (S-P31-8). Dropping the
+  bar would shorten every candle by its final five seconds whenever the tick line wins the race at a
+  boundary — which, with ticks flowing, is the normal case at every boundary, not a rare one.
+- **`[new in P31: the tick line is a budgeted, view-gated, refcount-leased sibling of the RT-bar line]`** —
+  D107 + D109. `S0_TICKS` is declared (`ibkr/subscription_manager.py:41`), is already in the reconnect
+  replay set (`ui/main_window.py:2207`) and has **no registrant and no retire resolver** — so the tag is a
+  promise the tree never kept. The rule: one `reqMktData` line per **distinct symbol** (not per window,
+  not per timeframe, not per reload), acquired through the existing non-blocking generic path
+  (`req_mkt_data`: gate → id → send → stamp, `ibkr/market_data.py:102-113`), counted as a first-class
+  term of `_md_line_count`, refused **first** when the pool is full (the bar line is the floor), and
+  leased through the same refcounted hold API the bars use (`ensure_rt_subscribed`/`release_rt`,
+  `ui/ticker_session.py:470-500`) so a pop-out close releases at most its own hold. The line is
+  **view-gated**: a session with no attached chart view (a headless alarm monitor) keeps its bar line and
+  takes no tick line, and the monitor's hold or release can never cancel a view's line.
+- **`[extends D24/D28.2: ticks fan out through the signal the bar path already emits — no view code]`** —
+  D108. `on_realtime_bar` pushes into **every** aggregator on the session (`ui/ticker_session.py:708-709`)
+  and `bar_updated = Signal(object, bool)` is consumed only by the two view slots
+  (`ui/main_window.py:1748`, `ui/popout_window.py:599`), both of which just call
+  `update_last_bar(bar, is_new)`. So "main live, pop-outs 5 s" is **not a wiring accident to be avoided but
+  a property to be preserved**: the tick path emits the *same* signal from the *same* session, and every
+  attached view on every timeframe of that symbol advances from the same tick. A tick must **not** travel
+  through `_on_aggregated_bar` (`:739-772`) — that path evaluates alarms, records the burst baseline,
+  persists trigger retries and advances `_last_chart_price` — so the tick emit is a separate, smaller
+  producer of the same signal (that separation *is* `AC-D105.3`).
+- **`[revises P25: D69/S-P25-5 — _op_log keeps every accepted op → the log keeps at most one live entry
+  per (series, ts)]`** — the one contract this phase moves, and it moves because of the phase's own
+  ingress. `send_ops` logs **before** it queues or stages (`ui/lwc_bridge.py:427`), and `handle_page_ready`
+  replays the **whole** log on every page-ready transition (`:723-728`, DG134). Today that log grows at the
+  bar cadence (2 ops per 5 s per view); a tick-driven forming bar appends an op per tick per view, so a
+  live chart would grow its replay source at the tick rate — an unbounded structure whose only reader is
+  the recovery path, i.e. exactly the flood `COALESCE_MS`/`LIVE_OPS` (`:99-103`) exists to prevent, moved
+  from the page to Python. The revision is narrow and semantically **neutral**: `LIVE_OPS` ops (`update_bar`)
+  are idempotent last-wins per `(series, ts)` — each one sets the whole row — which is the very property
+  `_live_buf` already relies on, so a log holding only the newest `update_bar` per key replays to the
+  identical series. Non-live ops (replaces, directives) are untouched: arrival order is preserved, no key
+  is added, no op is rewritten into a different kind — **and a replace supersedes everything its series
+  logged before it, so the log keeps one replace entry per series**: `send_ops` drops that series' earlier
+  entries (the live slots and any older replace) before appending `set_bars`/`set_volume`/`clear`, leaving
+  the newest replace plus the live entries that followed it. That is the *same* rule as the live-slot
+  collapse, applied to the other entry shape, and it is forced by the phase's own completed-row path: a
+  boundary republish is a full-series `set_bars`, and a `1 min` chart republishes ~390 times a session — an
+  append-only log would hold 390 × the ~11,700-row D42 floor per series, the memory blow-up S-P31-6 exists
+  to prevent (RC-13). Neutrality is exact because a replace resets its series (`apply_ops_to_bars`'
+  `set_bars`/`clear` branch starts from `{}`): replaying `[set_bars_new, …]` and replaying
+  `[set_bars_old, …, set_bars_new, …]` reconstruct the same rows, and likewise
+  `[update(A,1), set_bars, update(A,2)]` no longer replays the old position's `1` (AP-P31-5).
+- **`[existing]` — unchanged and consulted, never reshaped:** `TickerSession.on_realtime_bar`
+  (`:699-709`) — **the only `mark_first_bar` caller** and one of two `push` producers (the prime leg in
+  `on_historical_bar` is the other; see the verification note); `LwcChartView.update_live_bar` (the one
+  tick transport — **its signature and its same-`ts`/newer-`ts` branches are untouched; only its
+  older-`ts` branch changes**, and that branch republishes the series instead of sending an update — see
+  S-P31-8); `LwBridge.flush`'s
+  supersession rule, `handle_page_ready`'s single-replay contract, `ENVELOPE_VERSION`, `CHANNELS`,
+  `apply_ops_to_bars`; `md_line_guard.assess` and `MainWindow._guard_md_lines`; `SubscriptionManager`
+  (`subscribe`/`unsubscribe`/`replay_all`/`set_cancel_hook`) and the P26/D71 all-or-nothing replay;
+  `MarketDataManager.req_mkt_data`/`cancel_mkt_data`; `BarAggregator.push`'s bar-only semantics
+  (`_last_pushed_ts`, `adopt_period_base`/`drop_period_base`, `covering_since`); `_on_aggregated_bar`'s
+  alarm/burst/persistence/`_last_chart_price` path; `StreamHealth.mark_first_bar`; `BarCache` and every
+  persistence path; the watchlist's `on_tick_price`; D25/DEC-1 alarm evaluation; D49.2/D68 hold discipline;
+  D67's partial marker; and the Q-83 session-band mapping in `ui/lwc_view.py`.
+
+### Codebase Summary (existing repository — P31 surface; pointer + deltas)
+
+The module index lives in `docs/codebase-map.md` (refreshed this phase; **no new production module**). What
+this phase touches, and what each site *encodes* today:
+
+| Site | What it encodes today | P31 disposition |
+|---|---|---|
+| `ibkr/realtime_bars.py::subscribe` | `reqRealTimeBars(req_id, contract, 5, "TRADES", False, [])` with the comment that 5 is the API's only bar size; no named constant | `[new/changed]` — `RT_BAR_SECONDS = 5` exported and used in the call; the value and the wire shape are unchanged. It becomes the one source of the bar *span* the tick ordering rule compares against |
+| `data/bar_aggregator.py::push` | dedupes by `_last_pushed_ts` (any `ts <= ` it is a replay), creates/merges `_AggState` keyed on the bucket start, emits via `_on_bar_update`, and is the **only** writer of `_last_pushed_ts`. Two production callers push bars: `TickerSession.on_realtime_bar` (5-second RT bars) and `TickerSession.on_historical_bar`'s prime leg (`'5 secs'`, or `'1 min'` on the coarse timeframes) | `[new/changed]` — gains `_last_bar_span_end` (set to `ts + bar_span_seconds`) and `_AggState.open_from_tick` (True only while the candle's `open` came from a tick); the merge branch takes `open` from the bar when that flag is set (the bar owns `open` when it is the bucket's first bar) and clears it, so a base-adopted week/month `open` is never overwritten; a rollover retains the bucket it closed (`_closing`, one slot) so a late bar for that bucket **completes that row** instead of being dropped; a bar for any older bucket with no retained state is ignored (there is no row to correct). The open candle is never rolled backwards. Bar-only flows — including an adopted period base — are unchanged in outcome |
+| `data/bar_aggregator.py` | no tick entry point at all; `_AggState` has no notion of "was this `open` ever bar-confirmed", nor of "which bucket did I just close" | `[new]` — `push_tick(trade_ts, price) -> (Bar \| None, bool)`, `_last_tick_ts`, `_closing` (the retained just-closed bucket), `bar_span_seconds` (constructor kwarg, default 5), `_state.open_from_tick`. `current_bar()` and `period_start()` unchanged |
+| `ui/ticker_session.py:396-398` | the S0 comment: *"One optional `reqMktData` per session; the generic list is the union of registered feature needs"* — a comment with no code beneath it | `[new/changed]` — replaced with the D107/D109 rule and a pointer to the members that now implement it |
+| `ui/ticker_session.py::on_tick_price` | **does not exist** (removed in D41); the window's comment records that the session tick handlers were removed and only the watchlist/option slots remain (`ui/main_window.py:950-951`) | `[new]` — `on_tick_price(req_id, price, trade_ts=None)`: filters a foreign reqId, times the tick, pushes into **every** aggregator, and emits the forming bar without touching alarms/price/persistence |
+| `ui/ticker_session.py::ensure_rt_subscribed` / `release_rt` | a per-session integer refcount; first holder subscribes, last release unsubscribes; `EXHAUSTED` stream recovered on attach (S-P28-15) | `[new/changed]` — the bodies gain one call to `_sync_tick_line()` after the count settles. Signatures, return values and the `PacingExceeded` contract are unchanged |
+| `ui/ticker_session.py::detach_view` / `teardown` | detach unregisters, promotes a headless monitor, and tears the session down when orphaned; teardown zeroes the refcount and cancels RT | `[new/changed]` — `detach_view` releases the tick line when the last **view** leaves; `teardown` cancels it too. `attach_view` keeps its "no RT side effects" contract |
+| `ui/ticker_session.py::_append_bar` / `_stamp_partial` | `_append_bar` writes `series[-1]` on `is_new_candle` (`ts` is the identity everywhere downstream); `_stamp_partial` recomputes the D67 partial marker from the aggregator's `covering_since` and the period's first session open | `[new/changed]` — `_append_bar` becomes a **`ts`-keyed upsert** (replace the row at that `ts`, append only when the `ts` is newer than the tail; `is_new_candle` stays in the signature for the signal contract but is no longer the identity), so the late closing bar lands on the bucket it covers; `_stamp_partial` gains one early branch (a row that is not the open candle carries the marker it already had instead of being recomputed from the open candle's `covering_since`) and its open-candle body is byte-identical. The tick emit path uses the same `_append_bar`, so a coalesced or dropped tick emit cannot desynchronise the series, and a tick-opened week/month candle carries the same partial truth as a bar-built one (R199). |
+| `ui/main_window.py:948-951` | `tick_price` reaches the watchlist slot and the option-spread slot; **no session** is wired (the comment records that the session tick handlers were removed in D41), and `tick_size` reaches the watchlist only | `[new/changed]` — `tick_price` gains a **third** connection (the session's routing slot; Qt fans out, as `:1007-1008` already documents); `tick_size` stays watchlist-only (a tick never carries volume) |
+| `ui/main_window.py::_md_line_count` | counts RT-bar sessions + watchlist rows + option legs + the single option spot line | `[new/changed]` — plus one per session holding a tick line. `_guard_md_lines` is **not** edited |
+| `ui/main_window.py:835-840` | two replay retire resolvers (RT bars, option legs); `S0_TICKS` has none | `[new/changed]` — a third resolver, `_retire_tick_subscription` (drop the routing entry, `cancel_mkt_data`), so a replay retires the superseded tick line exactly like the other two |
+| `ui/main_window.py:2178-2222` | `_replay_subscriptions` already includes `{RT_BARS, S0_TICKS, OPTION_LEGS}` and is one all-or-nothing pass | `[existing]` — **not edited**; it starts re-issuing a line it has always named but never had |
+| `ui/main_window.py::_on_error` | routes by reqId: RT → stream failure, historical → wave error, option-owned → quiet, else the generic `Error [code]` line | `[new/changed]` — a tick-line reqId is recognised and logged at debug (no status line, no retry): tick silence is not a chart error (F1/A256) |
+| `ui/main_window.py` (tick ingress) | no session tick slot exists | `[new]` — `_LAST_TRADE_TICK_TYPE = 4` (A254), `_tick_req_to_session`, `_register_tick_req_id`/`_unregister_tick_req_id`, `_on_session_tick_price` |
+| `ibkr/subscription_manager.py:41` | `S0_TICKS` is a declared type tag; `replay_all` already budgets a generic slot for any non-`RT_BARS` entry | `[existing]` — the first registrant appears; no change to the manager |
+| `ibkr/market_data.py::req_mkt_data` / `cancel_mkt_data` | the non-blocking generic path: readiness → `throttle(stamp=False)` → id → send → stamp; cancel is best-effort | `[existing]` — reused verbatim for the tick line |
+| `services/md_line_guard.py` | `assess(projected, symbol, purpose)` with 90/100 thresholds, message naming symbol and count | `[existing]` — reused verbatim (`purpose = "trade ticks"`) |
+| `ui/lwc_bridge.py::send_ops` | logs every accepted op, then queues (not ready) or stages (ready); `flush` coalesces `LIVE_OPS` per `(series, ts)` | `[new/changed]` — the **log** gains the same last-wins rule for `LIVE_OPS` keys (`_live_log_index`, keyed `series → ts → slot`), **and a replace op for a series drops that series' slots**, so a post-replace update appends instead of overwriting a pre-replace slot and the replay source is bounded by candle rows rather than tick count without changing what replay produces. `flush`, `_stage`, `_live_buf`, `ENVELOPE_VERSION` and the envelopes are untouched |
+| `ui/lwc_bridge.py::handle_page_ready` / `_replay_channels` | one full-log replay per transition, then one per channel | `[existing]` — untouched; it simply replays a bounded log |
+| `ui/lwc_view.py::update_live_bar` | same-`ts` update replaces the forming bar, newer `ts` appends, **older `ts` is ignored**; emits one `update_bar` per series plus the partial directive; re-renders studies. The page's live path for `update_bar` is `chart.js::upsertRow` → `series.update(row)`, and the bundled Lightweight Charts throws `Cannot update oldest data` for a time older than the series' last, which `applyOps`' catch turns into an aborted envelope | `[new/changed]` — the older-`ts` branch stops ignoring and calls a new `_replace_row(bar)`: it replaces the view's own row at that `ts` (bisect over the ascending `ts` column) in `_bars`, then **republishes that series through `set_series(self._mode, list(self._bars))`** — one `set_bars` + one `set_volume` (the page applies them with `setData`, which has no time-order guard and re-states the partial marker itself), with heikin recomputed over the whole series. **No `update_bar` is emitted for a completed row.** Once per bucket boundary that loses the race, never per tick (S-P31-8) |
+| `ui/lwc_view.py::release_resources` | clears the view's arrays, the bridge's bar buckets and (P30) the channel logs/queue | `[new/changed]` — also clears the bridge's new live-log index map, so a closed pop-out cannot leave a map pointing into a cleared log |
+| `ui/popout_window.py::attach` / `detach` / `_on_bar_updated` | records `_hold_acquired` only where `ensure_rt_subscribed` returned; `_on_bar_updated` filters by timeframe and calls `update_last_bar` | `[existing]` — **not edited**; the pop-out becomes tick-driven without one line of window code, which is what makes `AC-D108.1` a property rather than a feature |
+| `ui/watchlist_panel.py::on_tick_price` | the watchlist's own tick slot (`req_id, tick_type, price`) | `[existing]` — untouched; the third connection is additive |
+
+### Summary
+
+The candle the user is watching is currently advanced by one ingress — IBKR's 5-second bar — so between
+edges it is a photograph. P31 adds the missing ingress as **one budgeted line per distinct symbol**, and
+makes the two sources describe **one** row: ticks refine the forming candle's `close`/`high`/`low` (and
+open it when they are first), the arriving bar supersedes the span it owns, and the two keep separate
+watermarks so neither can make the other look stale. A bar for the bucket that closed while the tick line
+was opening the next one still lands, on **its own** row: the ordering rule never gets to decide that the
+data of record is wrong. The line is leased through the refcount the bars
+already use and refuses itself — never the bar line — at the pool cap; the fan-out is the bar path's own
+signal, so a same-symbol pop-out on another timeframe is tick-driven with no new window code. The one
+contract that moves is the bridge's replay log, which gains the same last-wins rule the page coalescer
+already applies, because otherwise the phase's own ingress would grow the recovery source at the tick rate.
+
+### Tech Stack Decisions
+
+Constrained (existing) choices first — every one is a hard input, none is re-opened:
+
+| Decision | Choice | Rationale | Alternatives considered |
+|---|---|---|---|
+| Language / runtime | `[existing]` Python 3.11+ in the repo `.venv` (PyQt6 + QtWebEngine) | every site is an edit inside a module that exists | — |
+| Broker API | `[existing]` pinned `ibapi-latest==10.51.1`, live port 7496 only | the tick line is one more `reqMktData` on the client already connected; no new client, no paper mode | `ibapi`'s `reqTickByTickData` (rejected — a different callback family, a second ingress path and a second event model for a price a plain tick already carries; see the FI on trade time) |
+| Persistence | `[existing]` SQLite, untouched | P31 writes no row: ticks never persist (`AC-D105.3`), the tick reqId is not durable, the tick-built forming bar is presentation state | persisting the forming bar (rejected — D27.7/F1: a tick-built candle is a render, not data of record) |
+| Bar feed | `[existing]` `reqRealTimeBars(..., 5, "TRADES", False, [])` — the data of record, unchanged cadence, planning, priming, backfill | the bar stays authoritative for `open`/`volume`/persistence/alarms (A253) | a shorter bar size (rejected — the API accepts only 5); a second bar feed (rejected — no data it could add) |
+| Python test harness | `[existing]` pytest + `pytest-qt` **offscreen**; fake bridge/client hosts; `TickerSession._wall_now` as the clock seam (`ui/main_window.py:1129` wires it to `_now_ts`) | every criterion is offscreen-assertable and the fake clock already exists — the tick's time is taken through it, so bucket math and staleness are deterministic | `time.sleep`-based or wall-clock-real tests (rejected — the phase's constraints forbid sleeping and the suite must be deterministic) |
+| Tick line `[new in P31]` | `reqMktData(contract, generic_ticks="")` on the **same** resolved contract the RT bars use (`_wave_contract or get_contract_for_symbol`) | A254: the default tick set carries `LAST` (type 4) and the chart needs nothing else; reusing the resolution is what keeps the two lines on one instrument (and is the pair G7 observes) | `reqTickByTickData` (rejected — see above); requesting generic tick codes (rejected — nothing in the phase reads one; volume is bar-owned) |
+| Tick-time source `[new in P31]` | the session's `_wall_now` seam, with an optional explicit `trade_ts` argument on `on_tick_price` | `tickPrice` carries **no** timestamp (FI-P31-1), so the receipt clock is the only production source; the argument is what makes the required staleness rule observable in a fixture | `tickType 45` last-timestamp / `reqTickByTickData` (rejected — a requirement change: a new request shape and a second signal for a sub-second ordering refinement); monotonic clock (rejected — bucket math is wall-clock ET, and a monotonic value cannot be bucketed) |
+| Page transport `[existing]` | **no new transport, and no shipped page asset changes**: ticks ride `bar_updated` → `update_last_bar` → `update_live_bar` → `send_ops` → the bridge's 33 ms `LIVE_OPS` coalesce; a completed older row rides the page's existing `set_bars`/`set_volume` replace path (`applyRows` → `setData`), never `update_bar` | F4/DG140: the bridge is the only component that knows the page's pacing; a tick-specific timer, flush or `set_series` shortcut would be a second rate control invisible to it | a tick channel (rejected — a second transport; F4); a session-side tick throttle timer (rejected — DG140 names exactly this as the failure mode: a second rate control on the same row) |
+| Replay log `[new in P31]` | `_op_log` keeps, **per series, one replace entry (the newest) plus the live entries that followed it**, and one live entry per `(series, ts)` within that run; directives keep plain arrival order | with per-tick `update_bar` ops the log would grow at the tick rate and be replayed whole on every renderer recovery (DG134). Last-wins per key is the buffer's own rule, so replay is unchanged **within a run of updates with no intervening replace of that series** — and the replace is the boundary that ends the run (it supersedes everything logged before it for that series), so the compacted log replays to exactly what the append-only log would. Bounded by candle rows per run plus one entry per replace | leaving the log append-only (rejected — an unbounded recovery source whose size is set by market activity); not logging tick ops at all (rejected — breaks "every accepted op is in the log", D99/DG134's single-source invariant, and makes replay paint a stale forming bar); compacting only at replay time (rejected — memory is the larger cost) |
+| Message surfacing | `[existing]` `status_bar.showMessage` via the unchanged `_guard_md_lines` (8 s), one per refusal | D107 requires the user is told once, naming symbol and count; the guard already produces exactly that sentence | a dialog (rejected — a budget refusal is not an error state, AC-D107.3); a new badge (rejected — Non-Goals/F1) |
+
+### System Components
+
+- `[new/changed] data/bar_aggregator.py` — the candle's two-source state machine. `push` (bar) keeps its
+  signature and its watermark; it additionally records the span it closed (`_last_bar_span_end`) and where
+  the candle's `open` came from (`_AggState.open_from_tick`), takes `open` from its own first bar, and keeps
+  **one retained closed bucket** (`_closing`): a bar for `_closing.period_start` completes that bucket's row
+  and is emitted with `is_new=False` (widened `high`/`low`, `volume` once, `close` moved; `open` untouched),
+  while a bar for any older bucket that has no retained state is ignored. It never rolls the open candle
+  backwards. `push_tick(trade_ts, price)` applies one trade print under the identity/ordering/ownership
+  rules and returns `(bar | None, is_new)`; `None` means the tick was stale (bar-owned span, or older than
+  the last applied tick). `bar_span_seconds` (default `5`, fed by `RT_BAR_SECONDS`) is the *realtime* bar
+  span the ordering rule compares against.
+- `[new/changed] ui/ticker_session.py` — the symbol's tick plane: `on_tick_price` (the one ingress,
+  filtered by its own `_tick_req_id`), `_append_bar`'s `ts`-keyed upsert + `_stamp_partial` (open-candle
+  recompute, completed-row carry) + `bar_updated` as the one fan-out, and the line lifecycle `_subscribe_tick`/`_unsubscribe_tick`/`_reissue_tick`/
+  `_rebind_tick_req_id`/`_sync_tick_line`, driven from `ensure_rt_subscribed`, `release_rt`,
+  `detach_view` and `teardown`. New members: `_tick_req_id`, `_tick_retry_pending`, and the `tick_req_id`
+  property.
+- `[new/changed] ui/main_window.py` — the window's half of the line: `_LAST_TRADE_TICK_TYPE`, the
+  `_tick_req_to_session` routing map (`_register_tick_req_id`/`_unregister_tick_req_id`),
+  `_on_session_tick_price` (the third `tick_price` consumer), the tick term in `_md_line_count`, the
+  `S0_TICKS` retire resolver, and the `_on_error` quieting branch.
+- `[new/changed] ui/lwc_bridge.py` — the replay log's live-key rule: `_live_log_index` beside `_op_log`,
+  keyed `series → ts → slot`, one in-place slot per `(series, ts)` for `LIVE_OPS`, and **cleared for a
+  series when a replace of that series is logged** (so a post-replace update appends). Nothing else in the
+  bridge moves.
+- `[new/changed] ui/lwc_view.py` — two changes, both narrow: `update_live_bar`'s older-`ts` branch calls
+  the new `_replace_row(bar)`, which replaces that row in `_bars` and **republishes the series** through
+  the existing `set_series(self._mode, list(self._bars))` (one `set_bars` + one `set_volume`, heikin
+  recomputed over the whole series, studies/overlays re-rendered by the code that already owns that);
+  and `release_resources` clears the bridge's new index map. `update_last_bar`, `set_series`'s body, the
+  study model, `_tick_candle_cols` and the same-`ts`/newer-`ts` branches are untouched.
+- `[new] ibkr/realtime_bars.py::RT_BAR_SECONDS` — the bar span, named once (`= 5`), used by `subscribe`
+  and passed to every `BarAggregator` the session builds.
+- `[existing]` untouched production that this phase depends on: `ibkr/subscription_manager.py`,
+  `ibkr/market_data.py`, `ibkr/pacing.py`, `ibkr/bridge.py` (`tick_price`/`tick_size` shapes),
+  `services/md_line_guard.py`, `ui/popout_window.py`, `ui/watchlist_panel.py`, `services/alarm_monitor.py`,
+  `data/bar_cache.py`, `ibkr/stream_health.py`, and every alarm path.
+- `[new]` suites: `tests/test_d105_d106_tick_candle.py`, `tests/test_d107_d109_tick_line.py`,
+  `tests/test_p31_page_path.py`, `tests/test_p31_fence.py`.
+
+### Data Model
+
+**No persisted entity changes, no migration, no settings key.** Everything below is in-memory and dies
+with its session (or its bridge):
+
+| Item | Shape | Notes |
+|---|---|---|
+| `BarAggregator._state` (`_AggState`) | `[new/changed]` gains `open_from_tick: bool` — True only while the open candle's `open` was synthesised by a tick | the flag is set by `push_tick` **only** when it creates a state, and cleared by the first `push` into that state (which then owns `open`); an adopted period base is created with it False, so a week/month `open` is never overwritten by a 5-second bar (R199). `first_ts`/`covering_since` unchanged, so D67's partial marker cannot drift |
+| `BarAggregator._last_bar_span_end` | `[new]` `int \| None` — end of the last applied **realtime** bar's span (`bar.ts + bar_span_seconds`) | the boundary above which a tick is allowed; written by `push` (RT bar, and a late closing bar — which sets it to that bucket's end and can never block a tick in the open bucket). A prime bar also writes it: `'5 secs'` primes record their true span, `'1 min'` primes (the coarse timeframes) record 55 s less than they cover, which is safe **by direction** — a tick later than a primed bar is newer data, so applying it cannot move the candle backwards (AP-P31-10) |
+| `BarAggregator._last_tick_ts` | `[new]` `int \| None` — time of the last applied tick | **separate** from `_last_pushed_ts` (D106 rule 6); written only by `push_tick` |
+| `BarAggregator._closing` | `[new]` `_AggState \| None` — the bucket the aggregator just closed (one slot) | set on a rollover (from a bar or a tick), cleared by a bar for the open bucket (an ordered stream proves no older bar follows), by `adopt_period_base`/`drop_period_base`, and it dies with the aggregator when the session is torn down. It is what lets a late bar complete the row it belongs to instead of being dropped (RC-1) |
+| `BarAggregator.bar_span_seconds` | `[new]` constructor kwarg, default `5`, fed by `RT_BAR_SECONDS` | one source for the span; no other module hardcodes 5 |
+| `TickerSession._tick_req_id` / `tick_req_id` | `[new]` `int \| None` + a read-only property | the session's own filter, exactly like `_rt_req_id`/`rt_req_id` (`:411-413`) |
+| `TickerSession._tick_retry_pending` | `[new]` `bool` | one deferral at a time: a `PacingExceeded` retry never stacks (contrast the option-leg lambda, which is per-leg) |
+| `MainWindow._tick_req_to_session` | `[new]` `dict[int, TickerSession]` | tick routing only. Deliberately **not** `_req_to_session`: the bar/historical error semantics of that table are unchanged |
+| `LwBridge._live_log_index` | `[new]` `dict[series, dict[ts, int]]` — the `_op_log` slot holding the newest `update_bar` for that key | dropped for a **series** whenever a `set_bars`/`set_volume`/`clear` of it is logged (the series' entries leave the log, so their slots cannot survive), **rebuilt from the survivors after any drop** (the positions of the other series' entries shift), cleared with the log (and by `release_resources`); a rewrite is verified against the slot before it is used, so a stale index can never corrupt an unrelated op |
+| `LwBridge._op_log` | `[new/changed]` semantics, **one rule over both entry shapes**: per series the log holds at most **one replace entry** (the newest) **plus the live entries that arrived after it**; directives (no `series`) keep plain arrival order | the replay source. A replace resets its series (`apply_ops_to_bars`' `set_bars`/`clear` branch starts from `{}`), so everything logged for that series before it is dead weight — dropping it changes no reconstruction, and it is what keeps the log bounded by *one series' worth of rows* rather than by boundaries × series (a `1 min` chart republishes ~390 times a session; 390 × the ~11,700-row D42 floor would be the memory blow-up S-P31-6 exists to prevent). Same rule, two shapes: a live entry collapses into its `(series, ts)` slot, a replace collapses into its series' single replace slot |
+| `Bar` | `[existing]` unchanged (`partial` stays transient and excluded from equality/repr) | ticks never construct a second `Bar` shape; a tick-built forming bar is the aggregator's own `current_bar()`, and a completed-row bar inherits its `partial` flag from the row it replaces |
+| SQLite (`BarCache`, `alarm_*`, `watchlist`, `popout_store`) | `[existing]` | **no write from any tick**: no persistence, no alarm trigger, no `_last_chart_price` advance (AC-D105.3) |
+
+### Integration Points
+
+- `[new]` **IBKR `reqMktData` (the tick line)** — one per distinct symbol with an attached chart view,
+  `generic_ticks=""`, on the same resolved contract as that symbol's `reqRealTimeBars`. Additional to the
+  bar line, so a live chart symbol costs **two** market-data lines under this phase (A251). Whether TWS
+  accepts both for one contract without a duplicate-subscription error is **G7** — owner-run, never
+  claimed by any case.
+- `[existing]` **`IBBridge.tick_price(int, int, float)`** — `(reqId, tickType, price)`, emitted by
+  `ibkr/client.py:467`. New consumer: `MainWindow._on_session_tick_price` filters `tickType == 4` (LAST,
+  A254) and routes by reqId. `tick_size` gains no consumer (a tick never carries volume).
+- `[new]` **`SubscriptionManager` under `S0_TICKS`** — the tag's first registrant, with `reissue`/
+  `rebind` hooks, plus a retire resolver so the P26/D71 replay cancels the line it supersedes. The replay
+  set already names the tag (`ui/main_window.py:2207`), so reconnect re-issues the tick line exactly like
+  the bar line and the option legs, spending one generic-request slot in the same all-or-nothing pass.
+- `[existing]` **`MarketDataManager.req_mkt_data` / `cancel_mkt_data`** — the non-blocking generic path
+  (20 ms gate, `PacingExceeded` deferral, id rollback on a raising send). No change; the tick line is one
+  more caller.
+- `[existing]` **`BarCache` / SQLite** — read by priming and the chart load only. The tick path places no
+  request and writes no row.
+- `[existing]` **No order path, no news/`yfinance` path, no second chart engine** — P31 touches none.
+
+### Frozen Interfaces
+
+Every entry is `[existing]` and **unmodified by this phase**; where P31 changes a body behind a signature,
+the change is listed under **not frozen**. Nothing under construction is frozen, and Task Manager gives
+workers these contracts verbatim, never the implementation.
+
+- `data/bar_aggregator.py` — verbatim: `def current_bar(self) -> Optional[Bar]:` (the open candle as a
+  `Bar` at `period_start`, or `None`) · `def period_start(self, ts: int) -> int:` · `@property def
+  covering_since(self) -> int` · `@property def has_period_base(self) -> bool` · `def
+  adopt_period_base(self, bar) -> None:` · `def drop_period_base(self) -> None:` ·
+  `def push(self, ts: int, o: float, h: float, l: float, c: float, vol: float):` (**signature frozen**;
+  the bar-only observable outcome — one row per bucket, `_last_pushed_ts` monotonic replay guard, the
+  merge/rollover semantics — is frozen; the body's new span/`open`-source bookkeeping is not) · `TIMEFRAME_SECONDS`
+  (all nine keys) · `week_bucket_start(ts)` / `month_bucket_start(ts)` · `_bucket_start`'s ET and
+  calendar anchoring. Owner: `data/bar_aggregator.py`.
+- `ui/ticker_session.py` — verbatim: `def ensure_rt_subscribed(self) -> int:` (may raise `PacingExceeded`;
+  returns the RT reqId; one hold per call) · `def release_rt(self) -> None:` (one decrement, unsubscribe at
+  zero, never below zero) · `def on_realtime_bar(self, req_id: int, ts: int, o: float, h: float, l: float,
+  c: float, vol: float) -> None:` (foreign reqId ignored; marks the stream live; pushes into every
+  aggregator) · `bar_updated = Signal(object, bool)` · `bars_refreshed = Signal(str, list)` ·
+  `@property def rt_req_id` · `@property def view_count` · `@property def views` ·
+  `def attach_view(self, view, timeframe: str, sync: bool = True) -> None:` (no RT side effects) ·
+  `def get_bars(self, timeframe: str) -> list[Bar]:` · `def teardown(self) -> None:` ·
+  `stream_health` (the bar-fed `StreamHealth`; `mark_first_bar` is reached from `on_realtime_bar` alone).
+  Owner: `ui/ticker_session.py`.
+- `ui/lwc_view.py` — verbatim: `def update_live_bar(self, bar) -> None:` (**signature** frozen; same-`ts`
+  replace, newer-`ts` append, one `update_bar` per series plus the partial directive — the older-`ts`
+  branch changes this phase to a series republish, S-P31-8 / *not frozen*) · `def update_last_bar(self,
+  bar, is_new_candle: bool) -> None:` · `def set_series(self, mode: str, rows: list) -> None:` (the
+  republish's entry point, called unchanged) · `def release_resources(self) -> None:` (**signature**
+  frozen; the body gains one `clear()`). Owner: `ui/lwc_view.py`.
+- `ui/lwc_bridge.py` — verbatim: `ENVELOPE_VERSION = 1` · `COALESCE_MS = 33` ·
+  `LIVE_OPS = frozenset({"update_bar"})` · `CHANNELS = ("studies", "interaction", "alarms", "drawings",
+  "overlays")` · `def flush(self):` (the three-step supersession rule, unchanged) ·
+  `def handle_page_ready(self):` (one full-log replay per transition) · `def replay_log(self) -> list:` ·
+  `def apply_ops_to_bars(ops) -> list:` · `def counters(self) -> dict` ·
+  `def send_ops(self, ops: list) -> None:` (**signature, validation and staging/coalescing frozen**; the
+  logging rule is the one revised clause, see not frozen). Owner: `ui/lwc_bridge.py`.
+- `ibkr/subscription_manager.py` — verbatim: `S0_TICKS = "s0_ticks"` · `RT_BARS` · `MARKET_DATA` ·
+  `OPTION_LEGS` · `def subscribe(self, symbol: str, req_id: int, req_type: str = MARKET_DATA, *, reissue:
+  Optional[Callable[[], int]] = None, rebind: Optional[Callable[[int], None]] = None) -> None:` ·
+  `def unsubscribe(self, req_id: int) -> None:` · `def entries_of_type(self, req_type: str) ->
+  list[tuple[int, str]]:` · `def has_subscription(self, symbol: str, req_type: str | None = None) ->
+  bool:` · `def set_cancel_hook(self, req_type: str, fn: Callable[[int], None]) -> None:` ·
+  `def replay_all(self, include_types: Optional[set[str]] = None) -> list[tuple[int, int]]:`. Owner:
+  `ibkr/subscription_manager.py`.
+- `ibkr/market_data.py` — verbatim: `def req_mkt_data(self, contract: Contract, generic_ticks: str = "")
+  -> int:` (readiness → gate → id → send → stamp; `PacingExceeded` propagates) ·
+  `def cancel_mkt_data(self, req_id: int | None):` (best-effort, swallows) · `TIMEFRAME_CONFIG`.
+  Owner: `ibkr/market_data.py`.
+- `services/md_line_guard.py` — verbatim: `MD_LINE_CAP = 100` · `MD_LINE_WARN_AT = 90` ·
+  `def assess(projected_count: int, symbol: str, purpose: str) -> tuple[str, str]:` returning
+  `("ok" | "approaching" | "exceeded", message)` with the symbol and the count in the message.
+  Owner: `services/md_line_guard.py`.
+- `ui/main_window.py` — verbatim: `def _guard_md_lines(self, symbol: str, purpose: str) -> bool:` ·
+  `def _register_req_id(self, req_id: int, session: TickerSession) -> None:` ·
+  `def _unregister_req_id(self, req_id: int) -> None:` · `def _replay_subscriptions(self):` ·
+  `def get_or_create_session(self, symbol: str) -> TickerSession:` · `def _session_for_req_id(self,
+  req_id: int) -> TickerSession | None:`. Owner: `ui/main_window.py`.
+- `ibkr/bridge.py` — verbatim: `tick_price = pyqtSignal(int, int, float)` · `tick_size = pyqtSignal(int,
+  int, int)`. Owner: `ibkr/bridge.py`.
+- `ui/popout_window.py` — verbatim: `def attach(self) -> None:` · `def detach(self) -> None:` ·
+  `def _on_bar_updated(self, bar, is_new_candle: bool) -> None:`. Owner: `ui/popout_window.py`.
+- `ibkr/realtime_bars.py` — verbatim: `def subscribe(self, symbol: str, contract: Contract) -> int:` ·
+  `def unsubscribe(self, req_id: int):` · the wire call's values — `5` seconds,
+  `"TRADES"`, `useRTH=False` (the literal becomes `RT_BAR_SECONDS`, same value).
+  Owner: `ibkr/realtime_bars.py`.
+
+**Not frozen (changed this phase; no worker may assume the old contract):** `BarAggregator.__init__`'s
+signature (one new keyword with a default), `BarAggregator.push`'s **body** (span end, `open_from_tick`,
+the retained `_closing` completion — there is no bar count and no backwards-roll guard), the new
+`BarAggregator.push_tick`, `_AggState`'s new field (`open_from_tick`) and the new `_closing` slot;
+`TickerSession`'s new tick members (`on_tick_price`, `_subscribe_tick`, `_unsubscribe_tick`,
+`_reissue_tick`, `_rebind_tick_req_id`, `_sync_tick_line`, `_tick_req_id`,
+`_tick_retry_pending`), and the **bodies** of `ensure_rt_subscribed`, `release_rt`, `detach_view`,
+`teardown`; the S0 comment in `ui/ticker_session.py`; `RT_BAR_SECONDS` and `subscribe`'s use of
+it; `MainWindow`'s `_md_line_count` body, `_on_error`'s tick branch, the new tick members
+(`_LAST_TRADE_TICK_TYPE`, `_tick_req_to_session`, `_register_tick_req_id`, `_unregister_tick_req_id`,
+`_on_session_tick_price`, `_retire_tick_subscription`) and the `S0_TICKS` `set_cancel_hook` line;
+`LwBridge.send_ops`'s **logging rule** and the new `_live_log_index` (plus the module/docstring sentences
+that state the old "every accepted op" claim); `LwcChartView.update_live_bar`'s **older-`ts` branch** and
+the new `_replace_row` (which republishes through the unchanged `set_series`), and `release_resources`'s body; `TickerSession._append_bar`'s body (the `ts`-keyed
+upsert) and `_stamp_partial`'s completed-row branch; the **five** new suites (four `tests/` modules and
+one `chart_assets/lwc/` node suite), and in `tests/test_d69_d70_bridge_contract.py` one docstring sentence
+plus the log-fidelity assertions of `test_ac2` (the phase's own revision narrows "every accepted op" to
+"every op a later replace has not superseded" — no other case and no other assertion in that file moves),
+plus `tests/test_p11_symbol_memory.py`'s fresh-frame observation window (an append-slice on the log becomes
+a read of its bounded tail from the last `set_bars` onward; the asserted behaviour is identical);
+`docs/architecture.md` § P31 and `docs/plan.md` § P31; this map's P31 note.
+
+### Non-Functional Approach
+
+- **Identity and supersede, and how it is proved offscreen (D105, D106, `AC-D105.1`, `AC-D106.1`–`.4`).**
+  The evidence is unit-level and needs no socket: a `TickerSession` with a fake host, its `_wall_now`
+  replaced by a fake clock, `_tick_req_id` set to a known id, and the aggregator driven directly. The
+  assertions are structural, not visual: after `k` ticks and one bar, `len(get_bars(tf))` is one, the row's
+  `ts` is the bucket start, `min/max` are the observed extremes, `volume` is the bars' sum, `open` is the
+  first bar's, and `bar_updated` carried exactly `k' + 1` emissions (`k'` = the ticks that changed the
+  displayed state). The separate-watermark rule is proved by the same fixture: the bar *lands* after `k`
+  ticks, which is only true if `_last_tick_ts` never touched `_last_pushed_ts`.
+- **No bar is ever lost to a race, and how it is proved (D106 rule 2, `AC-D106.4`, `AC-D106.3`, RC-1).** The
+  boundary case is exercised in **both arrival orders** offscreen, with the fake clock at `12:00:58`:
+  (i) *tick first* — a tick opens `12:01`, then the `12:00:55` bar arrives: the `12:00` candle's `volume`
+  grows by exactly that bar's volume, its `high`/`low` widen, its `close` becomes the bar's, its `ts` is
+  still `12:00:00`, the row count is unchanged, the view **republished the series** (`set_bars` +
+  `set_volume`, no `update_bar`) and the open `12:01` candle is untouched; (ii) *bar first* — the same bar
+  arrives before the tick: it merges into the still-open bucket exactly as today and the tick then rolls to
+  `12:01`. The two orders must produce the **same** `12:00` row. That equality is the assertion; "the
+  timestamp did not move" is not. **How it is proved at the page, not just in Python:** a node case boots
+  the real `chart.js` against a fake Lightweight Charts whose `series.update` **throws for a time older
+  than the series' last** (the bundle's own guard) and whose `setData` replaces. It applies the live
+  envelope the *rejected* design would have produced and asserts the **fake series state** is not corrected
+  — the candle series still holds the pre-bar close for `12:00` and the volume series is untouched — not
+  `lwSnapshot()`, because `upsertRow` calls `setSnapshot` **before** `target.update` throws (`chart.js`), so
+  the page's own bookkeeping is already corrected at that moment and an assertion on it could never fail
+  (RC-14). Then it applies the `set_bars`/`set_volume` replace the design does produce and asserts the same
+  series state **is** corrected and the marker still names `12:01`. Python's `apply_ops_to_bars` folds an
+  older update happily, so a Python-only assertion could not fail for this reason — which is why the page
+  case exists (the `chart_assets/lwc/historical_row.test.js` suite of P31-03). The late bar takes the **ordinary bar path** (`_on_aggregated_bar`), not the tick path, so
+  alarms, the burst baseline, trigger persistence and `_last_chart_price` see it exactly as they would have
+  seen it before ticks existed — the bar *sequence* is unchanged, only its timing relative to the first tick
+  of the next bucket.
+- **One line, counted, and refused first (D107, `AC-D107.1`–`.3`, R193).** The line is acquired through
+  the unchanged guard and the unchanged generic path, so its cost and its refusal sentence are the shipped
+  ones; the only new facts are that `_md_line_count` includes it and that its acquisition happens **after**
+  the bar line's, which is what makes "the tick line is the thing refused" true by ordering rather than by
+  a second rule. Exhaustion has no retry loop and no tick-driven path at all, so "the request count stays
+  flat" is a property of the call graph, not a timer discipline.
+- **The lease is the bars' lease (D109, `AC-D109.1`/`.2`, R197).** `_sync_tick_line()` is a pure function of
+  `(bool(self._views), self._rt_holders)` evaluated *after* the count settles, so it can never invent a
+  hold, never release one it did not take, and never turn a pop-out's close into a cancel on a line the
+  main chart still needs. The view gate is the `view_count` term itself, which is why a headless monitor
+  (A252) is excluded by construction rather than by a second counter.
+- **One transport, and the bound is the bridge's (F4, DG140, `AC-D105.2`).** The tick path's only page
+  write is the one `update_live_bar` already performs; a completed *older* row cannot ride `update_bar` at
+  all (the page's `series.update` refuses it), so it takes the page's existing replace path — one
+  `set_bars` + one `set_volume` from `_replace_row` through the unchanged `set_series`, at most once per
+  bucket boundary and never per tick (S-P31-8, AR-P31-15). Both shapes are the same `send_ops`; the
+  bridge's 33 ms `LIVE_OPS` buffer is the sole rate control — no tick timer, no tick flush, no `set_series`
+  per tick. A 100-tick burst therefore crosses in at
+  most one op per series per flush window, and the *log* is bounded too (one entry per `(series, ts)`), so a
+  renderer recovery replays a log whose size is set by the series, not by the market's activity. The
+  structural guard is a fence case, shaped as `ast` checks so it can fail for its own reason: op
+  *construction* only in `ui/lwc_view.py`/`ui/lwc_bridge.py`, no page reference (`send_ops`/`send_channel`)
+  and no op dict in `ui/ticker_session.py`, its `QTimer` names pinned, and no `COALESCE_MS` there (RC-6).
+- **Per-tick cost, measured and bounded (R194).** One tick costs one `push_tick` per aggregator on the
+  session plus, when the displayed state changed, one `bar_updated` per dirty timeframe and the view's
+  existing `update_live_bar` (which re-renders studies — its shipped behaviour, unchanged). There is no
+  DB write, no alarm evaluation, no `set_series`, and **no emit at all when the candle would not move**
+  (a repeated price with no new extreme), which is what keeps a quiet tape nearly free. If a measured
+  flood ever appears, the fix is a *new requirement* changing the one-transport rule — not a second rate
+  control bolted on here (DG140).
+- **No new machinery beyond the line.** No new module, dependency, migration, settings key, thread,
+  socket, order path, chart asset or wire version. The phase adds one constructor kwarg, one aggregator
+  method, one session ingress, one session lifecycle helper, one window routing map, one bridge dict and
+  four suites.
+- **Offscreen only, with one named live gate (G7).** Every criterion is assertable with a fake client, fake
+  ticks and a fake clock. Whether TWS delivers both a tick line and an RT-bar line for one contract without
+  a duplicate-subscription error, and whether the candle visibly moves between bar edges in a real window,
+  is **G7** — owner-run, and no case, wave, exit condition or record may claim it.
+
+### Architecture Risks
+
+| Risk | Severity | Likelihood | Mitigation |
+|---|---|---|---|
+| AR-P31-1 — a shared dedupe watermark makes the arriving bar look stale and drops it, freezing the candle at the last tick (R192) | H | M | `push_tick` writes only `_last_tick_ts`; `push` writes only `_last_pushed_ts`; the wave asserts the bar lands *after* `k` ticks, and a stale-tick fixture asserts the tick is the one ignored |
+| AR-P31-2 — the arriving bar's close is **older** than the last applied tick, so the candle visibly steps back every five seconds (R195) | M | H | inherent and mandated (D106 rules 3–5: the bar owns `close` at arrival); the next tick restores it within one coalesce window, and the bar is IBKR's own aggregation of the same span, so the step is usually ≤ one tick. **Not smoothed**: a synthetic price or an "ignore the bar's close" rule would make the candle disagree with the data of record |
+| AR-P31-3 — the tick line costs a second line per live symbol and pushes a large watchlist over the pool (R193) | M | M | the tick line is refused first and the bar line is untouched (acquire-after-bar ordering); the degradation is today's cadence with one message; a freed line restores it on the next load/reload/attach |
+| AR-P31-4 — a per-tick fan-out floods the GUI thread at a liquid symbol's tick rate (R194) | M | M | no emit when the displayed candle would not change; page ops stay bounded by the bridge's coalescer; the log is bounded by rows. The residual (one `update_live_bar` + study re-render per changed tick per view) is **named, not hidden**: a tick-side throttle timer is exactly the second rate control F4/DG140 forbid, so the answer is a measurement and, if needed, a new requirement |
+| AR-P31-5 — a hold miscount lets a pop-out close cancel the main chart's tick line, or a failed attach over-releases (R197) | H | L | `_sync_tick_line()` is a pure function of `(views, holders)` evaluated after the count settles, so it cannot express a hold it did not take; the pop-out's `_hold_acquired` latch is untouched; the journey asserts the reqId is unchanged after a close |
+| AR-P31-6 — a tick advances `_last_chart_price` (or evaluates an alarm) and shifts evaluation after the next bar (R196) | H | L | the tick emit path bypasses `_on_aggregated_bar` entirely (that method is the *only* writer of `_last_chart_price` and the only alarm/burst caller); a spy fixture asserts zero alarm evaluations, an unchanged price, no DB write, and `stream_health.is_live is False` after ticks |
+| AR-P31-7 — the log's live-key rewrite is not replay-neutral across a replace, or corrupts an unrelated entry through a stale index | H | M | two rules: a replace of a series **drops that series' live slots** (so a post-replace update appends, and the RC-2 sequence `[update(A,1), set_bars, update(A,2)]` replays to `2`), and a rewrite is verified against the slot (`op` kind, `series`, `ts`) before it is used, degrading to an append; `release_resources` clears the map with the log; a property case interleaves replaces, directives and repeated keys and asserts the compacted log replays to the same rows as the full one, plus that exact RC-2 sequence |
+| AR-P31-8 — a tick opens a bucket ahead of the previous bucket's last bar, and that bar's volume/high/low/close never lands (RC-1) | H | H | the aggregator retains one closed bucket (`_closing`) and completes **its** row; the session upserts by `ts`; the view replaces the row it holds (`_replace_row`); the boundary fixture runs both arrival orders and asserts the identical `12:00` row (volume included), not just a stable `ts`. Residual: a bar for a bucket **older** than the retained one is still ignored — correct, because no such row can be corrected and the ordered stream cannot produce it |
+| AR-P31-9 — a tick-opened `1 week` / `1 month` candle loses its adopted base or its D67 partial marker (R199) | M | M | `push_tick` mutates an adopted state in place (never clears it) and only a genuine period rollover replaces it; the emit path calls `_stamp_partial`, whose **open-candle body is unchanged** (its one new branch carries the marker of a completed row that is not the open candle), so the partial flag is decided by the same rule as the bar path |
+| AR-P31-10 — `stream_health` says "live" while the tick line is dead, or a tick marks it live (DG137, F1) | M | L | `mark_first_bar` has exactly one caller (`on_realtime_bar`) and the tick path never reaches it; a tick-line error is logged at debug and creates no state; a fixture asserts the badge is unchanged across a tick burst and after a tick-line error |
+| AR-P31-11 — a fixture silently never acquires a tick line (a host without the generic-line services), so the line's criteria pass vacuously | M | M | the tick line is optional by construction for stub hosts (that is what keeps the existing suites green), so the new suites must use a host that **provides** `md_manager`/`guard`/`sub_manager` and assert the call log; the fence pins `entries_of_type(S0_TICKS)` for one symbol and the `tick_price` consumer site |
+| AR-P31-12 — the D69 revision is read as licence to compact aggressively, and a future op kind with non-idempotent semantics is swept into `LIVE_OPS` | M | L | the rule is keyed on `LIVE_OPS` membership, not on "bar-ish" ops; `LIVE_OPS` is frozen at `{"update_bar"}` and `ENVELOPE_VERSION`/`apply_ops_to_bars` are untouched; the equivalence property test runs over the op families the contract currently admits |
+| AR-P31-13 — the retained `_closing` bucket is not deep enough: a second rollover happens before the late bar arrives, so the bar finds no state | L | L | one slot is enough by the stream's own ordering — the late bar is published before any bar of the open bucket, and the open bucket only rolls again after a bar for it (which clears `_closing`); the fixture asserts that ordering invariant rather than defending against a reordering the API cannot produce |
+| AR-P31-14 — `_replace_row` writes a row the series no longer holds (a reload replaced the series between the bar's arrival and the view update), leaving the page ahead of the view | L | L | the lookup is by `ts` and a missing row is a silent no-op (there is nothing to correct); the next `set_series` is the truth for that row, and the case is asserted as "no op, no exception" |
+| AR-P31-15 — the boundary republish costs a whole series per view: with ticks flowing, the *common* case at every bucket boundary is that the last bar loses the race, so a 1-minute chart republishes its series once a minute | M | H | measured and accepted, not hidden: the replace carries the plotted rows the mode already holds (a reload's own payload), the bridge's supersession rule folds any still-staged tick `update_bar` into it, and it happens **at most once per boundary per timeframe per view** — never per tick, which is what F4's "no full-series republish per tick" forbids. The alternative that would avoid it (a page-side `series.update(row, historicalUpdate=true)` for an older time) was rejected: it edits `upsertRow`'s three update sites (candles, derived line/area, volume) on the hottest live path, needs a fake that models the library's own guard, and still leaves the heikin problem to be re-solved in the view (S-P31-8). **and the log does not accumulate with it**: S-P31-6's one-rule-per-series bound leaves one replace entry per series however many boundaries pass (RC-13), so the memory claim is about the crossing, not about growth. If a measured cost ever bites, the page path is its own requirement |
+
+### Architecture Decisions (relationship-labelled)
+
+| # | Decision | Relationship |
+|---|---|---|
+| S-P31-1 | **One row per span, and the bar owns the span it closed.** `BarAggregator` gains `push_tick(trade_ts, price)`, `_last_tick_ts`, `_last_bar_span_end` and `_AggState.open_from_tick`; a tick opens a bucket when there is no observation, otherwise sets `close` and extends `high`/`low` and never touches `open`/`volume`/`ts`; `push` records the span it closed, takes `open` from its own first bar when the open came from a tick, and **retains the bucket it just closed (`_closing`)** so a late bar for it completes that bucket's row and is emitted for **that** row — the open candle is never rolled backwards and the bar is never dropped; the two watermarks never interact. Downstream, `_append_bar` upserts by `ts` and `update_live_bar`'s older-`ts` branch **republishes** that series (S-P31-8), so the completed row reaches the painted candle. The one retained slot is enough because the bar stream is ordered: a bar for the open bucket proves no older bar can still arrive, which is why that case clears `_closing`. Rationale: `push`'s dedupe is bar-timestamped (`:217`) and the row identity is the bucket start everywhere downstream (`_append_bar`'s `series[-1]`, `update_live_bar`'s `ts`, the bridge's `(series, ts)` key), so a tick path that reused either would either drop the next bar or create a second row — the two ghosts D106 names. Separating the watermarks is the only way both "the bar lands after any number of ticks" and "a stale tick is ignored" can hold at once. Alternative: one watermark for both (rejected — D106 rule 6: it drops the bar); a tick-carries-its-own-dedupe-in-the-session (rejected — the bar/tick merge is per time-frame state, which only the aggregator owns). | `[new in P31]` — implements D105, D106 rules 1–5, `AC-D105.1`, `AC-D106.1`–`.3`, Journeys 86 and 88, A253, R192, R195, R199 |
+| S-P31-2 | **The tick's time is the session clock, with an explicit seam for the rule.** `on_tick_price(req_id, price, trade_ts=None)` times the tick as `trade_ts` when supplied and as `self._wall_now()` otherwise; the ordering rule (never rewrite a bar-owned span, never apply an older tick) is enforced by the aggregator against `_last_bar_span_end`/`_last_tick_ts`. Rationale: `tickPrice` carries no timestamp (FI-P31-1), and `_wall_now` is already the session's fake-clock seam wired by `MainWindow` (`:1129`) — so production gets a receipt clock that the bucket math already speaks, and a fixture can supply a pre-outage time to prove the staleness rule at all. Alternative: `reqTickByTickData` + `tickByTickAllLast` (rejected — a new request shape, a new callback and a second ingress for a sub-second ordering refinement; a requirement change); no time argument (rejected — the required staleness assertion would be unobservable, i.e. an AC no test could fail). | `[new in P31]` — implements D106 rule 2, `AC-D106.4`, Journey 91 step 4, R198; records FI-P31-1 |
+| S-P31-3 | **One line per distinct symbol, acquired after the bar line and refused first.** The session owns `_tick_req_id` and acquires through the unchanged guard + `req_mkt_data`, registers under `S0_TICKS` with `reissue`/`rebind`, defers a `PacingExceeded` through one single-shot retry (`_tick_retry_pending`), **never raises** (a `PacingExceeded` is deferred, `IBKRNotReady`/`ValueError` return, and any other exception is logged and contained inside `_subscribe_tick`, so the tick line can never break the bar line or the load path), and never retries a budget refusal; `_md_line_count` counts the line; a third retire resolver cancels a superseded line on replay. Rationale: the session *is* the per-symbol owner (D108), so one line per session is one per symbol by construction and no window can open a second; acquiring after `_subscribe_rt` is what makes "the tick line is the thing refused, never the bar line" an ordering fact; and registering under a tag the replay already names costs nothing and keeps the option-leg pattern (`:2468-2555`) the only shape of a market-data line in the tree. Alternative: acquire from the window per view (rejected — a line per window, the multiplied-lines defect D107 names); a separate manager for tick lines (rejected — a second subscription-lifecycle implementation); retrying a refusal on a timer (rejected — "no retry loop", `AC-D107.3`). | `[new in P31]` — implements D107, `AC-D107.1`–`.3`, Journey 89, A251, R193; `[extends P26/D71: the S0_TICKS tag the replay has always named gains its first registrant and its retire resolver — the all-or-nothing pass itself is unchanged]` |
+| S-P31-4 | **The lease is the bars' refcount, gated on views.** `_sync_tick_line()` acquires iff `self._views` is non-empty **and** `_rt_holders > 0`, and releases otherwise; it is called at the end of `ensure_rt_subscribed`, `release_rt`, `detach_view` and `teardown`. Rationale: `ensure_rt_subscribed`/`release_rt` are the only hold API and the pop-out's `_hold_acquired` latch is the only acquisition record (D49.2/D68 — the session's API is deliberately owner-less and must not be "improved"), so the tick line can ride them only as a derived predicate; the `views` term is what excludes a headless monitor (A252) without a second counter that could disagree with the first. Alternative: a separate `ensure_tick_subscribed`/`release_tick` pair called by each view (rejected — a second hold discipline to keep symmetric, and every attach/detach site would need it); an owner-keyed hold API (rejected — `tests/test_p13_hold_fix.py` fences the plain integer). | `[new in P31]` — implements D109, `AC-D109.1`/`.2`, Journey 90, A252, R197 |
+| S-P31-5 | **Ticks fan out through `bar_updated`; the alarm and price path is never entered.** The tick ingress emits `bar_updated(current_bar(), is_new)` after `_stamp_partial` + `_append_bar`'s `ts`-keyed upsert into the session's series (the same rule the bar path now uses), and skips the emit when the displayed candle would not move. Rationale: `bar_updated` has exactly two consumers, both of which only re-render a view, so the shared-session fan-out is the bar path's existing property ("main live, pop-outs 5 s" cannot happen); `_on_aggregated_bar` is the only place alarms, the burst baseline, trigger persistence and `_last_chart_price` live, and `AC-D105.3` requires a tick to reach none of them — the separation is the criterion. Writing the series first is what makes `current_bar()`, a mid-bucket attach and a pop-out agree, and the fan-out iterates the session's aggregators — i.e. exactly the timeframes that symbol has loaded (D105) — so a closed view's still-resident aggregator costs one in-memory push and no page op. Alternative: route ticks through `_on_aggregated_bar` with a flag (rejected — a boolean that gates four side effects is exactly how the next reader reintroduces one); a new `tick_bar_updated` signal (rejected — a second signal every view slot would have to learn, for a payload identical to the existing one). | `[new in P31]` — implements D105, D108, `AC-D105.3`, `AC-D108.1`/`.2`, Journeys 86/87, A253, A256, R196; `[extends D24/D28.2: the shared session's one forming-bar signal carries ticks — no window or pop-out code changes]` |
+| S-P31-6 | **The replay log keeps one live entry per `(series, ts)`.** `send_ops` applies **one rule over both entry shapes**: a `LIVE_OPS` key rewrites its existing `_op_log` slot (verified against the slot first) instead of appending, and a `set_bars`/`set_volume`/`clear` for a series **drops that series' earlier entries** (live slots and any older replace) before it is appended — leaving the newest replace plus the live entries that followed it; directives (no `series`) keep plain arrival order; the live index is rebuilt from the survivors after any drop, and `release_resources` clears it with the log. Rationale: with per-tick `update_bar` ops the log grows at the tick rate and `handle_page_ready` replays it whole on every renderer recovery (DG134), so the recovery cost would be set by market activity; `update_bar` sets the whole row, so last-wins per key is idempotent — the same rule the page coalescer already applies — and a replace **resets** its series in both reconstructions (`apply_ops_to_bars` and the page's `mergeRows`/`setData`), so dropping what it supersedes changes nothing that replay produces. The result is bounded by one series' worth of rows per series however many boundaries pass: N republishes leave a constant-length log (P31-03's N-boundary case asserts it, and asserts the replay equals the uncompacted sequence's). Alternative: leave the log append-only and accept the growth (rejected — a measured ~2 ops per tick per view; a live session would carry millions of entries and a multi-second recovery); do not log tick ops (rejected — breaks D99/DG134's "every accepted op is in the log" single source and paints a stale forming bar after a recovery); keep the replaces append-only and accept the growth (rejected — 390 full-series entries a session per series; RC-13); keep the newest *two* replaces per series (rejected — a bound chosen to satisfy a test rather than a rule, and still two series' worth of rows). | `[revises P25: D69/S-P25-5 — _op_log keeps every accepted op → one live entry per (series, ts)]`; implements F4/DG140's "the bridge is the only rate control", `AC-D105.2`'s bound; protects R194 |
+| S-P31-7 | **A tick-line error is silence, not an error state.** `_on_session_tick_price` routes by a tick-only reqId map; `_on_error` recognises a tick reqId and logs at debug with no status line and no retry; `stream_health` stays bar-fed. Rationale: F1/A256/DG137 — the bars are the floor, a dead tick line degrades to today's cadence, and the bar badge must not be reachable from a tick; keeping the tick reqIds out of `_req_to_session` is what leaves the bar/historical error semantics of `:3179-3196` untouched. Alternative: register tick reqIds in the shared table (rejected — its `else` branch would hand a tick error to `on_historical_error`); surface a transient message per tick error (rejected — a new error state no requirement asks for, and a storm risk). | `[new in P31]` — implements F1, A256, `AC-D105.3`'s liveness half, Journey 91, DG137, R198; `[extends D27.4/P28: the stream-health authority stays the bar subscription]` |
+| S-P31-8 | **A completed older row rides a replace, not an update.** `update_live_bar`'s `bar.ts < last.ts` branch replaces the row in `_bars` and calls `set_series(self._mode, list(self._bars))`, which emits `set_bars` + `set_volume` for that timeframe (and a `set_partial` only on a marker transition); no `update_bar` is emitted for a completed row. Rationale: the page's live `update_bar` path is `chart.js::upsertRow` → `series.update(row)` (`chart.js:1818`), and the bundled Lightweight Charts throws `Cannot update oldest data, last time=…, new time=…` for a time older than the series' last — `applyOps` catches it around the whole envelope (`chart.js:1338-1344`), so an older-`ts` op would abort the rest of the batch and leave the visible candle uncorrected (RC-9). `applyRows` → `setData` is the path the page already uses for every reload: order-free, marker-resetting (`applyPartialMarker`), and it recomputes the whole series, which is also the only way the completed row's heikin value gets its true predecessor and the forming row's heikin value is re-sent after its predecessor changed (RC-10). Cost is bounded to one replace per boundary per timeframe per view and only when a bar loses the race (AR-P31-15). Alternative: pass `historicalUpdate=true` from `upsertRow` for an older time (rejected — edits the hot live path at three update sites, requires a fake that models the library's guard, throws on a non-existent point, and still needs the heikin work done in the view); send a per-row HA pair for the old and forming rows (rejected — a second HA implementation at an index, for a value `build_series_ops` already computes exactly). | `[new in P31]` — implements D106 rule 2/3/4's "the bar is applied when it arrives" on the page, `AC-D106.1`–`.3`, RC-9, RC-10; `[revises nothing: `update_live_bar`'s signature, its same-`ts`/newer-`ts` branches and `set_series` are unchanged; the phase's one transport is the same `send_ops`]` |
