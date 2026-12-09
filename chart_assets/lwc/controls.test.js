@@ -892,6 +892,58 @@ test("(j) every price series keeps a callable provider through pin and Reset", (
   }
 });
 
+// Q-97 regression (the Q-88 defect): the library calls
+// `autoscaleInfoProvider` with its own `baseImplementation` and reads a
+// `null` return as "this series has no autoscale info" — it does NOT mean
+// "use the default". Returning null unpinned therefore excluded every price
+// series from autoscaling (the right axis parked on the empty-series default
+// while the bars rendered, and coordinateToPrice fell outside the series).
+// The installed provider must forward to the library's base when unpinned and
+// shadow it only while a magnifier pin is set.
+test("(j) the provider forwards to the library's base implementation when unpinned", () => {
+  const { page, els, fakeChart } = boot();
+  seedBars(page, 60);
+  const priceSeries = () =>
+    fakeChart.created.filter((s) => s._kind === "price");
+  const sentinel = { priceRange: { min: 1, max: 2 } };
+  const base = () => sentinel;
+
+  assert.equal(priceSeries().length, 3,
+    "candles, line and area are the three price series");
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "the provider is a function on every price series");
+    assert.deepEqual(handle._autoscaleProvider(base), sentinel,
+      "unpinned: the provider forwards to the library's base implementation");
+  }
+
+  enterZoom(page);
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+
+  // Simulate the library's autoscale pass: CALL the recorded provider with
+  // the base implementation it would pass.
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "a pin never swaps the option for a non-function");
+    const answer = handle._autoscaleProvider(base);
+    assert.deepEqual(answer.priceRange, { min: 103, max: 104 },
+      "pinned: the pin shadows the library's base implementation");
+    assert.notDeepEqual(answer, sentinel,
+      "pinned: the sentinel is never returned");
+  }
+
+  els["control-reset"].click();
+
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "Reset never assigns null to the option");
+    assert.deepEqual(handle._autoscaleProvider(base), sentinel,
+      "after Reset: the provider forwards to the library's base again");
+  }
+});
+
 test("(j) the cluster is disabled with no bars and enabled after a load", () => {
   const { page, els } = boot();
   const cluster = [

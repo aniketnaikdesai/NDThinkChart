@@ -1255,11 +1255,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   var AUTOSCALE_INFO_PROVIDER_KEY = "autoscale" + "InfoProvider";
 
   /* Q-89: the single provider installed on candleSeries/lineSeries/
-   * areaSeries at init. Returning `null` is the documented "fall back to
-   * normal autoscale" — the library calls this during every autoscale pass,
-   * so it must always be a function. Q-90: the pin value is validated, not
-   * trusted — `null`, `{}` and `{min: NaN, max: NaN}` all read as "no pin",
-   * never as a malformed price range handed to the library. */
+   * areaSeries at init. Q-97: the library calls it with its own
+   * `baseImplementation` and reads a `null` return as "this series has no
+   * autoscale info" — NOT as "use the default" — so an unpinned provider
+   * MUST forward to that base or every price series is excluded from
+   * autoscaling (the axis parked on the empty-series default while bars
+   * rendered). The provider stays a function for the life of the page.
+   * Q-90: the pin value is validated, not trusted — `null`, `{}` and
+   * `{min: NaN, max: NaN}` all read as "no pin", never as a malformed price
+   * range handed to the library. */
   function priceRangeFromPin(pin) {
     if (!pin || typeof pin !== "object") return null;
     var lo = Number(pin.min);
@@ -1268,8 +1272,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     return { priceRange: { min: lo, max: hi } };
   }
 
-  function priceAutoscaleProvider() {
-    return priceRangeFromPin(pricePin);
+  function priceAutoscaleProvider(baseImplementation) {
+    var pinned = priceRangeFromPin(pricePin);
+    if (pinned) return pinned;
+    return (typeof baseImplementation === "function")
+      ? baseImplementation()
+      : null;
   }
 
   function installPriceProvider(series) {
@@ -1299,7 +1307,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   }
 
   /* Q-89: Reset (and a new symbol) drop the pin and re-arm the price axis.
-   * The provider stays installed — it now returns null (normal autoscale). */
+   * Q-97: the provider stays installed and now forwards to the library's own
+   * base implementation (normal autoscale). */
   function clearPricePin() {
     pricePin = null;
     try {
