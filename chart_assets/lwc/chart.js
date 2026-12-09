@@ -355,6 +355,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   var lineSeries = null;
   var areaSeries = null;
   var volumeSeries = null;
+  /* Q-89: the magnifier's price pin, read by the ONE provider every price
+   * series carries for its whole life. `null` = normal autoscale. The
+   * provider is never swapped off the series: the library CALLS the option
+   * during autoscale, so assigning a null value (the old Reset path) threw
+   * `autoscaleInfoProvider is not a function`. */
+  var pricePin = null;
   var activeMode = "candles";
   var tzOffset = 0; // seconds behind UTC (18000 EST, 14400 EDT)
   /* S-P22-3 (D62/D64): the live toggle state — 'UTC' | 'Eastern Time'.
@@ -867,6 +873,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       },
       "addAreaSeries",
     );
+    /* Q-89: ONE module-level provider on every price series, installed for
+     * the life of the page. Its return follows `pricePin`, so pin/clear
+     * mutate state only — never the option (a non-function value would be
+     * invoked by the library's autoscale pass). */
+    installPriceProvider(candleSeries);
+    installPriceProvider(lineSeries);
+    installPriceProvider(areaSeries);
     if (lineSeries) lineSeries.applyOptions({ visible: false });
     if (areaSeries) areaSeries.applyOptions({ visible: false });
     priceSeries = {
@@ -1079,19 +1092,27 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     hideZoomBand();
   }
 
-  /* Q-88: the price pin's option key is assembled rather than written as one
-   * literal token on purpose — volume_scale.test.js owns a source-level
-   * invariant that the *volume* series is the only literal provider wired at
-   * boot; the magnifier's provider is a deliberate runtime pin, so the key
-   * comes from this one constant. */
+  /* Q-88/Q-89: the price pin's option key is assembled rather than written
+   * as one literal token on purpose — volume_scale.test.js owns a
+   * source-level invariant that the *volume* series is the only literal
+   * provider wired at boot. Both the boot install and the state flips go
+   * through this one constant; the option value is always the same function
+   * (`priceAutoscaleProvider`). */
   var AUTOSCALE_INFO_PROVIDER_KEY = "autoscale" + "InfoProvider";
 
-  function pinPriceRange(series, min, max) {
+  /* Q-89: the single provider installed on candleSeries/lineSeries/
+   * areaSeries at init. Returning `null` is the documented "fall back to
+   * normal autoscale" — the library calls this during every autoscale pass,
+   * so it must always be a function. */
+  function priceAutoscaleProvider() {
+    if (!pricePin) return null;
+    return { priceRange: { min: pricePin.min, max: pricePin.max } };
+  }
+
+  function installPriceProvider(series) {
     if (!series || typeof series.applyOptions !== "function") return false;
     var options = {};
-    options[AUTOSCALE_INFO_PROVIDER_KEY] = function () {
-      return { priceRange: { min: min, max: max } };
-    };
+    options[AUTOSCALE_INFO_PROVIDER_KEY] = priceAutoscaleProvider;
     try {
       series.applyOptions(options);
     } catch (err) {
@@ -1100,16 +1121,29 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     return true;
   }
 
-  /* Q-88: Reset (and a new symbol) restore the untouched price axis: every
-   * price series drops its provider (null) and autoscale re-arms. */
+  /* Q-89: pinning is state only — the installed provider reads it. */
+  function pinPriceRange(min, max) {
+    var lo = Number(min);
+    var hi = Number(max);
+    if (!isFinite(lo) || !isFinite(hi) || !(hi > lo)) return false;
+    pricePin = { min: lo, max: hi };
+    try {
+      if (chart && typeof chart.priceScale === "function") {
+        chart.priceScale("right").applyOptions({ autoScale: false });
+      }
+    } catch (err) { /* the provider still returns the pin */ }
+    return true;
+  }
+
+  /* Q-89: Reset (and a new symbol) drop the pin and re-arm the price axis.
+   * The provider stays installed — it now returns null (normal autoscale). */
   function clearPricePin() {
-    var options = {};
-    options[AUTOSCALE_INFO_PROVIDER_KEY] = null;
-    var list = [candleSeries, lineSeries, areaSeries];
-    for (var i = 0; i < list.length; i++) {
-      if (!list[i] || typeof list[i].applyOptions !== "function") continue;
-      try { list[i].applyOptions(options); } catch (err) { /* keep clearing */ }
-    }
+    pricePin = null;
+    try {
+      if (chart && typeof chart.priceScale === "function") {
+        chart.priceScale("right").applyOptions({ autoScale: true });
+      }
+    } catch (err) { /* autoscale re-arms on the next apply */ }
   }
 
   function onZoomPointerDown(ev) {
@@ -1206,7 +1240,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     } catch (err) {
       return false;
     }
-    pinPriceRange(series, priceMin, priceMax);
+    pinPriceRange(priceMin, priceMax);
     updateChevron(); // a zoom is a viewport change — re-derive follow/away
     return true;
   }

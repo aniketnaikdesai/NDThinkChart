@@ -184,12 +184,15 @@ function boot() {
   };
 
   const fakeChart = {
+    created: [],
     timeScale() {
       return timeScale;
     },
     addSeries(ctor, options) {
       const volume = !!(options && options.priceScaleId === "vol");
-      return series(volume ? "volume" : "price");
+      const handle = series(volume ? "volume" : "price");
+      this.created.push(handle);
+      return handle;
     },
     addCandlestickSeries() {
       return series("price");
@@ -765,8 +768,11 @@ test("(j) a near-zero-area drag leaves both axes untouched", () => {
   assert.equal(calls.range.length, 0, "no time zoom was applied");
   assert.deepEqual(page.lwVisibleRange().range, before,
     "the logical range is untouched");
-  assert.equal(page.lwHandles().candles._autoscaleProvider, null,
-    "the price axis is untouched");
+  const provider = page.lwHandles().candles._autoscaleProvider;
+  assert.equal(typeof provider, "function",
+    "the boot provider stays installed (never swapped for null)");
+  assert.equal(provider(), null,
+    "unpinned autoscale falls back to the library's normal range");
 });
 
 test("(j) a drag starting outside the plot does nothing", () => {
@@ -784,7 +790,11 @@ test("(j) a drag starting outside the plot does nothing", () => {
 
   assert.equal(calls.range.length, 0, "no time zoom was applied");
   assert.deepEqual(page.lwVisibleRange().range, before);
-  assert.equal(page.lwHandles().candles._autoscaleProvider, null);
+  const provider = page.lwHandles().candles._autoscaleProvider;
+  assert.equal(typeof provider, "function",
+    "the boot provider stays installed (never swapped for null)");
+  assert.equal(provider(), null,
+    "no pin: the provider falls back to normal autoscale");
 });
 
 test("(j) Reset clears the price pin and restores autoscale", () => {
@@ -803,11 +813,57 @@ test("(j) Reset clears the price pin and restores autoscale", () => {
   rightScale.calls.length = 0;
   els["control-reset"].click();
 
-  assert.equal(page.lwHandles().candles._autoscaleProvider, null,
-    "Reset drops the pin (provider null)");
+  const provider = page.lwHandles().candles._autoscaleProvider;
+  assert.equal(typeof provider, "function",
+    "Reset keeps the one provider installed (never assigns null)");
+  assert.equal(provider(), null,
+    "the provider now returns null — normal autoscale");
   assert.ok(rightScale.calls.some((options) => options &&
     options.autoScale === true), "Reset re-arms price autoscale");
   assert.equal(rightScale.autoScale, true);
+});
+
+// Q-89 regression: the library CALLS whatever `autoscaleInfoProvider` holds on
+// every autoscale pass. The old Reset path assigned null, so that call threw
+// "this.yn.autoscaleInfoProvider is not a function". The option must stay a
+// function on every price series, and the call itself must return a range
+// while pinned and null (normal autoscale) once cleared.
+test("(j) every price series keeps a callable provider through pin and Reset", () => {
+  const { page, els, fakeChart } = boot();
+  seedBars(page, 60);
+  const priceSeries = () => fakeChart.created.filter((s) => s._kind === "price");
+
+  assert.equal(priceSeries().length, 3,
+    "candles, line and area are the three price series");
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "the provider is installed on every price series at boot");
+    assert.equal(handle._autoscaleProvider(), null,
+      "unpinned autoscale falls back to the library's normal range");
+  }
+
+  enterZoom(page);
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+
+  // Simulate the library's autoscale pass: CALL the recorded provider.
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "a pin never swaps the option for a non-function");
+    assert.deepEqual(handle._autoscaleProvider().priceRange,
+      { min: 103, max: 104 },
+      "the autoscale pass receives the pinned band");
+  }
+
+  els["control-reset"].click();
+
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "Reset never assigns null to the option");
+    assert.equal(handle._autoscaleProvider(), null,
+      "Reset returns every price series to normal autoscale");
+  }
 });
 
 test("(j) the cluster is disabled with no bars and enabled after a load", () => {
