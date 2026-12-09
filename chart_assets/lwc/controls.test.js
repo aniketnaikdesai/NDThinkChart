@@ -226,6 +226,10 @@ function boot() {
     },
   };
 
+  // D3: the pointer capture surface. Real pointer capture is a browser API;
+  // the stub records the calls so the suite can assert the capture is taken
+  // at press and released through the one teardown funnel.
+  const pointerCalls = [];
   const chartEl = {
     tagName: "DIV",
     clientWidth: PAGE_WIDTH,
@@ -236,6 +240,12 @@ function boot() {
     },
     fire(type, ev) {
       (this.listeners[type] || []).forEach((fn) => fn(ev || {}));
+    },
+    setPointerCapture(pointerId) {
+      pointerCalls.push({ kind: "capture", pointerId });
+    },
+    releasePointerCapture(pointerId) {
+      pointerCalls.push({ kind: "release", pointerId });
     },
     blur() {},
     appendChild() {},
@@ -307,7 +317,7 @@ function boot() {
 
   return {
     page, els, calls, scale, bridge, windowStub, documentStub,
-    rightScale, fakeChart,
+    rightScale, fakeChart, pointerCalls,
   };
 }
 
@@ -1641,3 +1651,111 @@ for (const item of D4_CASES) {
       "the following release adds no price pin");
   });
 }
+
+// ── D3: a release outside the window must not strand the selection ─────────
+//
+// The chart-bound `pointerup` never fires when the drag leaves the window and
+// releases there, so the band stayed painted and the next press started from
+// a stale origin. Pointer capture is the primary guard (press captures, the
+// one teardown funnel releases); the buttons:0 move is the net; losing the
+// capture cancels rather than applies.
+
+test("(D3) pointerdown captures; pointerup applies once, releases and clears the band", () => {
+  const { page, els, calls, pointerCalls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+  pointerCalls.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100, pointerId: 7 });
+  assert.deepEqual(pointerCalls, [{ kind: "capture", pointerId: 7 }],
+    "the press captured the pointer");
+  assert.ok(page.lwZoomProbe().selection, "the drag is live");
+
+  els.chart.fire("pointermove", {
+    clientX: 200, clientY: 200, pointerId: 7, buttons: 1,
+  });
+  assert.equal(calls.range.length, 0, "a held move keeps painting");
+  assert.ok(page.lwZoomProbe().band, "the band is painted");
+
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200, pointerId: 7 });
+
+  assert.equal(calls.range.length, 1, "the release applies the zoom exactly once");
+  assert.deepEqual(calls.range[0], { from: 10, to: 20 });
+  assert.deepEqual(pointerCalls, [
+    { kind: "capture", pointerId: 7 },
+    { kind: "release", pointerId: 7 },
+  ], "the one funnel released the capture");
+  assert.equal(page.lwZoomProbe().band, null, "the band clears on release");
+  assert.equal(page.lwZoomProbe().selection, null, "the selection is dropped");
+});
+
+test("(D3) lostpointercapture mid-drag cancels: no view change, no pin, later release inert", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  const before = page.lwVisibleRange().range;
+  calls.range.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100, pointerId: 9 });
+  els.chart.fire("pointermove", {
+    clientX: 200, clientY: 200, pointerId: 9, buttons: 1,
+  });
+  assert.ok(page.lwZoomProbe().selection, "the drag is live");
+
+  els.chart.fire("lostpointercapture", { pointerId: 9 });
+
+  assert.equal(page.lwZoomProbe().selection, null, "capture loss drops the drag");
+  assert.equal(page.lwZoomProbe().band, null, "the band is removed");
+  assert.deepEqual(page.lwVisibleRange().range, before, "the view is untouched");
+  assert.equal(calls.range.length, 0, "capture loss never applies the drag");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "capture loss never pins the price scale");
+
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200, pointerId: 9 });
+  assert.equal(calls.range.length, 0, "the later pointerup is inert");
+});
+
+test("(D3) pointermove with buttons: 0 completes the lost release once", () => {
+  const { page, els, calls, pointerCalls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+  pointerCalls.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100, pointerId: 11 });
+  els.chart.fire("pointermove", {
+    clientX: 200, clientY: 200, pointerId: 11, buttons: 0,
+  });
+
+  assert.equal(calls.range.length, 1,
+    "the explicit released button completes the gesture");
+  assert.deepEqual(calls.range[0], { from: 10, to: 20 });
+  assert.equal(page.lwZoomProbe().selection, null, "the selection is dropped");
+  assert.equal(page.lwZoomProbe().band, null, "the band is removed");
+  assert.deepEqual(pointerCalls, [
+    { kind: "capture", pointerId: 11 },
+    { kind: "release", pointerId: 11 },
+  ], "completing the gesture releases the capture");
+
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200, pointerId: 11 });
+  assert.equal(calls.range.length, 1, "the following pointerup is inert");
+});
+
+test("(D3) pointermove without buttons keeps painting (synthetic events)", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 150, clientY: 150 });
+
+  assert.equal(page.lwZoomProbe().selection.startX, 100,
+    "the drag is still live");
+  assert.equal(page.lwZoomProbe().band.width, "50px", "the band follows the move");
+  assert.equal(calls.range.length, 0, "no range is applied mid-drag");
+
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.equal(page.lwZoomProbe().band.width, "100px", "moves keep painting");
+});

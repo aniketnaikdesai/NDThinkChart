@@ -393,8 +393,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   /* Q-87/Q-88: the magnifier's drag-to-zoom selection. The page only *reads*
    * routerState.mode === "ZOOMING" and reports the intent; the Python router
    * remains the single authority that enters/exits the mode. */
-  var zoomSelection = null; // { startX, startY } while a drag is in flight
+  var zoomSelection = null; // { startX, startY, pointerId } while dragging
   var zoomBandEl = null;    // the translucent selection rectangle (lazy)
+  /* D3: the pointer the magnifier drag captured at press, released from the
+   * one teardown funnel (hideZoomBand) so a drag that leaves the window still
+   * delivers its release. Null when no capture is held. */
+  var zoomCaptureId = null;
   /* Q-93: the one-shot new-symbol signal. The explicit `symbol_change`
    * interaction intent arms it; the next candles replace consumes it. It is
    * the ONLY new-symbol signal — the absence of a `same_symbol` directive is
@@ -1204,9 +1208,32 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     el.style.display = "block";
   }
 
+  /* D3: pointer capture is the primary lost-release guard. Every selection
+   * exit (release, cancel, symbol change, pointercancel, right-click) funnels
+   * through hideZoomBand, so the one explicit release lives here. Both callers
+   * null `zoomSelection` before hiding, which makes the `lostpointercapture`
+   * the explicit release fires inert. Guarded like the capture: the node
+   * harness's element may not implement it, and an already-lost capture
+   * throws NotFoundError. */
+  function releaseZoomCapture() {
+    var id = zoomCaptureId;
+    zoomCaptureId = null;
+    if (id === null || id === undefined) return false;
+    if (!chartEl || typeof chartEl.releasePointerCapture !== "function") {
+      return false;
+    }
+    try {
+      chartEl.releasePointerCapture(id);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
   function hideZoomBand() {
     var el = zoomBandEl;
     zoomBandEl = null;
+    releaseZoomCapture();
     if (!el) return;
     if (el.style) el.style.display = "none";
     if (el.parentNode && typeof el.parentNode.removeChild === "function") {
@@ -1296,13 +1323,34 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     var y = Number(ev && ev.clientY);
     if (!isFinite(x) || !isFinite(y)) return false;
     if (!zoomPointInPlot(x, y)) return false;
-    zoomSelection = { startX: x, startY: y };
+    var pointerId = (ev && typeof ev.pointerId === "number") ? ev.pointerId : null;
+    zoomSelection = { startX: x, startY: y, pointerId: pointerId };
     positionZoomBand(x, y, x, y);
+    /* D3: capture the pointer so the release is still delivered here when the
+     * drag leaves the window. Synthetic node events carry no pointerId, and
+     * setPointerCapture throws NotFoundError for an inactive pointer — both
+     * are guarded; the buttons net below covers a capture that never took. */
+    if (pointerId !== null && chartEl &&
+        typeof chartEl.setPointerCapture === "function") {
+      try {
+        chartEl.setPointerCapture(pointerId);
+        zoomCaptureId = pointerId;
+      } catch (err) { /* capture is best-effort */ }
+    }
     return true;
   }
 
   function onZoomPointerMove(ev) {
     if (!zoomSelection) return false;
+    /* D3 lost-release net (the gestures.js dragButtonHeld idiom): a move that
+     * reports the primary button is no longer held while a selection is live
+     * means the pointerup happened off-window. Complete the gesture through
+     * the one release path — it applies the selection and releases the
+     * capture. Synthetic node events omit `buttons`, so only an explicit
+     * release completes; every other move keeps painting. */
+    if (ev && typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+      return onZoomPointerUp(ev);
+    }
     var x = Number(ev && ev.clientX);
     var y = Number(ev && ev.clientY);
     if (!isFinite(x) || !isFinite(y)) return false;
@@ -1401,6 +1449,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     el.addEventListener("pointerup", onZoomPointerUp);
     el.addEventListener("pointercancel", function () {
       cancelZoomSelection();
+    });
+    /* D3: capture loss is not a user release — cancel the drag so nothing is
+     * applied and the view is untouched. The explicit release in
+     * hideZoomBand already cleared the id, so the event it fires is inert. */
+    el.addEventListener("lostpointercapture", function () {
+      zoomCaptureId = null;
+      if (zoomSelection) cancelZoomSelection();
     });
     /* Q-88: right-click cancels an in-flight drag without touching the view
      * (and never opens a context menu over a live selection). */
