@@ -554,6 +554,16 @@ test("(h) a new-symbol replace re-arms the right price scale onto the new prices
   rightScale.range = { min: 99, max: 106 };
   rightScale.calls.length = 0;
 
+  // Q-93: the new-symbol signal is the explicit intent, not the missing
+  // `same_symbol` directive — drive it before the replace, as production does.
+  const intent = page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{
+      op: "router_mode", mode: "IDLE", intent: "symbol_change", refused: false,
+    }],
+  });
+  assert.equal(intent.error, null);
+
   seedBars(page, 40, 7000); // symbol B, no same_symbol continuity directive
 
   const rows = page.lwSnapshot().candles;
@@ -1139,6 +1149,15 @@ test("(C) a new-symbol replace mid-drag drops the selection and pin", () => {
   assert.ok(page.lwZoomProbe().selection, "the drag is live");
 
   calls.range.length = 0;
+  // Q-93: arm the explicit symbol-change intent before the replace — a
+  // no-directive replace alone is not a symbol change.
+  const intent = page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{
+      op: "router_mode", mode: "ZOOMING", intent: "symbol_change",
+    }],
+  });
+  assert.equal(intent.error, null);
   seedBars(page, 30, 7000); // symbol B, no same_symbol continuity
 
   assert.equal(page.lwZoomProbe().selection, null,
@@ -1340,6 +1359,198 @@ test("(G) a throwing applyRouterOp does not leave the magnifier unlatched", () =
     "the later router op still reached the gesture layer");
   assert.equal(result.applied, 1,
     "the throwing op is not applied; the clean latch op is");
+});
+
+// ── Q-92 / D1: commit the snapshot only after the series accepted the rows ──
+
+// Seed a volume replace through the real ops path, keeping times inside the
+// candle window so one visible-range override prices both series.
+function seedVolumeRows(page, n, base, value) {
+  const ts = [];
+  const values = [];
+  for (let i = 0; i < n; i++) {
+    ts.push(base + i * 300);
+    values.push(value + i);
+  }
+  const result = page.lwApplyOps({
+    v: 1,
+    ops: [{ op: "set_volume", series: "volume", cols: { ts, value: values } }],
+  });
+  assert.equal(result.error, null, "volume seed applies");
+  return { ts, values };
+}
+
+function candleReplaceOp(ts) {
+  return {
+    op: "set_bars",
+    series: "candles",
+    cols: {
+      ts,
+      open: ts.map((_, i) => 101 + i),
+      high: ts.map((_, i) => 102 + i),
+      low: ts.map((_, i) => 100 + i),
+      close: ts.map((_, i) => 101.5 + i),
+    },
+  };
+}
+
+test("(D1) a throwing candle setData commits neither snapshot nor series", () => {
+  const { page } = boot();
+  seedBars(page, 10);
+  const candles = page.lwHandles().candles;
+  const oldRows = candles._rows.slice();
+  const oldLen = page.lwSnapshot().candles.length;
+  const oldNewest = page.lwVisibleRange().newestSlot;
+  assert.equal(oldLen, 10);
+
+  const realSetData = candles.setData;
+  candles.setData = () => { throw new Error("candle setData boom"); };
+
+  const ts = [17000003000, 17000003300, 17000003600];
+  const result = page.lwApplyOps({ v: 1, ops: [candleReplaceOp(ts)] });
+
+  assert.match(result.error, /candle setData boom/,
+    "the throwing replace is reported");
+  assert.equal(page.lwSnapshot().candles.length, oldLen,
+    "the snapshot keeps the old rows");
+  assert.equal(page.lwVisibleRange().newestSlot, oldNewest,
+    "the newest slot is unchanged");
+  assert.deepEqual(candles._rows, oldRows,
+    "the series never received the rejected rows");
+
+  candles.setData = realSetData;
+});
+
+test("(D1) after a failed replace a later update_bar keeps snapshot and series in step", () => {
+  const { page } = boot();
+  seedBars(page, 10);
+  const candles = page.lwHandles().candles;
+
+  const realSetData = candles.setData;
+  candles.setData = () => { throw new Error("candle setData boom"); };
+  const rejected = page.lwApplyOps({
+    v: 1,
+    ops: [candleReplaceOp([17000003000, 17000003300, 17000003600])],
+  });
+  assert.match(rejected.error, /candle setData boom/);
+  candles.setData = realSetData;
+
+  // The rejected rows are 3 phantom slots in the broken shape; the live tick
+  // lands on the first phantom time, so the series and the snapshot diverge.
+  const tick = page.lwApplyOps({
+    v: 1,
+    ops: [{
+      op: "update_bar",
+      series: "candles",
+      cols: {
+        ts: [17000003000], open: [101], high: [102], low: [100], close: [101.5],
+      },
+    }],
+  });
+  assert.equal(tick.error, null);
+
+  const snap = page.lwSnapshot().candles;
+  const rows = candles._rows;
+  assert.equal(snap.length, rows.length,
+    "the snapshot and the series carry the same bar count");
+  assert.equal(snap[snap.length - 1].time, rows[rows.length - 1].time,
+    "both end on the same bar");
+});
+
+test("(D1) a throwing volume setData leaves volume state; the candle replace lands", () => {
+  const { page, fakeChart } = boot();
+  seedBars(page, 10);
+  const seeded = seedVolumeRows(page, 5, 1700000000, 100);
+  const scale = fakeChart.timeScale();
+  const realGetVisibleRange = scale.getVisibleRange;
+  scale.getVisibleRange = () => ({
+    from: seeded.ts[0], to: seeded.ts[seeded.ts.length - 1],
+  });
+
+  try {
+    const beforeVolume = page.lwSnapshot().volume;
+    const beforeRange = page.lwVolumeRange();
+    assert.ok(beforeRange.maxValue > 100, "the seeded pane prices its bars");
+    const volume = page.lwHandles().volume;
+    const oldSeriesRows = volume._rows.slice();
+    const realSetData = volume.setData;
+    volume.setData = () => { throw new Error("volume setData boom"); };
+
+    const candleTs = [17000003000, 17000003300, 17000003600];
+    const result = page.lwApplyOps({
+      v: 1,
+      ops: [
+        {
+          op: "set_volume",
+          series: "volume",
+          cols: {
+            ts: seeded.ts.slice(), value: [200, 300, 400, 500, 600],
+          },
+        },
+        candleReplaceOp(candleTs),
+      ],
+    });
+
+    assert.match(result.error, /volume setData boom/,
+      "the throwing volume op is reported");
+    assert.deepEqual(page.lwSnapshot().volume, beforeVolume,
+      "the volume snapshot is untouched");
+    assert.deepEqual(page.lwVolumeRange(), beforeRange,
+      "the pane range is unchanged");
+    assert.deepEqual(volume._rows, oldSeriesRows,
+      "the volume series kept its old rows");
+    assert.equal(page.lwSnapshot().candles.length, 3,
+      "the candle replace later in the envelope landed");
+    assert.equal(page.lwHandles().candles._rows.length, 3,
+      "the candle series really received the new rows");
+
+    volume.setData = realSetData;
+  } finally {
+    scale.getVisibleRange = realGetVisibleRange;
+  }
+});
+
+test("(D1) the volume provider reads the pending rows during setData", () => {
+  const { page, fakeChart } = boot();
+  seedBars(page, 5);
+  const seeded = seedVolumeRows(page, 5, 1700000000, 100);
+  const scale = fakeChart.timeScale();
+  const realGetVisibleRange = scale.getVisibleRange;
+  scale.getVisibleRange = () => ({
+    from: seeded.ts[0], to: seeded.ts[seeded.ts.length - 1],
+  });
+
+  try {
+    const volume = page.lwHandles().volume;
+    const realSetData = volume.setData;
+    let seenDuring = null;
+    volume.setData = function (rows) {
+      seenDuring = page.lwVolumeRange();
+      return realSetData.call(this, rows);
+    };
+
+    const result = page.lwApplyOps({
+      v: 1,
+      ops: [{
+        op: "set_volume",
+        series: "volume",
+        cols: {
+          ts: seeded.ts.slice(), value: [200, 300, 400, 500, 600],
+        },
+      }],
+    });
+    assert.equal(result.error, null);
+
+    const expected = { minValue: 0, maxValue: 600 * 1.1 };
+    assert.deepEqual(seenDuring, expected,
+      "the provider called inside setData sees the NEW rows' ceiling");
+    assert.deepEqual(page.lwVolumeRange(), expected,
+      "the committed snapshot prices the same range");
+
+    volume.setData = realSetData;
+  } finally {
+    scale.getVisibleRange = realGetVisibleRange;
+  }
 });
 
 test("(G) a bad set_timezone is terminal for its op; the channel continues", () => {

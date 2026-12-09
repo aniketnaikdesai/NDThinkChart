@@ -368,6 +368,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * plain UTC math through the scalar (boot seed compatible). */
   var tzMode = "UTC";
   var snapshot = { candles: [], volume: [] }; // last applied rows per series
+  /* D1 (Q-92): the volume pane's autoscale provider legitimately reads the
+   * snapshot DURING `setData`, but the snapshot now commits only after the
+   * series accepts the rows. `applyRows` publishes the pending rows here for
+   * the duration of that one `setData` call (cleared in `finally`);
+   * `currentVolumeRange` prefers it while non-null. One reader, one writer —
+   * never a second source of truth. */
+  var pendingVolumeRows = null;
   /* S-P25-2 (D67.2): one marked time for the partial marker — moved by
    * ``set_partial {partial: true}``, cleared by ``partial: false`` only on a
    * match, and re-applied after every rows application. The plugin handle is
@@ -388,6 +395,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * remains the single authority that enters/exits the mode. */
   var zoomSelection = null; // { startX, startY } while a drag is in flight
   var zoomBandEl = null;    // the translucent selection rectangle (lazy)
+  /* Q-93: the one-shot new-symbol signal. The explicit `symbol_change`
+   * interaction intent arms it; the next candles replace consumes it. It is
+   * the ONLY new-symbol signal — the absence of a `same_symbol` directive is
+   * not one (hole republishes and prefetch chunks carry no directive either),
+   * so treating that absence as a symbol change broke the away-landing hold. */
+  var pendingSymbolChange = false;
   /* D101/Q-88: the mounted zoom/reset cluster handles — their disabled state
    * follows the live bar snapshot (no bars -> no zoom/reset target). */
   var controlButtons = [];
@@ -536,6 +549,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       ? scale.getVisibleRange()
       : null;
     if (!range) return { minValue: 0, maxValue: VOLUME_NICE_FLOOR };
+    /* D1: during a volume `setData` the snapshot is deliberately still the
+     * old rows; price the provider from the pending replace instead. */
+    if (pendingVolumeRows !== null) {
+      return volumeScaleRange(pendingVolumeRows, range.from, range.to);
+    }
     return volumeScaleRange(snapshot.volume, range.from, range.to);
   }
 
@@ -714,6 +732,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
              * new symbol's scale. */
             try {
               if (op.intent === "symbol_change") {
+                /* Q-93: arm the one-shot flag the next candles replace
+                 * consumes — the explicit intent is the new-symbol signal,
+                 * never a `same_symbol`-less replace on its own. */
+                pendingSymbolChange = true;
                 cancelZoomSelection();
                 resetPriceScaleAutoscale();
                 fitToWidth();
@@ -2309,11 +2331,17 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
        * sequence. The caller (the bridge slot) catches around applyOps. */
       throw new Error(liveError || "update_bar failed");
     }
-    /* Q-86: a new-symbol full replace replaces the series while the chart is
-     * briefly empty, so the right price scale keeps the previous ticker's
-     * range. Re-arm autoscale before the landing below (which frames the new
-     * series). Never for a tick or a same-symbol / P31 boundary republish. */
-    var newSymbolReplace = candlesReplaced && !preservesViewport;
+    /* Q-86/Q-93: a new-symbol full replace replaces the series while the
+     * chart is briefly empty, so the right price scale keeps the previous
+     * ticker's range. Re-arm autoscale before the landing below (which frames
+     * the new series). The signal is the explicit `symbol_change` intent's
+     * one-shot flag consumed by this replace — NOT the absence of a
+     * `same_symbol` directive: hole republishes and prefetch chunks carry no
+     * directive either, and treating them as symbol changes fit the viewport
+     * under a user who was scrolled away (S-P21-5/D60). Never for a tick or a
+     * same-symbol / P31 boundary republish. */
+    var newSymbolReplace = candlesReplaced && pendingSymbolChange;
+    if (candlesReplaced) pendingSymbolChange = false;
     if (newSymbolReplace) {
       /* Q-90: a new symbol's full replace invalidates an in-flight magnifier
        * drag too — its release must not re-pin the new ticker's scale. */
@@ -2444,14 +2472,46 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       : seriesRows("candles", rows);
     /* The snapshot is the real series: placeholders are rendering-only and
      * must not inflate the bar count the page reports (Q-20). */
-    setSnapshot(series, barRows(series, rows));
+    var next = barRows(series, rows);
     var target = seriesFor(series);
-    if (target) target.setData(display);
+    /* D1 (Q-92): `setData` is the commit gate. The snapshot stays untouched
+     * until the series has accepted the display rows, so a thrown setData
+     * leaves no phantom rows for a later upsert to merge against. When there
+     * is no target (probe/harness boot) the accepted rows commit anyway. */
+    if (target) {
+      /* The volume provider runs inside setData and must see the rows being
+       * committed, not the previous snapshot (see `pendingVolumeRows`). */
+      if (series === "volume") pendingVolumeRows = next;
+      try {
+        target.setData(display);
+      } finally {
+        if (series === "volume") pendingVolumeRows = null;
+      }
+    }
+    setSnapshot(series, next);
+    /* D1: post-commit decorations are best-effort — a derived-series failure
+     * must not mark an op failed after the rows landed. */
     if (series === "candles" && (activeMode === "line" || activeMode === "area")) {
-      applyMode(activeMode); // refresh the derived close-leg series
+      try {
+        applyMode(activeMode); // refresh the derived close-leg series
+      } catch (err) {
+        if (typeof console !== "undefined" &&
+            typeof console.warn === "function") {
+          console.warn("lwBridge: line/area refresh failed after rows landed", err);
+        }
+      }
     }
     /* S-P25-2: a replace restores the one marker over the new rows. */
-    if (series === "candles") applyPartialMarker();
+    if (series === "candles") {
+      try {
+        applyPartialMarker();
+      } catch (err) {
+        if (typeof console !== "undefined" &&
+            typeof console.warn === "function") {
+          console.warn("lwBridge: partial marker failed after rows landed", err);
+        }
+      }
+    }
   }
 
   function upsertRow(series, row) {
@@ -2473,9 +2533,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
           },
         },
       ]);
-      setSnapshot("candles", next);
+      /* D1 (Q-92): the live series update is the commit gate — the snapshot
+       * follows the series, never leads it. */
       var target = seriesFor("candles");
       if (target) target.update(whitespace ? { time: row.time } : row);
+      setSnapshot("candles", next);
       if (activeMode === "line" || activeMode === "area") {
         var derived = seriesFor("candles");
         if (derived && derived !== target) {
@@ -2502,7 +2564,6 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
           },
         ]
       );
-      setSnapshot("volume", vnext);
       if (volumeSeries) {
         var candle = null;
         for (var i = 0; i < snapshot.candles.length; i++) {
@@ -2523,6 +2584,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
           });
         }
       }
+      /* D1 (Q-92): the series update is the commit gate (see applyRows). */
+      setSnapshot("volume", vnext);
     }
   }
 
