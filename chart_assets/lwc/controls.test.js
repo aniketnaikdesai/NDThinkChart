@@ -108,6 +108,10 @@ function boot() {
       if (options && options.autoScale === true) {
         this.autoScale = true;
         this.recompute();
+      } else if (options && options.autoScale === false) {
+        /* Q-90: the real scale honours `autoScale: false` (the magnifier pin
+         * turns autoscale off). Model it so the sequence can be asserted. */
+        this.autoScale = false;
       }
     },
   };
@@ -692,6 +696,8 @@ test("(i) Esc mid-drag cancels only the drag: band gone, mode kept, view intact"
   // A release after the cancel is inert.
   els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
   assert.equal(calls.range.length, 0, "the cancelled drag never zooms");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "the cancelled drag never pins the price scale");
 });
 
 test("(i) right-click mid-drag cancels the drag and nothing else", () => {
@@ -891,4 +897,359 @@ test("(j) the cluster is disabled with no bars and enabled after a load", () => 
   for (const id of cluster) {
     assert.equal(els[id].disabled, true, id + " disables again on a clear");
   }
+});
+
+// ── Q-90 adversarial battery ──────────────────────────────────────────────
+//
+// These cases audit the page after the Q-86..Q-89 control / magnifier /
+// price-pin work. They drive the real chart.js and gestures.js; every fix the
+// battery exposes ships with its regression here.
+
+// (A) Envelope isolation: a throwing op must be reported and skipped, while
+// the remaining ops in the same envelope still land. This is the Q-88 shape:
+// the candle `setData` threw inside autoscale and every later op died,
+// leaving an empty price pane over a rendered volume pane.
+test("(A) a throwing op is isolated and later ops in the envelope land", () => {
+  const { page, calls } = boot();
+  const candles = page.lwHandles().candles;
+  candles.setData = () => {
+    throw new Error("candle setData boom");
+  };
+  calls.range.length = 0;
+
+  const ts = [1700000000, 1700000300];
+  const result = page.lwApplyOps({
+    v: 1,
+    ops: [
+      {
+        op: "set_bars", series: "candles",
+        cols: {
+          ts,
+          open: [100, 101],
+          high: [101, 102],
+          low: [99, 100],
+          close: [100.5, 101.5],
+        },
+      },
+      {
+        op: "set_volume", series: "volume",
+        cols: { ts, value: [10, 20] },
+      },
+    ],
+  });
+
+  assert.match(result.error, /set_bars/,
+    "the failing op is named in the envelope result");
+  assert.match(result.error, /candle setData boom/,
+    "the exception is reported, not swallowed");
+  assert.equal(page.lwSnapshot().volume.length, 2,
+    "the volume op later in the same envelope still applied");
+  assert.equal(page.lwHandles().volume._rows.length, 2,
+    "the volume series really received its rows");
+});
+
+// (B) Provider robustness: the installed provider stays a function on every
+// price series and a junk live pin (`null`, `{}`, NaN range) is "no pin",
+// never a malformed range the library would consume.
+test("(B) the installed provider is callable and copes with junk pins", () => {
+  const { page, fakeChart } = boot();
+  const priceSeries = () => fakeChart.created.filter((s) => s._kind === "price");
+  assert.equal(priceSeries().length, 3);
+  for (const handle of priceSeries()) {
+    assert.equal(typeof handle._autoscaleProvider, "function",
+      "every price series carries a callable provider");
+  }
+
+  const probe = page.lwPricePinProbe;
+  assert.equal(probe(null).range, null, "null pin is normal autoscale");
+  assert.equal(probe({}).range, null, "{} pin is normal autoscale");
+  assert.equal(probe({ min: NaN, max: NaN }).range, null,
+    "a NaN pin is normal autoscale");
+
+  const pinned = probe({ min: 103, max: 104 });
+  assert.deepEqual(pinned.range, { priceRange: { min: 103, max: 104 } });
+  for (const handle of priceSeries()) {
+    assert.deepEqual(handle._autoscaleProvider(),
+      { priceRange: { min: 103, max: 104 } },
+      "the installed provider reads the valid pin");
+  }
+
+  probe(null);
+  for (const handle of priceSeries()) {
+    assert.equal(handle._autoscaleProvider(), null,
+      "clearing the pin returns the provider to normal autoscale");
+  }
+});
+
+// (C) Magnifier: a right-to-left / bottom-to-top drag is the same valid
+// rectangle as the left-to-right / top-to-bottom one.
+test("(C) a reversed drag is a valid rectangle", () => {
+  const { page, els, calls, rightScale } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointermove", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointerup", { clientX: 100, clientY: 100 });
+
+  assert.deepEqual(calls.range, [{ from: 10, to: 20 }],
+    "the time span is sorted and applied once");
+  assert.deepEqual(page.lwHandles().candles._autoscaleProvider().priceRange,
+    { min: 103, max: 104 }, "the price span is sorted too");
+  assert.equal(rightScale.autoScale, false, "the price scale is pinned");
+});
+
+// (C) A second pointerup after a valid release is inert.
+test("(C) a double pointerup applies the zoom exactly once", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+
+  assert.equal(calls.range.length, 1, "only the first release zooms");
+});
+
+// (C) pointercancel mid-drag abandons the selection: no zoom, no pin.
+test("(C) pointercancel mid-drag cancels without touching the view", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+  const before = page.lwVisibleRange().range;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwZoomProbe().selection, "the drag is live");
+
+  els.chart.fire("pointercancel", {});
+
+  assert.equal(page.lwZoomProbe().selection, null, "the selection is dropped");
+  assert.equal(page.lwZoomProbe().band, null, "the band is removed");
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(calls.range.length, 0, "a cancelled drag never zooms");
+  assert.deepEqual(page.lwVisibleRange().range, before, "the view is intact");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "a cancelled drag never pins the price scale");
+});
+
+// (C) Reset mid-drag invalidates the in-flight selection. Before the fix the
+// release after Reset re-applied the stale rectangle and re-pinned the scale.
+test("(C) Reset mid-drag cancels the selection and the release is inert", () => {
+  const { page, els, calls, rightScale } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwZoomProbe().selection, "the drag is live");
+
+  els["control-reset"].click();
+
+  assert.equal(page.lwZoomProbe().selection, null,
+    "Reset drops the in-flight selection");
+  assert.equal(page.lwZoomProbe().band, null, "Reset removes the band");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "Reset leaves the price scale unpinned");
+  assert.equal(rightScale.autoScale, true, "Reset re-armed autoscale");
+
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(calls.range.length, 0,
+    "the release after Reset never re-zooms the reset view");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "the release after Reset never re-pins the price scale");
+});
+
+// (C) A drag while no bars are loaded is inert: nothing to zoom, nothing to
+// pin. (The channel can still enter ZOOMING; the gesture must refuse.)
+test("(C) a drag with no bars changes nothing", () => {
+  const { page, els, calls, rightScale } = boot();
+  enterZoom(page);
+  calls.range.length = 0;
+
+  assert.doesNotThrow(() => {
+    els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+    els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+    els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  });
+
+  assert.equal(calls.range.length, 0, "no time zoom without bars");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "no price pin without bars");
+  assert.equal(rightScale.autoScale, true, "autoscale stays armed");
+});
+
+// (C) A symbol change while ZOOMING drops the pin and any in-flight drag.
+test("(C) a symbol change while ZOOMING clears the pin and selection", () => {
+  const { page, els, rightScale } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.deepEqual(page.lwHandles().candles._autoscaleProvider().priceRange,
+    { min: 103, max: 104 }, "the first zoom pinned the scale");
+  assert.equal(rightScale.autoScale, false);
+
+  // A second drag is in flight when the symbol change lands.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwZoomProbe().selection, "the drag is live");
+
+  const result = page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{
+      op: "router_mode", mode: "ZOOMING", intent: "symbol_change",
+    }],
+  });
+  assert.equal(result.error, null);
+  assert.equal(page.lwZoomProbe().selection, null,
+    "the symbol change drops the in-flight drag");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "the previous ticker's pin is gone");
+  assert.equal(rightScale.autoScale, true, "autoscale is re-armed");
+
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "the release after the symbol change never re-pins");
+});
+
+// (C) The same guarantee on the data path: a new-symbol full replace landing
+// while a magnifier drag is live drops the selection and the old ticker's pin.
+test("(C) a new-symbol replace mid-drag drops the selection and pin", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwHandles().candles._autoscaleProvider(),
+    "the first zoom pinned the scale");
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwZoomProbe().selection, "the drag is live");
+
+  calls.range.length = 0;
+  seedBars(page, 30, 7000); // symbol B, no same_symbol continuity
+
+  assert.equal(page.lwZoomProbe().selection, null,
+    "the new-symbol replace drops the in-flight drag");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "the new-symbol replace drops the previous pin");
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "the release after the replace never re-pins");
+});
+
+// (D) The whole price-scale sequence: load autoscales and covers the data,
+// the magnifier disables autoscale, Reset re-arms it, a symbol change re-arms
+// it again.
+test("(D) the price-scale sequence through load, zoom, Reset and symbol change", () => {
+  const { page, els, rightScale } = boot();
+  seedBars(page, 60);
+  const rows = page.lwSnapshot().candles;
+  const low = Math.min(...rows.map((row) => row.low));
+  const high = Math.max(...rows.map((row) => row.high));
+
+  assert.equal(rightScale.autoScale, true, "a plain load autoscales");
+  assert.ok(rightScale.range &&
+    rightScale.range.min <= low && rightScale.range.max >= high,
+    "the plain-load range covers the loaded data");
+
+  enterZoom(page);
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(rightScale.autoScale, false, "a magnifier zoom disables autoscale");
+  assert.deepEqual(page.lwHandles().candles._autoscaleProvider().priceRange,
+    { min: 103, max: 104 });
+
+  els["control-reset"].click();
+  assert.equal(rightScale.autoScale, true, "Reset re-arms autoscale");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "Reset drops the pin");
+  assert.ok(rightScale.range &&
+    rightScale.range.min <= low && rightScale.range.max >= high,
+    "the re-armed range covers the data again");
+
+  // Pin once more, then change symbol while still in ZOOMING.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(rightScale.autoScale, false, "the second zoom pins again");
+
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{
+      op: "router_mode", mode: "ZOOMING", intent: "symbol_change",
+    }],
+  });
+  assert.equal(rightScale.autoScale, true, "a symbol change re-arms autoscale");
+  assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+    "a symbol change drops the previous pin");
+  assert.ok(rightScale.range &&
+    rightScale.range.min <= low && rightScale.range.max >= high,
+    "the re-armed range still covers the data");
+});
+
+// (E) Controls: a press before the page is ready (no bridge) and the disabled
+// cluster with no bars are inert — they never throw and never move the view.
+test("(E) presses with no bridge / no bars are inert and never throw", () => {
+  const { page, els, calls, scale, windowStub } = boot();
+  delete windowStub.lwBridge; // page not ready / offscreen bridge absent
+  const cluster = [
+    "control-zoom-out",
+    "control-zoom-in",
+    "control-magnifier",
+    "control-reset",
+  ];
+
+  assert.equal(scale.range, null);
+  for (const id of cluster) {
+    assert.equal(els[id].disabled, true, id + " is disabled with no bars");
+  }
+  calls.range.length = 0;
+
+  assert.doesNotThrow(() => {
+    for (const id of cluster) els[id].click();
+  }, "no press may throw without a bridge");
+
+  assert.equal(calls.range.length, 0, "no press moved the viewport");
+  assert.equal(scale.range, null, "the viewport is still unset");
+  assert.equal(page.lwZoomProbe().selection, null);
+});
+
+// (F) Replay: the interaction log is durable state, not a step list. Replaying
+// it must never re-apply a zoom step (no setVisibleLogicalRange).
+test("(F) replaying the interaction log never re-applies a zoom step", () => {
+  const { page, calls } = boot();
+  seedBars(page, 60);
+  calls.range.length = 0;
+
+  const log = {
+    v: 1,
+    ops: [
+      { op: "router_mode", mode: "ZOOMING" },
+      { op: "zoom", step: 1 },
+      { op: "zoom", step: -1 },
+      { op: "reset_view", mode: "IDLE" },
+    ],
+  };
+
+  const first = page.lwApplyChannel("interaction", log);
+  const second = page.lwApplyChannel("interaction", log);
+
+  assert.equal(first.error, null);
+  assert.equal(second.error, null);
+  assert.equal(calls.range.length, 0,
+    "no setVisibleLogicalRange ran while replaying the log");
 });

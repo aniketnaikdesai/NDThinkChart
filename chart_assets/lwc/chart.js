@@ -668,8 +668,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
           /* Q-86: a symbol change must not keep the previous ticker's right
            * price range. Re-arm autoscale and reframe on the intent only —
            * the same hook the new-symbol full replace uses. Ticks and P31
-           * boundary republishes never reach this op. */
+           * boundary republishes never reach this op. Q-90: a symbol change
+           * also invalidates an in-flight magnifier drag; the release that
+           * follows must never re-pin the new symbol's scale. */
           if (op.intent === "symbol_change") {
+            cancelZoomSelection();
             resetPriceScaleAutoscale();
             fitToWidth();
           }
@@ -1103,10 +1106,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   /* Q-89: the single provider installed on candleSeries/lineSeries/
    * areaSeries at init. Returning `null` is the documented "fall back to
    * normal autoscale" — the library calls this during every autoscale pass,
-   * so it must always be a function. */
+   * so it must always be a function. Q-90: the pin value is validated, not
+   * trusted — `null`, `{}` and `{min: NaN, max: NaN}` all read as "no pin",
+   * never as a malformed price range handed to the library. */
+  function priceRangeFromPin(pin) {
+    if (!pin || typeof pin !== "object") return null;
+    var lo = Number(pin.min);
+    var hi = Number(pin.max);
+    if (!isFinite(lo) || !isFinite(hi) || !(hi > lo)) return null;
+    return { priceRange: { min: lo, max: hi } };
+  }
+
   function priceAutoscaleProvider() {
-    if (!pricePin) return null;
-    return { priceRange: { min: pricePin.min, max: pricePin.max } };
+    return priceRangeFromPin(pricePin);
   }
 
   function installPriceProvider(series) {
@@ -1708,6 +1720,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
             zoom(range, controlId === "zoom-in" ? 0.8 : 1.25);
           }
         } else if (controlId === "reset") {
+          /* Q-90: a Reset pressed mid-drag invalidates the in-flight
+           * selection. Without this the release that follows the Reset
+           * re-applies the stale rectangle: it re-zooms the freshly reset
+           * view and pins the price scale again. */
+          cancelZoomSelection();
           /* Q-88: Reset restores the untouched price axis too — drop the
            * magnifier's pin and re-arm autoscale before the frame. */
           clearPricePin();
@@ -2123,52 +2140,98 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
      * same-symbol replace (including a P31 boundary / hole republish) and a
      * live upsert must never re-arm price autoscale. */
     var candlesReplaced = false;
+    /* Q-90: per-op isolation. A single throwing op must not lose the rest of
+     * the envelope — the Q-88 null-provider TypeError inside `setData` is
+     * exactly how a candle replace could die while the volume op later in the
+     * same envelope never ran (empty candles over a rendered histogram). Each
+     * op is reported and skipped; the remaining ops still apply. */
+    var opErrors = [];
+    /* Q-90 + P31-T3-10: a full replace is self-contained, so one failing
+     * replace must not lose other series' replaces (the Q-88 `setData` case).
+     * A live `update_bar` sequence is different: its ops are ordered, so a
+     * rejected live shape (the library's "Cannot update oldest data" guard)
+     * invalidates the rest of the live sequence. Keep that P31 contract —
+     * later upserts are skipped and the first live error is rethrown after
+     * the loop, exactly as before — while still isolating replace failures. */
+    var liveSequenceFailed = false;
+    var liveError = null;
     for (var i = 0; i < env.ops.length; i++) {
       var op = env.ops[i];
-      if (op && typeof op === "object" && op.op === "set_visible_range" &&
-          op.range && typeof op.range === "object") {
-        freshFrame = op;
-        applied++;
-        continue;
-      }
-      /* S-P25-2 (D67.2): the partial-marker directive is lifted before the
-       * series application, mirroring the fresh-frame branch — it names one
-       * time and a boolean, never a series. `partial: true` moves the single
-       * mark; `partial: false` clears it only on a matching time. */
-      if (op && typeof op === "object" && op.op === "set_partial") {
-        if (op.partial === true) {
-          partialMarkedTs = op.ts;
-        } else if (partialMarkedTs !== null && op.ts === partialMarkedTs) {
-          partialMarkedTs = null;
+      var isUpsertOp = !!(op && typeof op === "object" &&
+        op.op === "update_bar");
+      try {
+        if (op && typeof op === "object" && op.op === "set_visible_range" &&
+            op.range && typeof op.range === "object") {
+          freshFrame = op;
+          applied++;
+          continue;
+        }
+        /* S-P25-2 (D67.2): the partial-marker directive is lifted before the
+         * series application, mirroring the fresh-frame branch — it names one
+         * time and a boolean, never a series. `partial: true` moves the single
+         * mark; `partial: false` clears it only on a matching time. */
+        if (op && typeof op === "object" && op.op === "set_partial") {
+          if (op.partial === true) {
+            partialMarkedTs = op.ts;
+          } else if (partialMarkedTs !== null && op.ts === partialMarkedTs) {
+            partialMarkedTs = null;
+          }
+          applied++;
+          continue;
+        }
+        var kind = describeOp(op);
+        if (kind.action === "ignore") continue;
+        if (kind.action === "clear") {
+          applyRows(op.series, []);
+          sawReplace = true;
+          applied++;
+          continue;
+        }
+        if (kind.mode) applyMode(kind.mode);
+        var rows = window.LwEnvelope.rowsOf(op);
+        if (kind.action === "upsert") {
+          if (liveSequenceFailed) continue;
+          upsertRow(op.series, rows[0]);
+        } else {
+          applyRows(op.series, rows);
+          sawReplace = true;
+          if (op.series === "candles") candlesReplaced = true;
         }
         applied++;
-        continue;
+      } catch (opErr) {
+        var opName = (op && typeof op === "object" && op.op)
+          ? String(op.op)
+          : "op";
+        var opMessage = opName + ": " +
+          String((opErr && opErr.message) || opErr);
+        opErrors.push(opMessage);
+        if (isUpsertOp) {
+          liveSequenceFailed = true;
+          if (!liveError) liveError = opMessage;
+        }
+        if (typeof console !== "undefined" &&
+            typeof console.warn === "function") {
+          console.warn("lwBridge: applyOps op " + i + " (" + opName +
+            ") failed; continuing", opErr);
+        }
       }
-      var kind = describeOp(op);
-      if (kind.action === "ignore") continue;
-      if (kind.action === "clear") {
-        applyRows(op.series, []);
-        sawReplace = true;
-        applied++;
-        continue;
-      }
-      if (kind.mode) applyMode(kind.mode);
-      var rows = window.LwEnvelope.rowsOf(op);
-      if (kind.action === "upsert") {
-        upsertRow(op.series, rows[0]);
-      } else {
-        applyRows(op.series, rows);
-        sawReplace = true;
-        if (op.series === "candles") candlesReplaced = true;
-      }
-      applied++;
+    }
+    if (liveSequenceFailed) {
+      /* P31-T3-10 / AC-D106.2: the rejected live shape still aborts the live
+       * sequence. The caller (the bridge slot) catches around applyOps. */
+      throw new Error(liveError || "update_bar failed");
     }
     /* Q-86: a new-symbol full replace replaces the series while the chart is
      * briefly empty, so the right price scale keeps the previous ticker's
      * range. Re-arm autoscale before the landing below (which frames the new
      * series). Never for a tick or a same-symbol / P31 boundary republish. */
     var newSymbolReplace = candlesReplaced && !preservesViewport;
-    if (newSymbolReplace) resetPriceScaleAutoscale();
+    if (newSymbolReplace) {
+      /* Q-90: a new symbol's full replace invalidates an in-flight magnifier
+       * drag too — its release must not re-pin the new ticker's scale. */
+      cancelZoomSelection();
+      resetPriceScaleAutoscale();
+    }
     /* S-P21-1 (D60.1): the unconditional refit is gone — it was the yank. A
      * same-symbol full replace re-applies the pre-replace range (S-P11-3),
      * shifted right by the envelope newest-slot delta while following so the
@@ -2281,7 +2344,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     /* Q-88: the cluster's disabled state follows the live snapshot — a load
      * enables it, a clear disables it again. */
     updateControlAvailability();
-    return { applied: applied, error: null };
+    return {
+      applied: applied,
+      error: opErrors.length ? opErrors.join("; ") : null,
+    };
   }
 
   function applyRows(series, rows) {
@@ -2511,6 +2577,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       candles: candleSeries,
       volume: volumeSeries,
     };
+  };
+  /* Q-90: the price provider's junk-pin evidence surface. With an argument it
+   * replaces the live pin (so the node suite can hand the installed provider
+   * `null`, `{}` or `{min: NaN, max: NaN}`); with no argument it only reports
+   * the current pin. The returned `range` is the exact provider answer. */
+  window.lwPricePinProbe = function (pin) {
+    if (arguments.length) pricePin = pin;
+    return { pin: pricePin, range: priceAutoscaleProvider() };
   };
   window.lwRouterState = function () {
     return { mode: routerState.mode, tool: routerState.tool };
