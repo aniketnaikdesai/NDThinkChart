@@ -16,7 +16,7 @@ const read = (name) => readFileSync(path.join(DIR, name), "utf8");
 // Page harness: boot the real chart.js browser glue in-process against a
 // stubbed document and a fake LightweightCharts 5.x tree. The fake captures
 // the live formatter closures the apply re-applies (AC3 evidence) and
-// records range re-assertions (the forced tick re-render), mirroring the
+// records logical-range writes (the apply must make none), mirroring the
 // chart.test.js page idiom.
 const fakeState = { range: null, count: 0, tickFmt: null, timeFmt: null, ranges: [] };
 function fakeTimeScale() {
@@ -217,7 +217,8 @@ describe("P22-T3-AC1: live tz apply re-labels every tick (page path)", () => {
     const rangeBefore = page.lwVisibleRange().range;
     fakeState.ranges.length = 0;
     applyMode("Eastern Time");
-    assert.ok(fakeState.ranges.length >= 1, "logical range re-asserted (re-render forced)");
+    assert.equal(fakeState.ranges.length, 0,
+      "no logical range write: the formatter apply alone re-renders");
     assert.deepEqual(page.lwVisibleRange().range, rangeBefore, "viewport bit-identical");
   });
 

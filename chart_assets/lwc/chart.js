@@ -1560,12 +1560,20 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
 
   /* S-P22-3: live tz apply — the P22-T2 `set_timezone` op's page leg.
    * Contract: set tzOffset, re-apply tickMarkFormatter +
-   * localization.timeFormatter, force tick re-render. Both formatters are
-   * the shared `formatTick` path, so axis and cursor time move together.
-   * The re-render forces the library to re-run the formatters by
-   * re-asserting the current logical range (same from/to — viewport
-   * preserving, follow/away geometry untouched). Unknown modes are refused
-   * (`false`, no state touched). Stored bars are never touched (A185). */
+   * localization.timeFormatter. Both formatters are the shared `formatTick`
+   * path, so axis and cursor time move together.
+   *
+   * Re-applying `tickMarkFormatter` IS the re-render: the library's
+   * `timeScale().applyOptions({tickMarkFormatter})` invalidates its tick
+   * cache (vr -> vc -> Gu.clear in the pinned bundle), so the ticks are
+   * re-formatted on the next paint. An explicit logical-range re-assert is
+   * therefore NOT a repaint — it only risks moving the frame: on a
+   * page-ready replay it can undo a zoom the bar envelope just landed
+   * (including in the 0-width/deferred-frame window where the range read is
+   * a default), and on a live flip it is an unneeded clamp risk on the
+   * user's own range. One rule for replay and live toggle alike: no range
+   * write here, ever. Unknown modes are refused (`false`, no state touched).
+   * Stored bars are never touched (A185). */
   function applyTz(mode) {
     if (mode !== "UTC" && mode !== "Eastern Time") return false;
     tzMode = mode;
@@ -1585,17 +1593,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
           localization: { timeFormatter: timeFormatterFn },
           crosshair: crosshairPageOptions(),
         });
-      } catch (err) { /* formatters stay; the range re-assert still re-renders */ }
-      try {
-        var range = chart.timeScale().getVisibleLogicalRange();
-        if (range && isFinite(Number(range.from)) &&
-            isFinite(Number(range.to)) &&
-            Number(range.to) > Number(range.from)) {
-          chart.timeScale().setVisibleLogicalRange({
-            from: Number(range.from), to: Number(range.to),
-          });
-        }
-      } catch (err) { /* re-render is best-effort only */ }
+      } catch (err) { /* formatters stay; the next paint re-renders them */ }
     }
     return true;
   }

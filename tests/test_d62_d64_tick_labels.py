@@ -297,8 +297,9 @@ def test_p22_t3_ac3_cursor_time_follows_axis(tmp_path, make_window, qapp):
     assert et_page["cursorTime"] == ["11/01 00:30", "11/01 01:30", "11/01 03:00"]
     assert all(a != b for a, b in zip(utc_page["cursorTime"],
                                       et_page["cursorTime"]))
-    # The flip forces a re-render without moving the viewport.
-    assert et_page["rangesReasserted"] >= 1
+    # The flip forces a re-render without moving the viewport — the formatter
+    # apply alone invalidates the tick cache, so no logical range write occurs.
+    assert et_page["rangesReasserted"] == 0
     assert et_page["rangeAfter"] == et_page["rangeBefore"]
 
 

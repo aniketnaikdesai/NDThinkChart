@@ -1,0 +1,1 @@
+- 2026-12-09T22:35:22+00:00 via Q-96: USAGE.md: the magnifier is now a rectangle zoom on both axes — Esc cancels an in-progress drag without moving the view, Reset clears the pinned price range and restores autoscale

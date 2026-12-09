@@ -1283,6 +1283,41 @@ test("(F) replaying the interaction log never re-applies a zoom step", () => {
     "no setVisibleLogicalRange ran while replaying the log");
 });
 
+// Q-96 / D5: the tz apply is durable state too. Applying the whole log twice
+// must not write the logical range — the tickMarkFormatter apply already
+// invalidates the tick cache, so a replay never moves a frame the bar
+// envelope (or the user) just landed. Before the fix the applyTz range
+// re-assert wrote the range on every pass.
+test("(F) replaying a tz log twice never rewrites the logical range", () => {
+  const { page, calls } = boot();
+  seedBars(page, 60);
+  calls.range.length = 0;
+  const utcLabel = page.lwFormatTick(1700000000);
+
+  const log = {
+    v: 1,
+    ops: [
+      { op: "set_timezone", mode: "Eastern Time" },
+      { op: "router_mode", mode: "ZOOMING" },
+      { op: "zoom", step: 1 },
+      { op: "reset_view", mode: "IDLE" },
+    ],
+  };
+
+  const first = page.lwApplyChannel("interaction", log);
+  const second = page.lwApplyChannel("interaction", log);
+
+  assert.equal(first.error, null);
+  assert.equal(second.error, null);
+  assert.equal(calls.range.length, 0,
+    "no setVisibleLogicalRange ran while replaying the log");
+  assert.equal(page.lwTzMode(), "Eastern Time");
+  assert.equal(page.lwFormatTick(1700000000), "11/14 17:13",
+    "ET labels are live after the replay");
+  assert.notEqual(page.lwFormatTick(1700000000), utcLabel,
+    "the label moved off UTC");
+});
+
 // ── Q-91 adversarial battery: per-op isolation in applyChannel ─────────────
 //
 // applyChannel("interaction") drives five independent stages per op
