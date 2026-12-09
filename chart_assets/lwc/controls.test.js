@@ -1253,3 +1253,121 @@ test("(F) replaying the interaction log never re-applies a zoom step", () => {
   assert.equal(calls.range.length, 0,
     "no setVisibleLogicalRange ran while replaying the log");
 });
+
+// ── Q-91 adversarial battery: per-op isolation in applyChannel ─────────────
+//
+// applyChannel("interaction") drives five independent stages per op
+// (set_timezone / router-state write / symbol_change side effects /
+// syncControlState / applyRouterOp). These cases pin the D2 contract: one
+// throwing stage must not skip another stage or the rest of the channel.
+// Before the fix the whole channel was aborted by the first throw, losing the
+// later tz apply and the latch drive.
+
+test("(G) a throwing syncControlState still applies tz and the final latch", () => {
+  const { page, els, windowStub } = boot();
+  const btn = els["control-magnifier"];
+  const interaction = windowStub.LwInteraction;
+  const realSync = interaction.syncControlState;
+  let throwsLeft = 1;
+  interaction.syncControlState = function (op) {
+    if (throwsLeft > 0) {
+      throwsLeft -= 1;
+      throw new Error("latch boom");
+    }
+    return realSync.call(this, op);
+  };
+
+  let result;
+  try {
+    result = page.lwApplyChannel("interaction", {
+      v: 1,
+      ops: [
+        { op: "router_mode", mode: "ZOOMING" },
+        { op: "router_mode", mode: "ZOOMING" },
+        { op: "set_timezone", mode: "Eastern Time" },
+        { op: "router_mode", mode: "IDLE" },
+      ],
+    });
+  } finally {
+    interaction.syncControlState = realSync;
+  }
+
+  assert.match(result.error, /syncControlState/,
+    "the error names the throwing stage");
+  assert.match(result.error, /latch boom/,
+    "the exception is reported, not swallowed");
+  assert.equal(page.lwTzMode(), "Eastern Time",
+    "the later set_timezone op still applied");
+  assert.equal(btn.getAttribute("aria-pressed"), "false",
+    "the final latch op still drove the cluster");
+  assert.equal(result.applied, 3,
+    "every op that completed every stage counts (the thrower does not)");
+});
+
+test("(G) a throwing applyRouterOp does not leave the magnifier unlatched", () => {
+  const { page, els, windowStub } = boot();
+  const btn = els["control-magnifier"];
+  const gestures = windowStub.LwGestures;
+  const realApply = gestures.applyRouterOp;
+  let throwsLeft = 1;
+  gestures.applyRouterOp = function (op) {
+    if (throwsLeft > 0) {
+      throwsLeft -= 1;
+      throw new Error("router boom");
+    }
+    return realApply.call(this, op);
+  };
+
+  let result;
+  try {
+    result = page.lwApplyChannel("interaction", {
+      v: 1,
+      ops: [
+        { op: "zoom", step: 1 },        // the throwing gesture forward
+        { op: "router_mode", mode: "ZOOMING" },
+      ],
+    });
+  } finally {
+    gestures.applyRouterOp = realApply;
+  }
+
+  assert.match(result.error, /applyRouterOp/,
+    "the error names the throwing stage");
+  assert.match(result.error, /router boom/);
+  assert.equal(btn.getAttribute("aria-pressed"), "true",
+    "the latch op after the throw still set the magnifier");
+  assert.equal(page.lwGestureState().panZoomSuppressed, true,
+    "the later router op still reached the gesture layer");
+  assert.equal(result.applied, 1,
+    "the throwing op is not applied; the clean latch op is");
+});
+
+test("(G) a bad set_timezone is terminal for its op; the channel continues", () => {
+  const { page } = boot();
+
+  const result = page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [
+      { op: "set_timezone", mode: "Mars Time" },
+      { op: "router_mode", mode: "ZOOMING" },
+    ],
+  });
+
+  assert.match(result.error, /set_timezone/,
+    "the error names the terminal stage");
+  assert.match(result.error, /Mars Time/);
+  assert.equal(page.lwTzMode(), "UTC", "the bad tz never applied");
+  assert.equal(page.lwRouterState().mode, "ZOOMING",
+    "the next op in the envelope still landed (no early return)");
+  assert.equal(result.applied, 1,
+    "the rejected tz op does not count; the router op does");
+
+  // Terminal means terminal: a lone bad tz op must not leak its `mode` key
+  // into routerState.mode either.
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "set_timezone", mode: "Mars Time" }],
+  });
+  assert.equal(page.lwRouterState().mode, "ZOOMING",
+    "the bad tz op's mode never reached the router state");
+});

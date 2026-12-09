@@ -638,61 +638,149 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
         /* Record the router mode/tool the Python router published, then hand
          * every op to the gesture layer (Q-32): the alarm half lives in
          * gestures.js so pan/zoom suppression and the preview stay in one
-         * place. */
+         * place.
+         *
+         * Q-91 / D2: per-op, per-stage isolation. The loop drives five
+         * independent stages per op and they fail differently:
+         *   1 set_timezone        — consumed here, never forwarded to the
+         *                           gesture layer; a bad mode is terminal for
+         *                           the op (it must not leak `op.mode` into
+         *                           routerState.mode below);
+         *   2 router-state write  — this page's own mode/tool mirror;
+         *   3 symbol_change       — cancels the drag, re-arms autoscale, fits;
+         *   4 syncControlState    — the restored cluster's latch;
+         *   5 applyRouterOp       — the gesture layer (suppression/preview).
+         * Stage 4 throwing must not skip stage 5 (a stale gesture forward
+         * leaves panZoomSuppressed on = an unpannable chart), and stage 5
+         * throwing must not skip stage 4 (an unlatched magnifier over a live
+         * ZOOMING router). Each stage is guarded on its own and the whole op
+         * body has a backstop try, so one bad op is reported and skipped
+         * while every other op still lands. No early return: `opErrors`
+         * accumulates and `applied` counts only the ops that completed every
+         * stage cleanly. */
         var gestures = moduleHandle("LwGestures");
+        var opErrors = [];
+        var applied = 0;
         for (var i = 0; i < ops.length; i++) {
           var op = ops[i] || {};
-          /* S-P22-3 (D62/D64 shared leg): the live tz apply — consumed
-           * here, never forwarded to the gesture layer (a tz op is not a
-           * router op; note its `mode` key must not reach the routerState
-           * assignment below). */
-          if (op.op === "set_timezone") {
-            if (!applyTz(op.mode)) {
-              return { applied: i, error: "unknown timezone mode: " + op.mode };
+          var opOk = true;
+          try {
+            /* Stage 1 (S-P22-3 D62/D64 shared leg): the live tz apply. A tz
+             * op is not a router op — it is consumed here and never reaches
+             * the mode write below. A bad mode records its error and ends
+             * this op (terminal), while the channel continues. */
+            if (op.op === "set_timezone") {
+              var tzError = null;
+              try {
+                if (!applyTz(op.mode)) {
+                  tzError = "unknown timezone mode: " + op.mode;
+                }
+              } catch (tzErr) {
+                tzError = String((tzErr && tzErr.message) || tzErr);
+              }
+              if (tzError !== null) {
+                opOk = false;
+                opErrors.push("interaction op " + i + " set_timezone: " +
+                  tzError);
+              } else {
+                applied++;
+              }
+              continue;
             }
-            continue;
+            /* Stage 2: the page's router-state write. A throw here must not
+             * skip the remaining stages either. */
+            try {
+              if (op.op === "reset_view") {
+                routerState.mode = "IDLE";
+                routerState.tool = "cursor";
+              }
+              if (typeof op.mode === "string") routerState.mode = op.mode;
+              if (typeof op.tool === "string") {
+                routerState.tool = op.tool;
+              } else if (op.intent === "enter_zoom") {
+                routerState.tool = "zoom";
+              } else if (op.intent === "exit_to_idle"
+                         || op.intent === "symbol_change") {
+                routerState.tool = "cursor";
+              }
+            } catch (stateErr) {
+              opOk = false;
+              opErrors.push("interaction op " + i + " router-state: " +
+                String((stateErr && stateErr.message) || stateErr));
+            }
+            /* Stage 3 (Q-86/Q-90): a symbol change must not keep the previous
+             * ticker's right price range, and it invalidates an in-flight
+             * magnifier drag; the release that follows must never re-pin the
+             * new symbol's scale. */
+            try {
+              if (op.intent === "symbol_change") {
+                cancelZoomSelection();
+                resetPriceScaleAutoscale();
+                fitToWidth();
+              }
+            } catch (symbolErr) {
+              opOk = false;
+              opErrors.push("interaction op " + i + " symbol_change: " +
+                String((symbolErr && symbolErr.message) || symbolErr));
+            }
+            /* Stage 4 (D101/S-P30-2): the router mode is durable state —
+             * drive the restored cluster's latch from it. NO consumer is
+             * added for `zoom` / `reset_view`: the viewport change happens at
+             * the click, and _replay_channels replays the whole interaction
+             * log on every page-ready transition, so a replayed STEP would
+             * re-apply. A log replays state, never increments (P29/DG134,
+             * AR-P30-1). This stage runs even if stage 5 below throws, and
+             * vice versa. */
+            try {
+              var li2 = moduleHandle("LwInteraction");
+              if (li2 && typeof li2.syncControlState === "function") {
+                li2.syncControlState(op);
+              }
+            } catch (latchErr) {
+              opOk = false;
+              opErrors.push("interaction op " + i + " syncControlState: " +
+                String((latchErr && latchErr.message) || latchErr));
+            }
+            /* Stage 5 (Q-32): the gesture layer's suppression/preview. A
+             * stale forward after a throw is what leaves the chart unpannable,
+             * so a stage-4 failure never skips this. */
+            try {
+              if (gestures && typeof gestures.applyRouterOp === "function") {
+                gestures.applyRouterOp(op);
+              }
+            } catch (routerErr) {
+              opOk = false;
+              opErrors.push("interaction op " + i + " applyRouterOp: " +
+                String((routerErr && routerErr.message) || routerErr));
+            }
+          } catch (opErr) {
+            /* Backstop: an unforeseen throw costs this op only — even if it
+             * escaped a stage guard. */
+            opOk = false;
+            opErrors.push("interaction op " + i + " (" +
+              String((op && op.op) || "op") + "): " +
+              String((opErr && opErr.message) || opErr));
+            if (typeof console !== "undefined" &&
+                typeof console.warn === "function") {
+              console.warn("lwBridge: applyChannel(interaction) op " + i +
+                " failed; continuing", opErr);
+            }
           }
-          if (op.op === "reset_view") {
-            routerState.mode = "IDLE";
-            routerState.tool = "cursor";
-          }
-          if (typeof op.mode === "string") routerState.mode = op.mode;
-          if (typeof op.tool === "string") {
-            routerState.tool = op.tool;
-          } else if (op.intent === "enter_zoom") {
-            routerState.tool = "zoom";
-          } else if (op.intent === "exit_to_idle"
-                     || op.intent === "symbol_change") {
-            routerState.tool = "cursor";
-          }
-          /* Q-86: a symbol change must not keep the previous ticker's right
-           * price range. Re-arm autoscale and reframe on the intent only —
-           * the same hook the new-symbol full replace uses. Ticks and P31
-           * boundary republishes never reach this op. Q-90: a symbol change
-           * also invalidates an in-flight magnifier drag; the release that
-           * follows must never re-pin the new symbol's scale. */
-          if (op.intent === "symbol_change") {
-            cancelZoomSelection();
-            resetPriceScaleAutoscale();
-            fitToWidth();
-          }
-          /* D101/S-P30-2: the router mode is durable state — drive the
-           * restored cluster's latch from it. NO consumer is added for
-           * `zoom` / `reset_view`: the viewport change happens at the click,
-           * and _replay_channels replays the whole interaction log on every
-           * page-ready transition, so a replayed STEP would re-apply. A log
-           * replays state, never increments (P29/DG134, AR-P30-1). */
-          var li2 = moduleHandle("LwInteraction");
-          if (li2 && typeof li2.syncControlState === "function") {
-            li2.syncControlState(op);
-          }
-          if (gestures && typeof gestures.applyRouterOp === "function") {
-            gestures.applyRouterOp(op);
-          }
+          if (opOk) applied++;
         }
-        /* Q-87: any route out of ZOOMING drops an in-flight selection band. */
-        if (!zoomModeActive()) cancelZoomSelection();
-        return { applied: ops.length, error: null };
+        /* Q-87: any route out of ZOOMING drops an in-flight selection band.
+         * Q-91: guarded — a throwing teardown must not lose the channel
+         * result (the ops above already landed). */
+        try {
+          if (!zoomModeActive()) cancelZoomSelection();
+        } catch (cancelErr) {
+          opErrors.push("interaction cancelZoomSelection: " +
+            String((cancelErr && cancelErr.message) || cancelErr));
+        }
+        return {
+          applied: applied,
+          error: opErrors.length ? opErrors.join("; ") : null,
+        };
       }
       var name;
       if (channel === "studies") name = "LwStudies";
