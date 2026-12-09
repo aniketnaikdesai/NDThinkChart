@@ -293,3 +293,8 @@
 **Category:** Technical Note
 **Finding:** (1) `review_precheck.py` now compares each claimed file against the phase delta (`git diff --name-only <meta.baseline_commit>`) before calling it unchanged — it previously used `git status` only, so every committed task reported "claimed X but git shows no change" (four wasted rounds across P25/P30). `phase_delta_files()` returns None and the old fail-closed behaviour stands when the base is missing. (2) `build_wave.py::_timeline_liveness` no longer returns early on a task-less open entry — a front-stage entry legitimately has no task, and the old early return poisoned EVERY reset in the repo (P31-T1 needed `--force` because of yesterday's entry); it now collects task-less ids and fails only if one is still unclosed. Backups: `*.bak-20261202` beside each script.
 **Source:** P31 rework (ESC-152 class) + P31-T1 reset
+
+### 2026-12-09 — discovered during Build (magnifier / price-axis delta batch Q-86…Q-97)
+**Category:** Known Gotcha
+**Finding:** In the vendored Lightweight Charts bundle, `series.applyOptions({autoscaleInfoProvider})` installs a function the library calls as `provider(baseImplementation)`. Returning `null` from it does **not** mean "use the default autoscale" — it means the series contributes no price range and is *excluded* from autoscaling, so the axis sits at the empty-series default while the data is fine. Always forward to `baseImplementation()` when there is nothing custom to report. Worse, `applyOptions({autoscaleInfoProvider: null})` stores the key and the library *calls* it, throwing `autoscaleInfoProvider is not a function` on every autoscale pass — the option must only ever hold a function.
+**Source:** Tasks Q-88 / Q-89 / Q-97 (D-series delta batch).
