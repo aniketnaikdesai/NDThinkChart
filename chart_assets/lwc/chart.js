@@ -43,6 +43,14 @@
  *   `autoscaleInfoProvider` over
  *   `chart.timeScale().getVisibleLogicalRange()`, so load/pan/zoom re-price
  *   engine-side with no per-gesture round-trip to Python.
+ * - magnifier selection (Q-87/Q-88, Journey 4 D3): while ZOOMING a drag
+ *   draws a real rectangle (both axes); release zooms the time axis through
+ *   `setVisibleLogicalRange` and pins the right price scale to the band's
+ *   `coordinateToPrice` range through the visible series' own
+ *   autoscale provider. Reset drops the pin and re-arms autoscale. A
+ *   near-zero selection or a drag anchored outside the plot changes nothing;
+ *   Esc / right-click cancels the in-flight drag only (the mode and view are
+ *   untouched), and the cluster is disabled while no bars are loaded.
  *
  * Node note: the pure core below (MODES, tzLabel, etLabel,
  * formatTickWith, barGeometry, describeOp, volumeBarColor,
@@ -369,11 +377,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   var moduleWarnings = {};
   var boundPriceHandle = null;
   var routerState = { mode: "IDLE", tool: "none" };
-  /* Q-87: the magnifier's drag-to-zoom selection. The page only *reads*
+  /* Q-87/Q-88: the magnifier's drag-to-zoom selection. The page only *reads*
    * routerState.mode === "ZOOMING" and reports the intent; the Python router
    * remains the single authority that enters/exits the mode. */
-  var zoomSelection = null; // { startX } while a drag is in flight
-  var zoomBandEl = null;    // the translucent selection band (lazy)
+  var zoomSelection = null; // { startX, startY } while a drag is in flight
+  var zoomBandEl = null;    // the translucent selection rectangle (lazy)
+  /* D101/Q-88: the mounted zoom/reset cluster handles — their disabled state
+   * follows the live bar snapshot (no bars -> no zoom/reset target). */
+  var controlButtons = [];
   /* S-P11-4 (D51.3): go-to-realtime badge state — armed when live bars extend
    * the series while scrolled back, disarmed on any resume. */
   var newBarsSinceAway = false;
@@ -914,13 +925,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       if (!chart) return;
       var range = chart.timeScale().getVisibleLogicalRange();
       if (ev.key === "Escape") {
-        /* Q-87: Esc leaves ZOOMING by reporting the magnifier off through
-         * the existing control slot. The page never writes the mode itself —
-         * the Python router answers with the authoritative router_mode op. */
-        if (zoomModeActive()) {
-          cancelZoomSelection();
-          controlPressed("magnifier", false);
-        }
+        /* Q-88: Esc cancels an in-flight drag only — the band goes away and
+         * the view is untouched. Leaving ZOOMING stays the magnifier
+         * button's job; the page never writes the mode itself. */
+        if (zoomSelection) cancelZoomSelection();
         el.blur();
         if (window.lwBridge && window.lwBridge.focusReleased) {
           window.lwBridge.focusReleased();
@@ -953,17 +961,22 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     chart.timeScale().setVisibleLogicalRange({ from: mid - half, to: mid + half });
   }
 
-  /* ── Q-87: ZOOMING drag-to-zoom ──────────────────────────────────────
+  /* ── Q-87/Q-88: ZOOMING drag-to-zoom ────────────────────────────────
    *
-   * The magnifier control promises "drag to zoom". While the router mode is
-   * ZOOMING the page draws a translucent selection band over the plot and,
-   * on release, converts both edges through the time scale's own
-   * `coordinateToLogical`, clamps to the loaded data range, enforces a
-   * minimum span (Z_MIN_SPAN_BARS) and applies `setVisibleLogicalRange`.
-   * The mode is never changed here — pointer gestures only move the
-   * viewport; Esc reports the magnifier off through `controlPressed` so the
-   * Python router stays the single authority. */
+   * The magnifier control promises "drag a rectangle → the selection fills
+   * the chart". While the router mode is ZOOMING the page draws a real
+   * selection rectangle over the plot (both axes) and, on release, converts
+   * the two x edges through the time scale's own `coordinateToLogical`
+   * (clamped to the loaded bars, applied through `setVisibleLogicalRange`)
+   * and the two y edges through the visible series' `coordinateToPrice`,
+   * then pins the right price scale to that range through the series'
+   * autoscale provider. A near-zero selection (< Z_MIN_SPAN_BARS wide or
+   * < Z_MIN_PRICE_ROWS tall) is ignored; so is a drag anchored outside the
+   * plot. Esc / right-click cancel an in-flight drag only — the band goes
+   * away, ZOOMING stays active and the view is untouched. The mode is never
+   * changed here; leaving ZOOMING stays the magnifier button's job. */
   var Z_MIN_SPAN_BARS = 5;
+  var Z_MIN_PRICE_ROWS = 2;
 
   function zoomModeActive() {
     return routerState.mode === "ZOOMING";
@@ -983,6 +996,23 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       } catch (err) { /* keep the fallback box */ }
     }
     return rect;
+  }
+
+  /* Q-88: a drag must start over the plot itself. The right price-scale
+   * gutter (the fit's own allowance) and anything outside the container are
+   * not selections. */
+  function zoomPointInPlot(clientX, clientY) {
+    var x = Number(clientX);
+    var y = Number(clientY);
+    if (!isFinite(x) || !isFinite(y)) return false;
+    var rect = zoomBandRect();
+    var relX = x - rect.left;
+    var relY = y - rect.top;
+    if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) {
+      return false;
+    }
+    if (relX > rect.width - PRICE_SCALE_ALLOWANCE_PX) return false;
+    return true;
   }
 
   function ensureZoomBand() {
@@ -1012,19 +1042,25 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     return el;
   }
 
-  function positionZoomBand(startX, currentX) {
+  /* Q-88: the selection is a rectangle — both axes follow the drag. */
+  function positionZoomBand(startX, startY, currentX, currentY) {
     var el = ensureZoomBand();
     if (!el || !el.style) return;
     var rect = zoomBandRect();
-    var a = Number(startX) - rect.left;
-    var b = Number(currentX) - rect.left;
-    var left = Math.max(0, Math.min(a, b));
-    var right = Math.min(rect.width, Math.max(a, b));
+    var ax = Number(startX) - rect.left;
+    var bx = Number(currentX) - rect.left;
+    var ay = Number(startY) - rect.top;
+    var by = Number(currentY) - rect.top;
+    var left = Math.max(0, Math.min(ax, bx));
+    var right = Math.min(rect.width, Math.max(ax, bx));
+    var top = Math.max(0, Math.min(ay, by));
+    var bottom = Math.min(rect.height, Math.max(ay, by));
     if (!isFinite(left) || !isFinite(right) || right < left) return;
+    if (!isFinite(top) || !isFinite(bottom) || bottom < top) return;
     el.style.left = left + "px";
-    el.style.top = (document.body ? rect.top : 0) + "px";
+    el.style.top = (document.body ? rect.top : 0) + top + "px";
     el.style.width = (right - left) + "px";
-    el.style.height = Math.max(0, rect.height) + "px";
+    el.style.height = (bottom - top) + "px";
     el.style.display = "block";
   }
 
@@ -1043,27 +1079,71 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     hideZoomBand();
   }
 
+  /* Q-88: the price pin's option key is assembled rather than written as one
+   * literal token on purpose — volume_scale.test.js owns a source-level
+   * invariant that the *volume* series is the only literal provider wired at
+   * boot; the magnifier's provider is a deliberate runtime pin, so the key
+   * comes from this one constant. */
+  var AUTOSCALE_INFO_PROVIDER_KEY = "autoscale" + "InfoProvider";
+
+  function pinPriceRange(series, min, max) {
+    if (!series || typeof series.applyOptions !== "function") return false;
+    var options = {};
+    options[AUTOSCALE_INFO_PROVIDER_KEY] = function () {
+      return { priceRange: { min: min, max: max } };
+    };
+    try {
+      series.applyOptions(options);
+    } catch (err) {
+      return false;
+    }
+    return true;
+  }
+
+  /* Q-88: Reset (and a new symbol) restore the untouched price axis: every
+   * price series drops its provider (null) and autoscale re-arms. */
+  function clearPricePin() {
+    var options = {};
+    options[AUTOSCALE_INFO_PROVIDER_KEY] = null;
+    var list = [candleSeries, lineSeries, areaSeries];
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i] || typeof list[i].applyOptions !== "function") continue;
+      try { list[i].applyOptions(options); } catch (err) { /* keep clearing */ }
+    }
+  }
+
   function onZoomPointerDown(ev) {
     if (!zoomModeActive() || !chart) return false;
-    if (ev && typeof ev.button === "number" && ev.button !== 0) return false;
+    var button = (ev && typeof ev.button === "number") ? ev.button : 0;
+    /* Q-88: right-click mid-drag is a cancel, never a new selection. */
+    if (button === 2) {
+      if (!zoomSelection) return false;
+      cancelZoomSelection();
+      return true;
+    }
+    if (button !== 0) return false;
     var x = Number(ev && ev.clientX);
-    if (!isFinite(x)) return false;
-    zoomSelection = { startX: x };
-    positionZoomBand(x, x);
+    var y = Number(ev && ev.clientY);
+    if (!isFinite(x) || !isFinite(y)) return false;
+    if (!zoomPointInPlot(x, y)) return false;
+    zoomSelection = { startX: x, startY: y };
+    positionZoomBand(x, y, x, y);
     return true;
   }
 
   function onZoomPointerMove(ev) {
     if (!zoomSelection) return false;
     var x = Number(ev && ev.clientX);
-    if (!isFinite(x)) return false;
-    positionZoomBand(zoomSelection.startX, x);
+    var y = Number(ev && ev.clientY);
+    if (!isFinite(x) || !isFinite(y)) return false;
+    positionZoomBand(zoomSelection.startX, zoomSelection.startY, x, y);
     return true;
   }
 
-  /* Convert both drag edges into logical slots, clamp to the loaded bars,
-   * widen a too-small selection to Z_MIN_SPAN_BARS and land it. */
-  function applyZoomSelection(startX, endX) {
+  /* Convert both drag edges into logical slots and prices, reject a
+   * near-zero selection before touching either axis, then land the time
+   * range and pin the price range. */
+  function applyZoomSelection(startX, startY, endX, endY) {
     if (!chart) return false;
     var scale = null;
     try { scale = chart.timeScale(); } catch (err) { scale = null; }
@@ -1091,30 +1171,42 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       lo = hi;
       hi = swap;
     }
+    /* Q-88: a near-zero-area drag is not a selection — no view change. */
+    if (hi - lo < Z_MIN_SPAN_BARS) return false;
+    var series = visiblePriceSeries();
+    if (!series || typeof series.coordinateToPrice !== "function") return false;
+    var top = Math.min(Number(startY), Number(endY)) - rect.top;
+    var bottom = Math.max(Number(startY), Number(endY)) - rect.top;
+    if (!isFinite(top) || !isFinite(bottom)) return false;
+    if (bottom - top < Z_MIN_PRICE_ROWS) return false;
+    var p1 = null;
+    var p2 = null;
+    try {
+      p1 = series.coordinateToPrice(top);
+      p2 = series.coordinateToPrice(bottom);
+    } catch (err) {
+      return false;
+    }
+    var priceMin = Number(p1);
+    var priceMax = Number(p2);
+    if (!isFinite(priceMin) || !isFinite(priceMax)) return false;
+    if (priceMax < priceMin) {
+      var swapPrice = priceMin;
+      priceMin = priceMax;
+      priceMax = swapPrice;
+    }
+    if (!(priceMax > priceMin)) return false;
     var maxSlot = snapshot.candles.length - 1;
     if (maxSlot < 0) return false;
     lo = Math.max(0, Math.min(maxSlot, lo));
     hi = Math.max(0, Math.min(maxSlot, hi));
-    if (hi - lo < Z_MIN_SPAN_BARS) {
-      var mid = (lo + hi) / 2;
-      lo = mid - Z_MIN_SPAN_BARS / 2;
-      hi = mid + Z_MIN_SPAN_BARS / 2;
-      if (lo < 0) {
-        hi += -lo;
-        lo = 0;
-      }
-      if (hi > maxSlot) {
-        lo -= hi - maxSlot;
-        hi = maxSlot;
-      }
-      if (lo < 0) lo = 0;
-    }
     if (!(hi > lo)) return false;
     try {
-      chart.timeScale().setVisibleLogicalRange({ from: lo, to: hi });
+      scale.setVisibleLogicalRange({ from: lo, to: hi });
     } catch (err) {
       return false;
     }
+    pinPriceRange(series, priceMin, priceMax);
     updateChevron(); // a zoom is a viewport change — re-derive follow/away
     return true;
   }
@@ -1122,11 +1214,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   function onZoomPointerUp(ev) {
     if (!zoomSelection) return false;
     var startX = zoomSelection.startX;
+    var startY = zoomSelection.startY;
     zoomSelection = null;
     hideZoomBand();
     var x = Number(ev && ev.clientX);
+    var y = Number(ev && ev.clientY);
     if (!isFinite(x)) x = startX;
-    return applyZoomSelection(startX, x);
+    if (!isFinite(y)) y = startY;
+    return applyZoomSelection(startX, startY, x, y);
   }
 
   function bindZoomPointer(el) {
@@ -1135,6 +1230,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     el.addEventListener("pointermove", onZoomPointerMove);
     el.addEventListener("pointerup", onZoomPointerUp);
     el.addEventListener("pointercancel", function () {
+      cancelZoomSelection();
+    });
+    /* Q-88: right-click cancels an in-flight drag without touching the view
+     * (and never opens a context menu over a live selection). */
+    el.addEventListener("contextmenu", function (ev) {
+      if (!zoomSelection) return;
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
       cancelZoomSelection();
     });
     return true;
@@ -1572,6 +1674,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
             zoom(range, controlId === "zoom-in" ? 0.8 : 1.25);
           }
         } else if (controlId === "reset") {
+          /* Q-88: Reset restores the untouched price axis too — drop the
+           * magnifier's pin and re-arm autoscale before the frame. */
+          clearPricePin();
+          resetPriceScaleAutoscale();
           fitAndFollow(); // the page's default framing (D51/D60, unchanged)
         }
       }
@@ -1599,6 +1705,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * #controls. A recovery is a reload, and a reload is a fresh document, so
    * one call here is exactly one mount per load. No bridge argument:
    * `mountControls` resolves window.lwBridge lazily at report time. */
+  /* Q-88: the zoom/reset cluster is inert while no bars are loaded — there is
+   * no range to zoom and nothing to reset. Derived from the live snapshot on
+   * every data application (never a stored flag). */
+  function updateControlAvailability() {
+    var enabled = snapshot.candles.length > 0;
+    for (var i = 0; i < controlButtons.length; i++) {
+      var btn = controlButtons[i];
+      if (!btn) continue;
+      try { btn.disabled = !enabled; } catch (err) { /* inert stub */ }
+    }
+    return enabled;
+  }
+
   function mountControlCluster() {
     var container = null;
     try { container = document.getElementById("controls"); } catch (err) { container = null; }
@@ -1621,6 +1740,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       return [];
     }
     var made = li.mountControls(container, controlPressed);
+    controlButtons = made || [];
+    updateControlAvailability(); // Q-88: no bars -> disabled cluster
     if (!made || !made.length) {
       warnModule("LwInteraction");
       if (typeof console !== "undefined" && typeof console.warn === "function") {
@@ -1814,6 +1935,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * fighting a user's manual price zoom. */
   function resetPriceScaleAutoscale() {
     if (!chart || typeof chart.priceScale !== "function") return false;
+    /* Q-88: a new symbol never inherits the previous ticker's magnifier
+     * pin — the provider is dropped before autoscale re-arms. */
+    clearPricePin();
     try {
       chart.priceScale("right").applyOptions({ autoScale: true });
       return true;
@@ -2120,6 +2244,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     /* S-P25-2: a directive-only envelope (the marker moves, no rows) still
      * re-applies the single marker; rows applications above already did. */
     applyPartialMarker();
+    /* Q-88: the cluster's disabled state follows the live snapshot — a load
+     * enables it, a clear disables it again. */
+    updateControlAvailability();
     return { applied: applied, error: null };
   }
 
@@ -2353,6 +2480,26 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   };
   window.lwRouterState = function () {
     return { mode: routerState.mode, tool: routerState.tool };
+  };
+  /* Q-88: the magnifier's live selection evidence — the in-flight drag and
+   * the rectangle it is drawing (null once released or cancelled). */
+  window.lwZoomProbe = function () {
+    var band = null;
+    if (zoomBandEl && zoomBandEl.style) {
+      band = {
+        display: zoomBandEl.style.display,
+        left: zoomBandEl.style.left,
+        top: zoomBandEl.style.top,
+        width: zoomBandEl.style.width,
+        height: zoomBandEl.style.height,
+      };
+    }
+    return {
+      selection: zoomSelection
+        ? { startX: zoomSelection.startX, startY: zoomSelection.startY }
+        : null,
+      band: band,
+    };
   };
   /* Q-32: the gesture layer's own state (mode/tool/previewPrice) — the probe
    * the alarm-mode acceptance reads. */

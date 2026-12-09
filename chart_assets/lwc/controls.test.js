@@ -31,6 +31,7 @@ function fakeButton() {
     id: "",
     textContent: "",
     hidden: false,
+    disabled: false,
     style: {},
     setAttribute(name, value) {
       attrs[name] = String(value);
@@ -115,6 +116,9 @@ function boot() {
     return {
       _rows: [],
       _kind: kind,
+      // Q-88: the magnifier pins a price range through this provider; the
+      // stub records the last one so the regression can read it back.
+      _autoscaleProvider: null,
       setData(rows) {
         this._rows = rows;
         scale.count = rows.length;
@@ -135,7 +139,17 @@ function boot() {
         }
         if (kind === "price") rightScale.setRows(this._rows);
       },
-      applyOptions() {},
+      // Q-88: pane-local pixel -> price. The regression drags y 100..200 for
+      // a 104..103 band (strictly inside the seeded 99.75..106.15 prices).
+      coordinateToPrice(y) {
+        return kind === "price" ? 105 - Number(y) / 100 : Number(y);
+      },
+      applyOptions(options) {
+        if (options && Object.prototype.hasOwnProperty.call(
+          options, "autoscaleInfoProvider")) {
+          this._autoscaleProvider = options.autoscaleInfoProvider;
+        }
+      },
     };
   }
 
@@ -581,9 +595,9 @@ test("(h) the symbol_change intent re-arms autoscale; a live tick never does", (
     "a tick must not touch (or fight) the user's price scale");
 });
 
-// ── (i) Q-87: ZOOMING is a real drag-to-zoom mode ───────────────────────────
+// ── (i) Q-87/Q-88: ZOOMING is a real rectangle drag-to-zoom mode ───────────
 
-test("(i) a drag in ZOOMING narrows the visible range and keeps the mode on", () => {
+test("(i) a drag in ZOOMING narrows both axes and keeps the mode on", () => {
   const { page, els, calls } = boot();
   seedBars(page, 60);
   page.lwApplyChannel("interaction", {
@@ -594,14 +608,36 @@ test("(i) a drag in ZOOMING narrows the visible range and keeps the mode on", ()
   calls.range.length = 0;
 
   // 10 px per logical slot (the stub's coordinateToLogical): 100..200 px is
-  // slots 10..20.
-  els.chart.fire("pointerdown", { clientX: 100, clientY: 150 });
-  els.chart.fire("pointermove", { clientX: 200, clientY: 150 });
-  els.chart.fire("pointerup", { clientX: 200, clientY: 150 });
+  // slots 10..20. The y drag 100..200 pins prices 104..103.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+
+  const band = page.lwZoomProbe().band;
+  assert.ok(band, "the drag draws a selection rectangle");
+  assert.equal(band.width, "100px", "the band spans the dragged x range");
+  assert.equal(band.height, "100px", "the band spans the dragged y range");
+
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
 
   assert.equal(calls.range.length, 1, "one viewport change per drag");
   assert.deepEqual(calls.range[0], { from: 10, to: 20 },
-    "the range lands on the dragged span");
+    "the time range lands on the dragged span");
+
+  const provider = page.lwHandles().candles._autoscaleProvider;
+  assert.equal(typeof provider, "function", "the price axis is pinned");
+  assert.deepEqual(provider().priceRange, { min: 103, max: 104 },
+    "the price range comes from the band's two y values");
+
+  const rows = page.lwSnapshot().candles;
+  const low = Math.min(...rows.map((row) => row.low));
+  const high = Math.max(...rows.map((row) => row.high));
+  const pinned = provider().priceRange;
+  assert.ok(pinned.min >= low && pinned.max <= high,
+    "the pinned band sits inside the loaded prices");
+  assert.ok(pinned.max - pinned.min < high - low,
+    "the pin narrows the default autoscaled price range");
+
+  assert.equal(page.lwZoomProbe().band, null, "the band clears on release");
   assert.equal(page.lwRouterState().mode, "ZOOMING",
     "the mode stays on after a zoom (repeatable)");
 });
@@ -623,22 +659,58 @@ test("(i) pan/zoom is suppressed in ZOOMING and restored after the router exits"
     "leaving ZOOMING restores the library's pan/zoom");
 });
 
-test("(i) Esc in ZOOMING reports the magnifier off and leaves the mode to the router", () => {
-  const { page, els, bridge } = boot();
+test("(i) Esc mid-drag cancels only the drag: band gone, mode kept, view intact", () => {
+  const { page, els, bridge, calls } = boot();
+  seedBars(page, 60);
   page.lwApplyChannel("interaction", {
     v: 1,
     ops: [{ op: "router_mode", mode: "ZOOMING" }],
   });
   bridge.calls.controlPressed.length = 0;
+  calls.range.length = 0;
+  const before = page.lwVisibleRange().range;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwZoomProbe().band, "the band is live mid-drag");
 
   els.chart.fire("keydown", { key: "Escape", preventDefault() {} });
 
-  assert.deepEqual(
-    bridge.calls.controlPressed.map((r) => [r.control, r.value]),
-    [["magnifier", false]],
-    "Esc reports the off intent through the control slot");
+  assert.equal(page.lwZoomProbe().band, null, "the band is removed");
+  assert.equal(page.lwZoomProbe().selection, null, "the drag is cancelled");
   assert.equal(page.lwRouterState().mode, "ZOOMING",
-    "the page never sets the mode itself");
+    "the mode stays active — leaving is the button's job");
+  assert.deepEqual(page.lwVisibleRange().range, before,
+    "the view is unchanged");
+  assert.equal(calls.range.length, 0, "no range was applied");
+  assert.equal(bridge.calls.controlPressed.length, 0,
+    "no off intent is reported");
+
+  // A release after the cancel is inert.
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(calls.range.length, 0, "the cancelled drag never zooms");
+});
+
+test("(i) right-click mid-drag cancels the drag and nothing else", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "router_mode", mode: "ZOOMING" }],
+  });
+  calls.range.length = 0;
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  assert.ok(page.lwZoomProbe().band);
+
+  els.chart.fire("pointerdown", {
+    clientX: 200, clientY: 200, button: 2,
+  });
+
+  assert.equal(page.lwZoomProbe().band, null, "the band is removed");
+  assert.equal(page.lwRouterState().mode, "ZOOMING", "the mode stays active");
+  assert.equal(calls.range.length, 0, "the view is unchanged");
 });
 
 test("(i) a magnifier click waits for the router_mode op before latching", () => {
@@ -661,4 +733,106 @@ test("(i) a magnifier click waits for the router_mode op before latching", () =>
   });
   assert.equal(btn.getAttribute("aria-pressed"), "true",
     "the authoritative router_mode op sets the latch");
+});
+
+// ── (j) Q-88: the magnifier's full selection contract ─────────────────────
+
+function enterZoom(page) {
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "router_mode", mode: "ZOOMING" }],
+  });
+  assert.equal(page.lwRouterState().mode, "ZOOMING");
+}
+
+test("(j) a near-zero-area drag leaves both axes untouched", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+  const before = page.lwVisibleRange().range;
+
+  // 3 bars wide (< Z_MIN_SPAN_BARS = 5), full height.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 130, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 130, clientY: 200 });
+
+  // 1 price row tall (< Z_MIN_PRICE_ROWS = 2), wide enough in time.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 101 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 101 });
+
+  assert.equal(calls.range.length, 0, "no time zoom was applied");
+  assert.deepEqual(page.lwVisibleRange().range, before,
+    "the logical range is untouched");
+  assert.equal(page.lwHandles().candles._autoscaleProvider, null,
+    "the price axis is untouched");
+});
+
+test("(j) a drag starting outside the plot does nothing", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+  calls.range.length = 0;
+  const before = page.lwVisibleRange().range;
+
+  els.chart.fire("pointerdown", { clientX: -20, clientY: 150 });
+  assert.equal(page.lwZoomProbe().selection, null,
+    "a press outside the container starts no selection");
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+
+  assert.equal(calls.range.length, 0, "no time zoom was applied");
+  assert.deepEqual(page.lwVisibleRange().range, before);
+  assert.equal(page.lwHandles().candles._autoscaleProvider, null);
+});
+
+test("(j) Reset clears the price pin and restores autoscale", () => {
+  const { page, els, rightScale } = boot();
+  seedBars(page, 60);
+  enterZoom(page);
+
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.equal(typeof page.lwHandles().candles._autoscaleProvider, "function",
+    "the drag pinned the price axis");
+
+  // The user's price view holds the pin (autoscale off) until Reset.
+  rightScale.autoScale = false;
+  rightScale.calls.length = 0;
+  els["control-reset"].click();
+
+  assert.equal(page.lwHandles().candles._autoscaleProvider, null,
+    "Reset drops the pin (provider null)");
+  assert.ok(rightScale.calls.some((options) => options &&
+    options.autoScale === true), "Reset re-arms price autoscale");
+  assert.equal(rightScale.autoScale, true);
+});
+
+test("(j) the cluster is disabled with no bars and enabled after a load", () => {
+  const { page, els } = boot();
+  const cluster = [
+    "control-zoom-out",
+    "control-zoom-in",
+    "control-magnifier",
+    "control-reset",
+  ];
+
+  for (const id of cluster) {
+    assert.equal(els[id].disabled, true, id + " is disabled with no bars");
+  }
+
+  seedBars(page, 10);
+  for (const id of cluster) {
+    assert.equal(els[id].disabled, false, id + " is enabled once bars load");
+  }
+
+  page.lwApplyOps({
+    v: 1,
+    ops: [{ op: "clear", series: "candles" }],
+  });
+  for (const id of cluster) {
+    assert.equal(els[id].disabled, true, id + " disables again on a clear");
+  }
 });
