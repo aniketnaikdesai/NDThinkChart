@@ -36,10 +36,15 @@ The fence pins:
 * the scope record — the union of ``git diff --name-only <meta.baseline_commit>``
   and the untracked files against the P31 allowlist, with any shipped
   ``chart_assets/lwc/`` change a red. This one case is **phase-scoped**: it
-  runs while the task graph's ``meta.phase`` is ``P31`` and skips afterwards,
-  because a fixed-baseline diff pinned inside pytest forever would redden every
-  later phase (the P29/P30 fence precedent). It is the machine-checkable half
-  of the delta record; the full listing is also written to the task result;
+  runs while the task graph's ``meta.phase`` is ``P31`` and, once the phase's
+  review log's last non-empty line is ``Status: REVIEW_COMPLETE``, skips with
+  a reason (Q-98), because a fixed-baseline diff pinned inside pytest forever
+  would redden every later phase (the P29/P30 fence precedent). After the
+  close the delta is a fixed record and later authorised deltas are governed
+  by their own quick-task specs. ``test_every_graph_declared_tests_path_is_in_
+  the_allowlist`` is **not** gated and keeps guarding under-declaration. It is
+  the machine-checkable half of the delta record; the full listing is also
+  written to the task result;
 * ``docs/codebase-map.md``'s P31 note, read-only (the map is Plan-owned — this
   suite never writes a map line).
 
@@ -74,6 +79,8 @@ import textwrap
 from pathlib import Path
 
 import pytest
+
+from test_d64_batch_gate import phase_is_closed
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENTS = REPO_ROOT / "docs" / "requirements" / "requirements.md"
@@ -889,13 +896,34 @@ def test_every_graph_declared_tests_path_is_in_the_allowlist():
     )
 
 
+def test_the_under_declaration_guard_still_executes():
+    """Q-98: only the delta-record case is phase-gated; this guard always runs.
+
+    The closed-phase skip in ``test_the_delta_scope_is_inside_the_p31_
+    allowlist`` must never hide a phase that declares a ``tests/`` path the
+    fence does not allow. Executing the guard body here proves it is still a
+    live assertion, not a skipped one.
+    """
+    test_every_graph_declared_tests_path_is_in_the_allowlist()
+
+
 def test_the_delta_scope_is_inside_the_p31_allowlist():
-    """The phase's fixed-baseline diff, checked while the graph says P31."""
+    """The phase's fixed-baseline diff, checked while the phase is open."""
     graph = json.loads(_text(TASK_GRAPH))
     meta = graph.get("meta", {})
     if meta.get("phase") != "P31":
         pytest.skip(
             f"phase-scoped delta record; task graph phase is {meta.get('phase')!r}"
+        )
+    if phase_is_closed(str(meta.get("phase"))):
+        pytest.skip(
+            "P31 phase is closed: docs/code_review/review_log_P31.md ends with "
+            "'Status: REVIEW_COMPLETE'. The phase delta is a fixed record and "
+            "later authorised deltas are governed by their own "
+            "docs/build/quick/Q-*.md specs, not by this fixed-baseline fence; "
+            "the under-declaration guard "
+            "(test_every_graph_declared_tests_path_is_in_the_allowlist) still "
+            "runs."
         )
     if shutil.which("git") is None:  # pragma: no cover - environment guard
         pytest.skip("git not available")

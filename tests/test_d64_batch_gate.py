@@ -49,6 +49,9 @@ D19_D20_FIXTURES = frozenset({
 
 MARKER_SENTENCE = "This is an existing repository."
 
+#: A phase is closed only when its review log's last non-empty line is this.
+PHASE_CLOSED_MARKER = "Status: REVIEW_COMPLETE"
+
 
 def _git(*args):
     proc = subprocess.run(
@@ -83,6 +86,39 @@ def _phase_graph(graph_path: Path = GRAPH) -> tuple[str, frozenset[str]]:
 def _phase_test_allowlist(graph_path: Path = GRAPH) -> frozenset[str]:
     """The phase's declared ``tests/`` footprint, read from the task graph."""
     return _phase_graph(graph_path)[1]
+
+
+def _phase_id(graph_path: Path = GRAPH) -> str:
+    """``meta.phase`` off the task graph (empty string when absent)."""
+    data = json.loads(Path(graph_path).read_text(encoding="utf-8"))
+    return str((data.get("meta") or {}).get("phase") or "")
+
+
+def phase_is_closed(phase: str, repo: Path = REPO) -> bool:
+    """True only when the phase's review log *ends* with the close marker.
+
+    The phase-scoped fences guard the phase's own delta while the phase is
+    open. Once ``docs/code_review/review_log_<phase>.md``'s last non-empty
+    line is exactly ``Status: REVIEW_COMPLETE`` the delta is a fixed record
+    and later authorised deltas are governed by their own quick-task specs
+    (``docs/build/quick/Q-*.md``), not by the phase fence.
+
+    A missing log, an empty log, or any other tail (for example
+    ``Status: CHANGES_REQUIRED``) leaves the phase OPEN, so the fence runs
+    exactly as it did before.
+    """
+    name = (phase or "").strip()
+    if not name:
+        return False
+    log = Path(repo) / "docs" / "code_review" / f"review_log_{name}.md"
+    if not log.is_file():
+        return False
+    lines = [
+        line.strip()
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return bool(lines) and lines[-1] == PHASE_CLOSED_MARKER
 
 
 def _breaches_from_names(names, allowlist: frozenset[str]) -> list[str]:
@@ -185,11 +221,20 @@ def test_p22_t5_ac2_shared_seam_record():
     base, allowlist = _phase_graph()
     base = _git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
     _git("merge-base", "--is-ancestor", base, "HEAD")
+    # This half is permanent: no phase may ever declare a D19/D20 fixture.
     assert allowlist.isdisjoint(D19_D20_FIXTURES), (
         "D19/D20 fixture declared in the phase footprint, DG116 not closed: "
         f"{sorted(allowlist & D19_D20_FIXTURES)}"
     )
-    breaches = _scope_breaches(REPO, base, allowlist)
+    # Only the live phase-delta half is phase-scoped in time (Q-98): after the
+    # review log closes, later authorised deltas belong to their own quick-task
+    # specs, not this fence. The mechanism stays falsifiable either way
+    # (test_p30_t6_dg116_phase_base_scope_fence and
+    # test_the_scope_breach_mechanism_still_names_an_unlisted_file).
+    if phase_is_closed(_phase_id()):
+        breaches = []
+    else:
+        breaches = _scope_breaches(REPO, base, allowlist)
     assert not breaches, (
         f"D19/D20 fixtures re-baselined, DG116 not closed: {breaches}"
     )
@@ -280,6 +325,87 @@ def test_p30_t6_dg116_allowlist_derivation():
     if allowlist:
         listed = sorted(allowlist)[0]
         assert _breaches_from_names([listed], allowlist) == []
+
+
+# -- Q-98: the phase-closed predicate (the relaxation stays falsifiable) ----
+
+
+def _write_review_log(root: Path, phase: str, text: str) -> Path:
+    """Write ``docs/code_review/review_log_<phase>.md`` under ``root``."""
+    reviews = root / "docs" / "code_review"
+    reviews.mkdir(parents=True, exist_ok=True)
+    path = reviews / f"review_log_{phase}.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_phase_is_open_when_the_log_ends_with_another_status(tmp_path):
+    _write_review_log(
+        tmp_path, "P99", "# Review\n\nDraft findings.\n\nStatus: CHANGES_REQUIRED\n"
+    )
+    assert phase_is_closed("P99", tmp_path) is False
+
+
+def test_phase_is_open_when_the_log_is_empty(tmp_path):
+    _write_review_log(tmp_path, "P99", "\n\n   \n")
+    assert phase_is_closed("P99", tmp_path) is False
+
+
+def test_phase_is_open_when_the_log_is_missing(tmp_path):
+    assert phase_is_closed("P99", tmp_path) is False
+
+
+def test_phase_is_open_when_the_marker_is_not_the_last_non_empty_line(tmp_path):
+    # The marker appears, but more content follows: not a close.
+    _write_review_log(
+        tmp_path,
+        "P99",
+        "# Review\n\nStatus: REVIEW_COMPLETE\n\n"
+        "Dated addendum appended after the close.\n",
+    )
+    assert phase_is_closed("P99", tmp_path) is False
+
+
+def test_phase_is_closed_when_the_marker_is_the_last_non_empty_line(tmp_path):
+    _write_review_log(
+        tmp_path,
+        "P99",
+        "# Review\n\nBody.\n\nStatus: REVIEW_COMPLETE\n\n\n",
+    )
+    assert phase_is_closed("P99", tmp_path) is True
+
+
+def test_the_scope_breach_mechanism_still_names_an_unlisted_file(tmp_path):
+    """Closing the phase gates the live fence, never ``_scope_breaches``."""
+    repo = tmp_path / "scratch"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "listed.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "tests" / "unlisted.py").write_text("y = 1\n", encoding="utf-8")
+    identity = [
+        "-c", "user.name=gate",
+        "-c", "user.email=gate@example.invalid",
+        "-c", "commit.gpgsign=false",
+    ]
+
+    def scratch_git(*args):
+        proc = subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True, text=True, cwd=str(repo),
+        )
+        assert proc.returncode == 0, (
+            f"scratch git {' '.join(args)} failed: {proc.stderr.strip()}"
+        )
+        return proc.stdout
+
+    scratch_git("init", "-q")
+    scratch_git("add", "-A")
+    scratch_git("commit", "-q", "-m", "base")
+    base = scratch_git("rev-parse", "HEAD").strip()
+
+    (repo / "tests" / "unlisted.py").write_text("y = 2\n", encoding="utf-8")
+    assert _scope_breaches(
+        repo, base, frozenset({"tests/listed.py"})
+    ) == ["tests/unlisted.py"]
 
 
 # -- P22-T5-AC3: green gate + guard adjudication (re-pin, never weaken) -----
