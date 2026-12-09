@@ -369,6 +369,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   var moduleWarnings = {};
   var boundPriceHandle = null;
   var routerState = { mode: "IDLE", tool: "none" };
+  /* Q-87: the magnifier's drag-to-zoom selection. The page only *reads*
+   * routerState.mode === "ZOOMING" and reports the intent; the Python router
+   * remains the single authority that enters/exits the mode. */
+  var zoomSelection = null; // { startX } while a drag is in flight
+  var zoomBandEl = null;    // the translucent selection band (lazy)
   /* S-P11-4 (D51.3): go-to-realtime badge state — armed when live bars extend
    * the series while scrolled back, disarmed on any resume. */
   var newBarsSinceAway = false;
@@ -665,6 +670,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
             gestures.applyRouterOp(op);
           }
         }
+        /* Q-87: any route out of ZOOMING drops an in-flight selection band. */
+        if (!zoomModeActive()) cancelZoomSelection();
         return { applied: ops.length, error: null };
       }
       var name;
@@ -889,6 +896,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     ensureChartSize();
     if (needsFit) fitToWidth();
     bindKeyboard(el);
+    bindZoomPointer(el); // Q-87: the magnifier's drag-to-zoom gesture
     ensureChevronButton(); // S-P18-1: wire the chevron (hidden by default)
     updateChevron();
     /* D101/AC-D101.1: the restored zoom/magnifier/Reset cluster. Exactly
@@ -906,6 +914,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       if (!chart) return;
       var range = chart.timeScale().getVisibleLogicalRange();
       if (ev.key === "Escape") {
+        /* Q-87: Esc leaves ZOOMING by reporting the magnifier off through
+         * the existing control slot. The page never writes the mode itself —
+         * the Python router answers with the authoritative router_mode op. */
+        if (zoomModeActive()) {
+          cancelZoomSelection();
+          controlPressed("magnifier", false);
+        }
         el.blur();
         if (window.lwBridge && window.lwBridge.focusReleased) {
           window.lwBridge.focusReleased();
@@ -936,6 +951,193 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     var mid = (range.from + range.to) / 2;
     var half = ((range.to - range.from) / 2) * factor;
     chart.timeScale().setVisibleLogicalRange({ from: mid - half, to: mid + half });
+  }
+
+  /* ── Q-87: ZOOMING drag-to-zoom ──────────────────────────────────────
+   *
+   * The magnifier control promises "drag to zoom". While the router mode is
+   * ZOOMING the page draws a translucent selection band over the plot and,
+   * on release, converts both edges through the time scale's own
+   * `coordinateToLogical`, clamps to the loaded data range, enforces a
+   * minimum span (Z_MIN_SPAN_BARS) and applies `setVisibleLogicalRange`.
+   * The mode is never changed here — pointer gestures only move the
+   * viewport; Esc reports the magnifier off through `controlPressed` so the
+   * Python router stays the single authority. */
+  var Z_MIN_SPAN_BARS = 5;
+
+  function zoomModeActive() {
+    return routerState.mode === "ZOOMING";
+  }
+
+  /* The container's box in viewport coordinates — the band is positioned
+   * from this, and the coordinate conversions are pane-local. */
+  function zoomBandRect() {
+    var rect = { left: 0, top: 0, width: chartWidthPx, height: chartHeightPx };
+    if (chartEl && typeof chartEl.getBoundingClientRect === "function") {
+      try {
+        var r = chartEl.getBoundingClientRect() || {};
+        rect.left = Number(r.left) || 0;
+        rect.top = Number(r.top) || 0;
+        rect.width = Number(r.width) || chartWidthPx;
+        rect.height = Number(r.height) || chartHeightPx;
+      } catch (err) { /* keep the fallback box */ }
+    }
+    return rect;
+  }
+
+  function ensureZoomBand() {
+    if (zoomBandEl) return zoomBandEl;
+    if (typeof document === "undefined" ||
+        typeof document.createElement !== "function") {
+      return null;
+    }
+    var el = document.createElement("div");
+    el.id = "zoom-selection-band";
+    if (el.style) {
+      /* Fixed when the band lives on <body> (viewport coordinates); the
+       * chart container fallback is positioned inside the container. */
+      el.style.position = document.body ? "fixed" : "absolute";
+      el.style.pointerEvents = "none";
+      el.style.zIndex = "6";
+      el.style.boxSizing = "border-box";
+      el.style.background = "rgba(96,165,250,0.20)";
+      el.style.border = "1px solid rgba(96,165,250,0.70)";
+      el.style.display = "block";
+    }
+    var host = document.body || chartEl || null;
+    if (host && typeof host.appendChild === "function") {
+      try { host.appendChild(el); } catch (err) { /* band stays unhosted */ }
+    }
+    zoomBandEl = el;
+    return el;
+  }
+
+  function positionZoomBand(startX, currentX) {
+    var el = ensureZoomBand();
+    if (!el || !el.style) return;
+    var rect = zoomBandRect();
+    var a = Number(startX) - rect.left;
+    var b = Number(currentX) - rect.left;
+    var left = Math.max(0, Math.min(a, b));
+    var right = Math.min(rect.width, Math.max(a, b));
+    if (!isFinite(left) || !isFinite(right) || right < left) return;
+    el.style.left = left + "px";
+    el.style.top = (document.body ? rect.top : 0) + "px";
+    el.style.width = (right - left) + "px";
+    el.style.height = Math.max(0, rect.height) + "px";
+    el.style.display = "block";
+  }
+
+  function hideZoomBand() {
+    var el = zoomBandEl;
+    zoomBandEl = null;
+    if (!el) return;
+    if (el.style) el.style.display = "none";
+    if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+      try { el.parentNode.removeChild(el); } catch (err) { /* best-effort */ }
+    }
+  }
+
+  function cancelZoomSelection() {
+    zoomSelection = null;
+    hideZoomBand();
+  }
+
+  function onZoomPointerDown(ev) {
+    if (!zoomModeActive() || !chart) return false;
+    if (ev && typeof ev.button === "number" && ev.button !== 0) return false;
+    var x = Number(ev && ev.clientX);
+    if (!isFinite(x)) return false;
+    zoomSelection = { startX: x };
+    positionZoomBand(x, x);
+    return true;
+  }
+
+  function onZoomPointerMove(ev) {
+    if (!zoomSelection) return false;
+    var x = Number(ev && ev.clientX);
+    if (!isFinite(x)) return false;
+    positionZoomBand(zoomSelection.startX, x);
+    return true;
+  }
+
+  /* Convert both drag edges into logical slots, clamp to the loaded bars,
+   * widen a too-small selection to Z_MIN_SPAN_BARS and land it. */
+  function applyZoomSelection(startX, endX) {
+    if (!chart) return false;
+    var scale = null;
+    try { scale = chart.timeScale(); } catch (err) { scale = null; }
+    if (!scale || typeof scale.coordinateToLogical !== "function") return false;
+    var rect = zoomBandRect();
+    var a = Number(startX) - rect.left;
+    var b = Number(endX) - rect.left;
+    var first = null;
+    var second = null;
+    try {
+      first = scale.coordinateToLogical(Math.min(a, b));
+      second = scale.coordinateToLogical(Math.max(a, b));
+    } catch (err) {
+      return false;
+    }
+    if (first === null || first === undefined ||
+        second === null || second === undefined) {
+      return false;
+    }
+    var lo = Number(first);
+    var hi = Number(second);
+    if (!isFinite(lo) || !isFinite(hi)) return false;
+    if (hi < lo) {
+      var swap = lo;
+      lo = hi;
+      hi = swap;
+    }
+    var maxSlot = snapshot.candles.length - 1;
+    if (maxSlot < 0) return false;
+    lo = Math.max(0, Math.min(maxSlot, lo));
+    hi = Math.max(0, Math.min(maxSlot, hi));
+    if (hi - lo < Z_MIN_SPAN_BARS) {
+      var mid = (lo + hi) / 2;
+      lo = mid - Z_MIN_SPAN_BARS / 2;
+      hi = mid + Z_MIN_SPAN_BARS / 2;
+      if (lo < 0) {
+        hi += -lo;
+        lo = 0;
+      }
+      if (hi > maxSlot) {
+        lo -= hi - maxSlot;
+        hi = maxSlot;
+      }
+      if (lo < 0) lo = 0;
+    }
+    if (!(hi > lo)) return false;
+    try {
+      chart.timeScale().setVisibleLogicalRange({ from: lo, to: hi });
+    } catch (err) {
+      return false;
+    }
+    updateChevron(); // a zoom is a viewport change — re-derive follow/away
+    return true;
+  }
+
+  function onZoomPointerUp(ev) {
+    if (!zoomSelection) return false;
+    var startX = zoomSelection.startX;
+    zoomSelection = null;
+    hideZoomBand();
+    var x = Number(ev && ev.clientX);
+    if (!isFinite(x)) x = startX;
+    return applyZoomSelection(startX, x);
+  }
+
+  function bindZoomPointer(el) {
+    if (!el || typeof el.addEventListener !== "function") return false;
+    el.addEventListener("pointerdown", onZoomPointerDown);
+    el.addEventListener("pointermove", onZoomPointerMove);
+    el.addEventListener("pointerup", onZoomPointerUp);
+    el.addEventListener("pointercancel", function () {
+      cancelZoomSelection();
+    });
+    return true;
   }
 
   /* ── Q-20 probes: what the axis really shows, and the page → Python keys ──

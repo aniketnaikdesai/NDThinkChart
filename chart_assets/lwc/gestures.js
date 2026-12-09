@@ -48,6 +48,7 @@
   var GESTURE_VERSION = 1;
   var ALARM_MODE = "ALARM_PLACING";
   var DRAWING_MODE = "DRAWING";
+  var ZOOMING_MODE = "ZOOMING";
   /* The tools that draw. "cursor"/"zoom"/"none" never arm a drawing. */
   var DRAWING_TOOLS = ["trendline", "horizontal", "zone", "fibonacci", "measure"];
   /* A press that moves more than this is a drag, not a placement click. */
@@ -121,8 +122,16 @@
       DRAWING_TOOLS.indexOf(state.tool) !== -1;
   }
 
+  /* Q-87: the magnifier (⌕) is a real drag-to-zoom mode. While ZOOMING the
+   * page owns the pointer gesture, so it needs the same chrome contract as
+   * ALARM_PLACING/DRAWING: a crosshair cursor and the library's own pan/zoom
+   * (handleScroll / handleScale) suppressed, restored on exit. */
+  function isZooming(state) {
+    return !!state && state.mode === ZOOMING_MODE;
+  }
+
   function interactionActive(state) {
-    return isAlarmPlacing(state) || isDrawing(state);
+    return isAlarmPlacing(state) || isDrawing(state) || isZooming(state);
   }
 
   /* Did the pointer travel far enough between down and up to be a drag? */
@@ -460,6 +469,10 @@
       return true;
     }
     if (isAlarmPlacing(router)) return true;
+    /* Q-87: the zoom gesture belongs to chart.js while ZOOMING — a press
+     * must not also start a drawing drag-edit underneath the selection
+     * band. */
+    if (isZooming(router)) return true;
     /* Select mode: a press on the selected drawing starts a drag-edit
      * session (body whole-move or the handle's anchor drag). Anything
      * else — including a locked drawing — is left to selection. */

@@ -152,6 +152,11 @@ function boot() {
     getVisibleRange() {
       return null;
     },
+    // Q-87: the zoom gesture converts pane-local pixels to logical slots.
+    // 10 px per slot keeps the dragged-span assertion readable.
+    coordinateToLogical(x) {
+      return Number(x) / 10;
+    },
     fitContent() {
       calls.fitContent += 1;
       if (scale.count > 0) {
@@ -211,6 +216,7 @@ function boot() {
     fire(type, ev) {
       (this.listeners[type] || []).forEach((fn) => fn(ev || {}));
     },
+    blur() {},
     appendChild() {},
     getBoundingClientRect() {
       return { width: PAGE_WIDTH, height: PAGE_HEIGHT, top: 0, left: 0 };
@@ -264,6 +270,11 @@ function boot() {
   };
   windowStub.LwEnvelope = require("./envelope.js");
   windowStub.LwInteraction = require("./interaction.js");
+  // Q-87: chart.js forwards interaction ops to the gesture layer, which owns
+  // the pan/zoom suppression the ZOOMING mode must engage. The module is a
+  // shared require; reset its boot state so suites stay independent.
+  windowStub.LwGestures = require("./gestures.js");
+  windowStub.LwGestures.reset();
   const bridge = recordingBridge();
   windowStub.lwBridge = bridge;
 
@@ -568,4 +579,86 @@ test("(h) the symbol_change intent re-arms autoscale; a live tick never does", (
   assert.equal(tick.error, null);
   assert.equal(rightScale.calls.length, 0,
     "a tick must not touch (or fight) the user's price scale");
+});
+
+// ── (i) Q-87: ZOOMING is a real drag-to-zoom mode ───────────────────────────
+
+test("(i) a drag in ZOOMING narrows the visible range and keeps the mode on", () => {
+  const { page, els, calls } = boot();
+  seedBars(page, 60);
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "router_mode", mode: "ZOOMING" }],
+  });
+  assert.equal(page.lwRouterState().mode, "ZOOMING");
+  calls.range.length = 0;
+
+  // 10 px per logical slot (the stub's coordinateToLogical): 100..200 px is
+  // slots 10..20.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 150 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 150 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 150 });
+
+  assert.equal(calls.range.length, 1, "one viewport change per drag");
+  assert.deepEqual(calls.range[0], { from: 10, to: 20 },
+    "the range lands on the dragged span");
+  assert.equal(page.lwRouterState().mode, "ZOOMING",
+    "the mode stays on after a zoom (repeatable)");
+});
+
+test("(i) pan/zoom is suppressed in ZOOMING and restored after the router exits", () => {
+  const { page } = boot();
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "router_mode", mode: "ZOOMING" }],
+  });
+  assert.equal(page.lwGestureState().panZoomSuppressed, true,
+    "ZOOMING owns the pointer: the library's pan/zoom is off");
+
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "reset_view", mode: "IDLE" }],
+  });
+  assert.equal(page.lwGestureState().panZoomSuppressed, false,
+    "leaving ZOOMING restores the library's pan/zoom");
+});
+
+test("(i) Esc in ZOOMING reports the magnifier off and leaves the mode to the router", () => {
+  const { page, els, bridge } = boot();
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "router_mode", mode: "ZOOMING" }],
+  });
+  bridge.calls.controlPressed.length = 0;
+
+  els.chart.fire("keydown", { key: "Escape", preventDefault() {} });
+
+  assert.deepEqual(
+    bridge.calls.controlPressed.map((r) => [r.control, r.value]),
+    [["magnifier", false]],
+    "Esc reports the off intent through the control slot");
+  assert.equal(page.lwRouterState().mode, "ZOOMING",
+    "the page never sets the mode itself");
+});
+
+test("(i) a magnifier click waits for the router_mode op before latching", () => {
+  const { page, els, bridge } = boot();
+  const btn = els["control-magnifier"];
+  bridge.calls.controlPressed.length = 0;
+
+  btn.click();
+
+  assert.equal(btn.getAttribute("aria-pressed"), "false",
+    "no optimistic latch: the production click has no synchronous answer");
+  assert.deepEqual(
+    bridge.calls.controlPressed.map((r) => [r.control, r.value]),
+    [["magnifier", true]],
+    "the click still reports the requested state");
+
+  page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{ op: "router_mode", mode: "ZOOMING" }],
+  });
+  assert.equal(btn.getAttribute("aria-pressed"), "true",
+    "the authoritative router_mode op sets the latch");
 });
