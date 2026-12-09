@@ -57,7 +57,13 @@
     right: 80px;
     display: flex;
     gap: 2px;
-    z-index: 5;
+    /* Q-86: Lightweight Charts creates positioned canvases inside #chart,
+     * which precedes #controls in the DOM. At z-index 5 a canvas stacking
+     * context could paint over the buttons while the buttons still looked
+     * painted, swallowing every click. Sit above the chart layer and keep
+     * the toolbar explicitly clickable. */
+    z-index: 20;
+    pointer-events: auto;
   }
   .lw-control {
     min-width: 28px;

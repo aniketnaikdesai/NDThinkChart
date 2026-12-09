@@ -74,15 +74,54 @@ function boot() {
   const calls = { range: [], fitContent: 0 };
   const els = {};
 
-  function series() {
+  // Q-86: the right price scale is a small model of the reported defect: it
+  // holds its range while autoscale is off (a user's price zoom does that),
+  // and the page must re-arm it on a new-symbol replace. `setRows` prices the
+  // visible series only while autoscale is on.
+  const rightScale = {
+    autoScale: true,
+    range: null,
+    calls: [],
+    lastRows: [],
+    setRows(rows) {
+      this.lastRows = (rows || []).filter((row) => row &&
+        (typeof row.close === "number" || typeof row.high === "number" ||
+          typeof row.low === "number"));
+      if (this.autoScale) this.recompute();
+    },
+    recompute() {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const row of this.lastRows) {
+        const low = Number(row.low !== undefined ? row.low : row.close);
+        const high = Number(row.high !== undefined ? row.high : row.close);
+        if (isFinite(low)) lo = Math.min(lo, low);
+        if (isFinite(high)) hi = Math.max(hi, high);
+      }
+      this.range = (lo !== Infinity && hi !== -Infinity)
+        ? { min: lo, max: hi }
+        : null;
+    },
+    applyOptions(options) {
+      this.calls.push(options);
+      if (options && options.autoScale === true) {
+        this.autoScale = true;
+        this.recompute();
+      }
+    },
+  };
+
+  function series(kind) {
     return {
       _rows: [],
+      _kind: kind,
       setData(rows) {
         this._rows = rows;
         scale.count = rows.length;
         scale.range = rows.length
           ? { from: 0, to: rows.length - 1 }
           : null;
+        if (kind === "price") rightScale.setRows(rows);
       },
       update(row) {
         const last = this._rows.length
@@ -94,6 +133,7 @@ function boot() {
         } else if (row && last !== null && row.time === last) {
           this._rows[this._rows.length - 1] = row;
         }
+        if (kind === "price") rightScale.setRows(this._rows);
       },
       applyOptions() {},
     };
@@ -128,23 +168,24 @@ function boot() {
     timeScale() {
       return timeScale;
     },
-    addSeries() {
-      return series();
+    addSeries(ctor, options) {
+      const volume = !!(options && options.priceScaleId === "vol");
+      return series(volume ? "volume" : "price");
     },
     addCandlestickSeries() {
-      return series();
+      return series("price");
     },
     addLineSeries() {
-      return series();
+      return series("price");
     },
     addAreaSeries() {
-      return series();
+      return series("price");
     },
     addHistogramSeries() {
-      return series();
+      return series("volume");
     },
-    priceScale() {
-      return { applyOptions() {} };
+    priceScale(id) {
+      return id === "right" ? rightScale : { applyOptions() {} };
     },
     resize() {},
     fitContent() {
@@ -184,9 +225,11 @@ function boot() {
       els[child.id] = child;
     },
   };
+  // Q-86: register in chart.html's real body order — #chart first, then the
+  // toolbar (the order that created the stacking hazard), then the chevron.
   els.chart = chartEl;
-  els.goToLatest = chevron;
   els.controls = controls;
+  els.goToLatest = chevron;
 
   const documentStub = {
     readyState: "complete",
@@ -230,10 +273,13 @@ function boot() {
   require("./chart.js"); // boots and publishes the window.lw* probe surface
   const page = windowStub;
 
-  return { page, els, calls, scale, bridge, windowStub, documentStub };
+  return {
+    page, els, calls, scale, bridge, windowStub, documentStub,
+    rightScale, fakeChart,
+  };
 }
 
-function seedBars(page, n) {
+function seedBars(page, n, base = 100) {
   const ts = [];
   const open = [];
   const high = [];
@@ -241,10 +287,10 @@ function seedBars(page, n) {
   const close = [];
   for (let i = 0; i < n; i++) {
     ts.push(1700000000 + i * 300);
-    open.push(100 + i * 0.1);
-    high.push(100 + i * 0.1 + 0.25);
-    low.push(100 + i * 0.1 - 0.25);
-    close.push(100 + i * 0.1 + 0.05);
+    open.push(base + i * 0.1);
+    high.push(base + i * 0.1 + 0.25);
+    low.push(base + i * 0.1 - 0.25);
+    close.push(base + i * 0.1 + 0.05);
   }
   const result = page.lwApplyOps({
     v: 1,
@@ -254,6 +300,16 @@ function seedBars(page, n) {
 }
 
 const ids = (els) => els.controls.children.map((btn) => btn.id);
+
+// Q-86: every press reports the handler's diagnostic state through the one
+// existing bridge slot.
+const controlReport = (control, value, range) => ({
+  control,
+  value,
+  chart: true,
+  range,
+  error: null,
+});
 
 // ── (a) mount + no chart area lost (AC-D101.1, R186) ────────────────────────
 
@@ -266,6 +322,38 @@ test("(a) init mounts the four mirror controls once in order", () => {
     "control-reset",
   ]);
   assert.equal(els["control-magnifier"].getAttribute("aria-pressed"), "false");
+});
+
+// Q-86 regression: the real page lists #chart before #controls, the order
+// that made the library's positioned canvases able to swallow the click. The
+// toolbar must stay above that layer and a real button click must narrow the
+// range.
+test("(a) the chart.html order still delivers a zoom-button click", () => {
+  const order = [...HTML.matchAll(/<div id="(chart|controls)"/g)]
+    .map((match) => match[1]);
+  assert.deepEqual(order, ["chart", "controls"],
+    "#chart still precedes #controls in the real page");
+
+  const controlsRule = /#controls\s*\{([^}]*)\}/.exec(HTML);
+  assert.ok(controlsRule, "#controls rule exists");
+  const z = /z-index:\s*(\d+)/.exec(controlsRule[1]);
+  assert.ok(z && Number(z[1]) >= 20,
+    "#controls sits above the library's canvas stacking layer");
+  assert.match(controlsRule[1], /pointer-events:\s*auto/,
+    "#controls stays explicitly clickable");
+
+  const { page, els, calls } = boot();
+  assert.deepEqual(Object.keys(els).slice(0, 2), ["chart", "controls"],
+    "the stub boots the same DOM order as chart.html");
+  seedBars(page, 60);
+  const before = page.lwVisibleRange().range;
+  calls.range.length = 0;
+
+  els["control-zoom-in"].click();
+
+  assert.equal(calls.range.length, 1, "the click reached the real handler");
+  assert.ok(calls.range[0].to - calls.range[0].from <
+    before.to - before.from, "the click narrowed the visible range");
 });
 
 test("(a) #chart keeps the full viewport; the strip sits in the gutter", () => {
@@ -305,7 +393,7 @@ test("(b) zoom-in narrows the range once by 0.8 and reports once", () => {
   assert.ok(Math.abs(calls.range[0].from - (mid - half)) < 1e-9);
   assert.ok(Math.abs(calls.range[0].to - (mid + half)) < 1e-9);
   assert.deepEqual(bridge.calls.controlPressed, [
-    { control: "zoom-in", value: null },
+    controlReport("zoom-in", null, { from: before.from, to: before.to }),
   ]);
 });
 
@@ -319,13 +407,14 @@ test("(c) reset re-frames the series and following returns", () => {
   }
   assert.equal(page.lwIsFollowing(), false, "the pan moved the viewport away");
   const fitsBefore = calls.fitContent;
+  const panned = page.lwVisibleRange().range;
 
   els["control-reset"].click();
 
   assert.ok(calls.fitContent > fitsBefore, "Reset re-frames through fitToWidth");
   assert.equal(page.lwIsFollowing(), true);
   assert.deepEqual(bridge.calls.controlPressed.slice(-1), [
-    { control: "reset", value: null },
+    controlReport("reset", null, { from: panned.from, to: panned.to }),
   ]);
 });
 
@@ -414,6 +503,69 @@ test("(g) zoom-in with no visible range does nothing and reports once", () => {
   assert.equal(calls.range.length, 0, "zoom() was not called");
   assert.equal(bridge.calls.zoomRefused.length, 0, "no fabricated refusal");
   assert.deepEqual(bridge.calls.controlPressed, [
-    { control: "zoom-in", value: null },
+    controlReport("zoom-in", null, null),
   ]);
+});
+
+// ── (h) Q-86: the right price axis follows a symbol change ──────────────────
+
+test("(h) a new-symbol replace re-arms the right price scale onto the new prices", () => {
+  const { page, rightScale } = boot();
+  seedBars(page, 40, 100);
+  assert.ok(rightScale.range);
+  assert.ok(rightScale.range.min <= 99.75 && rightScale.range.max >= 104,
+    "the first symbol is priced on the right scale");
+
+  // The reported defect: the old ticker's range is stuck (a user price zoom
+  // leaves autoscale off), and the replacement lands with that range.
+  rightScale.autoScale = false;
+  rightScale.range = { min: 99, max: 106 };
+  rightScale.calls.length = 0;
+
+  seedBars(page, 40, 7000); // symbol B, no same_symbol continuity directive
+
+  const rows = page.lwSnapshot().candles;
+  const low = Math.min(...rows.map((row) => row.low));
+  const high = Math.max(...rows.map((row) => row.high));
+  assert.ok(rightScale.calls.some((options) => options &&
+    options.autoScale === true),
+    "the replace re-armed price autoscale");
+  assert.equal(rightScale.autoScale, true);
+  assert.ok(rightScale.range, "the new symbol has a price range");
+  assert.ok(rightScale.range.min <= low && rightScale.range.max >= high,
+    "the page's price range covers symbol B, not the previous ticker");
+});
+
+test("(h) the symbol_change intent re-arms autoscale; a live tick never does", () => {
+  const { page, rightScale } = boot();
+  seedBars(page, 20, 100);
+  rightScale.autoScale = false;
+  rightScale.range = { min: 99, max: 102 };
+  rightScale.calls.length = 0;
+
+  const result = page.lwApplyChannel("interaction", {
+    v: 1,
+    ops: [{
+      op: "router_mode", mode: "IDLE", intent: "symbol_change", refused: false,
+    }],
+  });
+  assert.equal(result.error, null);
+  assert.ok(rightScale.calls.some((options) => options &&
+    options.autoScale === true), "the intent re-armed autoscale");
+
+  rightScale.calls.length = 0;
+  const last = page.lwSnapshot().candles.slice(-1)[0];
+  const tickTime = last.time + 300;
+  const tick = page.lwApplyOps({
+    v: 1,
+    ops: [{
+      op: "update_bar", series: "candles",
+      cols: {
+        ts: [tickTime], open: [100], high: [100.25], low: [99.75], close: [100.05],
+      },
+    }],
+  });
+  assert.equal(tick.error, null);
+  assert.equal(rightScale.calls.length, 0,
+    "a tick must not touch (or fight) the user's price scale");
 });

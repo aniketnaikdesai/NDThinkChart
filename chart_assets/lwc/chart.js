@@ -643,6 +643,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
                      || op.intent === "symbol_change") {
             routerState.tool = "cursor";
           }
+          /* Q-86: a symbol change must not keep the previous ticker's right
+           * price range. Re-arm autoscale and reframe on the intent only —
+           * the same hook the new-symbol full replace uses. Ticks and P31
+           * boundary republishes never reach this op. */
+          if (op.intent === "symbol_change") {
+            resetPriceScaleAutoscale();
+            fitToWidth();
+          }
           /* D101/S-P30-2: the router mode is durable state — drive the
            * restored cluster's latch from it. NO consumer is added for
            * `zoom` / `reset_view`: the viewport change happens at the click,
@@ -1277,28 +1285,110 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     return window.lwBridge || null;
   }
 
+  /* Q-86: one status line, reused, so a failed press names its cause in the
+   * page itself. Never throws and never stacks nodes. */
+  function showControlStatus(message) {
+    if (typeof document === "undefined" ||
+        typeof document.createElement !== "function") {
+      return;
+    }
+    var node = null;
+    try { node = document.getElementById("control-status"); } catch (err) { node = null; }
+    if (!node) {
+      try {
+        node = document.createElement("div");
+        node.id = "control-status";
+        if (typeof node.setAttribute === "function") {
+          node.setAttribute("role", "status");
+          node.setAttribute("aria-live", "polite");
+        }
+        if (node.style) {
+          node.style.position = "absolute";
+          node.style.left = "8px";
+          node.style.bottom = "30px";
+          node.style.zIndex = "21";
+          node.style.padding = "2px 6px";
+          node.style.borderRadius = "4px";
+          node.style.background = "rgba(127,29,29,0.9)";
+          node.style.color = "#fecaca";
+          node.style.font = "12px sans-serif";
+          node.style.pointerEvents = "none";
+        }
+        var host = document.body || null;
+        if (!host) {
+          try { host = document.getElementById("controls"); } catch (err) { host = null; }
+        }
+        if (!host || typeof host.appendChild !== "function") return;
+        host.appendChild(node);
+      } catch (err) {
+        return;
+      }
+    }
+    if (node && "textContent" in node) node.textContent = String(message);
+  }
+
   /* D101/S-P30-1: a control press is a page-local view action plus one
    * reported intent. The viewport action uses this file's own `zoom` /
    * `fitAndFollow`, so the button and the keyboard cannot diverge. Returns
-   * nothing — the production shape S-P30-2's latch rule relies on. */
+   * nothing — the production shape S-P30-2's latch rule relies on.
+   *
+   * Q-86: every press reports through the existing bridge slot with the
+   * state the handler saw — one click names the cause of an inert cluster
+   * (`chart`/`range`/`error`) instead of failing silently. A thrown handler
+   * still reports, and the page shows the error in its status line. */
   function controlPressed(controlId, value) {
-    if (chart) {
-      if (controlId === "zoom-in" || controlId === "zoom-out") {
-        var range = chart.timeScale().getVisibleLogicalRange();
-        /* FI-P30-1: a page with no bars has no range — the viewport change
-         * is a no-op, but the press still reports (never a fabricated
-         * refusal). */
-        if (range) zoom(range, controlId === "zoom-in" ? 0.8 : 1.25);
-      } else if (controlId === "reset") {
-        fitAndFollow(); // the page's default framing (D51/D60, unchanged)
+    var report = {
+      control: String(controlId),
+      value: value,
+      chart: !!chart,
+      range: null,
+      error: null,
+    };
+    try {
+      /* The visible range is the handler's input for a zoom and the
+       * diagnostic for every press. Read it live and guard every step: a
+       * missing chart, an unlaid-out range or a throwing scale is a null
+       * range, never a throw out of the press. */
+      var range = null;
+      if (chart && typeof chart.timeScale === "function") {
+        try {
+          var visible = chart.timeScale().getVisibleLogicalRange();
+          range = visible
+            ? { from: Number(visible.from), to: Number(visible.to) }
+            : null;
+        } catch (rangeErr) {
+          range = null;
+        }
       }
+      report.range = range;
+      if (chart) {
+        if (controlId === "zoom-in" || controlId === "zoom-out") {
+          /* FI-P30-1: a page with no bars has no range — the viewport change
+           * is a no-op, but the press still reports (never a fabricated
+           * refusal). */
+          if (range) {
+            zoom(range, controlId === "zoom-in" ? 0.8 : 1.25);
+          }
+        } else if (controlId === "reset") {
+          fitAndFollow(); // the page's default framing (D51/D60, unchanged)
+        }
+      }
+    } catch (err) {
+      report.error = String((err && err.message) || err);
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("lwBridge: controlPressed(" + controlId + ") failed", err);
+      }
+      showControlStatus("Control " + controlId + " failed: " + report.error);
     }
     var target = pageBridgeTarget();
     if (target && typeof target.controlPressed === "function") {
-      target.controlPressed(JSON.stringify({
-        control: String(controlId),
-        value: value,
-      }));
+      try {
+        target.controlPressed(JSON.stringify(report));
+      } catch (err) {
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn("lwBridge: controlPressed report failed", err);
+        }
+      }
     }
     return undefined;
   }
@@ -1308,10 +1398,35 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * one call here is exactly one mount per load. No bridge argument:
    * `mountControls` resolves window.lwBridge lazily at report time. */
   function mountControlCluster() {
-    var container = document.getElementById("controls");
+    var container = null;
+    try { container = document.getElementById("controls"); } catch (err) { container = null; }
     var li = moduleHandle("LwInteraction");
-    if (!container || !li || typeof li.mountControls !== "function") return [];
-    return li.mountControls(container, controlPressed);
+    var problem = null;
+    if (!container) {
+      problem = "#controls container is missing";
+    } else if (!li) {
+      problem = "LwInteraction is not loaded";
+    } else if (typeof li.mountControls !== "function") {
+      problem = "LwInteraction.mountControls is missing";
+    }
+    if (problem) {
+      /* Q-86: never return [] silently — an unmounted cluster is exactly the
+       * owner's inert toolbar and must be loud in the console. */
+      warnModule("LwInteraction");
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("lwBridge: control cluster not mounted — " + problem);
+      }
+      return [];
+    }
+    var made = li.mountControls(container, controlPressed);
+    if (!made || !made.length) {
+      warnModule("LwInteraction");
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("lwBridge: control cluster mounted zero buttons");
+      }
+      return [];
+    }
+    return made;
   }
 
   function bindChannel() {
@@ -1490,6 +1605,21 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     return true;
   }
 
+  /* Q-86: a new symbol's full replace lands on a briefly empty chart, so the
+   * right price scale keeps autoscaling to the previous ticker's prices. Re-arm
+   * autoscale on that transition only (never on a tick, never on a same-symbol
+   * / P31 boundary republish) so the next fit prices the new series without
+   * fighting a user's manual price zoom. */
+  function resetPriceScaleAutoscale() {
+    if (!chart || typeof chart.priceScale !== "function") return false;
+    try {
+      chart.priceScale("right").applyOptions({ autoScale: true });
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
   /* Q-23: layout can arrive without a resize event (the host was already
    * sized when the observer attached). A short bounded retry loop covers
    * that case without polling forever. */
@@ -1627,9 +1757,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     /* S-P11-3: same-symbol replaces preserve — capture the live range BEFORE
      * the rows land (`setData` may reset it, AR-P11-3) and re-apply it after
      * instead of fitting. New-symbol loads fit to the live edge. */
-    var preservedRange = replacePreservesViewport(env.ops)
-      ? visibleLogicalRange()
-      : null;
+    var preservesViewport = replacePreservesViewport(env.ops);
+    var preservedRange = preservesViewport ? visibleLogicalRange() : null;
+    /* Q-86: a candles replace for a NEW symbol is the y-axis trigger. A
+     * same-symbol replace (including a P31 boundary / hole republish) and a
+     * live upsert must never re-arm price autoscale. */
+    var candlesReplaced = false;
     for (var i = 0; i < env.ops.length; i++) {
       var op = env.ops[i];
       if (op && typeof op === "object" && op.op === "set_visible_range" &&
@@ -1666,9 +1799,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
       } else {
         applyRows(op.series, rows);
         sawReplace = true;
+        if (op.series === "candles") candlesReplaced = true;
       }
       applied++;
     }
+    /* Q-86: a new-symbol full replace replaces the series while the chart is
+     * briefly empty, so the right price scale keeps the previous ticker's
+     * range. Re-arm autoscale before the landing below (which frames the new
+     * series). Never for a tick or a same-symbol / P31 boundary republish. */
+    var newSymbolReplace = candlesReplaced && !preservesViewport;
+    if (newSymbolReplace) resetPriceScaleAutoscale();
     /* S-P21-1 (D60.1): the unconditional refit is gone — it was the yank. A
      * same-symbol full replace re-applies the pre-replace range (S-P11-3),
      * shifted right by the envelope newest-slot delta while following so the
@@ -1693,7 +1833,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     var awayUsable = !!(awayBase && isFinite(Number(awayBase.from)) &&
       isFinite(Number(awayBase.to)) &&
       Number(awayBase.to) > Number(awayBase.from));
-    var awayLanding = !followingBefore && slotBefore >= 0 && awayUsable;
+    /* Q-86: a new-symbol replace is navigation, not a data landing — never
+     * hold the previous ticker's away viewport over the new series. */
+    var awayLanding = !followingBefore && slotBefore >= 0 && awayUsable &&
+      !newSymbolReplace;
     if (sawReplace) {
       if (freshFrame && !(awayLanding && preservedRange)) {
         /* S-P18-3: an explicit fresh frame wins over the preserved-range
