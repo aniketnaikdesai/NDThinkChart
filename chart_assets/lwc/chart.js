@@ -1050,6 +1050,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     el.addEventListener("keydown", function (ev) {
       if (!chart) return;
       var range = chart.timeScale().getVisibleLogicalRange();
+      /* Q-94 (D4): a viewport key pressed while a magnifier selection is
+       * mid-drag cancels that selection. The press is not ignored — it still
+       * pans/zooms once — and the eventual release must not re-apply the
+       * stale rectangle. Esc keeps its own cancel below. */
+      if (zoomSelection &&
+          (ev.key === "ArrowLeft" || ev.key === "ArrowRight" ||
+           ev.key === "+" || ev.key === "=" || ev.key === "-")) {
+        cancelZoomSelection();
+      }
       if (ev.key === "Escape") {
         /* Q-88: Esc cancels an in-flight drag only — the band goes away and
          * the view is untouched. Leaving ZOOMING stays the magnifier
@@ -1082,6 +1091,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   }
 
   function zoom(range, factor) {
+    /* Q-94 (D4): every zoom entry funnels the mid-drag cancel here — the
+     * cluster, keyboard +/- and any future caller. The press is not ignored:
+     * it still moves the view once, and the stale selection (whose release
+     * would re-apply a second range change and a price pin) is dropped. */
+    if (zoomSelection) cancelZoomSelection();
     var mid = (range.from + range.to) / 2;
     var half = ((range.to - range.from) / 2) * factor;
     chart.timeScale().setVisibleLogicalRange({ from: mid - half, to: mid + half });
@@ -1604,6 +1618,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * never snaps to the edge). Consumes the pending badge: the bars it
    * announces are now on screen. */
   function goToRealtime() {
+    /* Q-94 (D4): the chevron/resume entry cancels an in-flight magnifier
+     * selection — one viewport change per gesture, no stale release. */
+    if (zoomSelection) cancelZoomSelection();
     newBarsSinceAway = false;
     var slot = newestBarSlot();
     var range = visibleLogicalRange();
@@ -1632,6 +1649,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * derivation and the pending badge is consumed on a landed fit. A deferred
    * fit (no laid-out width yet) keeps the badge until the retry lands it. */
   function fitAndFollow() {
+    /* Q-94 (D4): Reset (and any other frame-all entry) cancels an in-flight
+     * magnifier selection here, not at each caller. fitToWidth() below is
+     * deliberately untouched — a data landing must not eat a user's
+     * rectangle. */
+    if (zoomSelection) cancelZoomSelection();
     var ok = fitToWidth();
     if (ok) {
       newBarsSinceAway = false;

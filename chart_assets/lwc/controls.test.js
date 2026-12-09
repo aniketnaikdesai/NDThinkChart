@@ -1582,3 +1582,62 @@ test("(G) a bad set_timezone is terminal for its op; the channel continues", () 
   assert.equal(page.lwRouterState().mode, "ZOOMING",
     "the bad tz op's mode never reached the router state");
 });
+
+// ── Q-94 / D4: a zoom or pan pressed mid-drag cancels the selection ────────
+//
+// Before the fix a press while a magnifier selection was live left the band
+// painted: the press moved the viewport once, then the eventual release
+// applied the stale rectangle again (a second range change) and re-pinned the
+// price scale. The cancel is funneled through the mutators (zoom /
+// fitAndFollow / goToRealtime) plus the four viewport keys, so every entry —
+// cluster, keyboard, Reset, chevron — obeys one rule. The press is never
+// ignored: it still moves the view once, exactly like Reset/Esc already
+// cancel. The magnifier button and fitToWidth() are deliberate exceptions.
+
+const D4_CASES = [
+  {
+    name: "a control-zoom-in click",
+    drive(els) {
+      els["control-zoom-in"].click();
+    },
+  },
+  {
+    name: "a '-' keydown",
+    drive(els) {
+      els.chart.fire("keydown", { key: "-", preventDefault() {} });
+    },
+  },
+  {
+    name: "an ArrowLeft keydown",
+    drive(els) {
+      els.chart.fire("keydown", { key: "ArrowLeft", preventDefault() {} });
+    },
+  },
+];
+
+for (const item of D4_CASES) {
+  test("(D4) " + item.name + " mid-drag cancels the selection: one change, inert release", () => {
+    const { page, els, calls } = boot();
+    seedBars(page, 60);
+    enterZoom(page);
+    els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+    els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+    assert.ok(page.lwZoomProbe().selection, "the drag is live");
+    assert.ok(page.lwZoomProbe().band, "the band is painted");
+    calls.range.length = 0;
+
+    item.drive(els);
+
+    assert.equal(calls.range.length, 1,
+      "exactly one range change from the press");
+    assert.equal(page.lwZoomProbe().selection, null,
+      "the selection is cancelled");
+    assert.equal(page.lwZoomProbe().band, null, "the band is removed");
+
+    els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+    assert.equal(calls.range.length, 1,
+      "the following release adds no range change");
+    assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
+      "the following release adds no price pin");
+  });
+}
