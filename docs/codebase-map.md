@@ -769,18 +769,61 @@ chart_assets/lwc/historical_row.test.js (run the chart_assets/lwc node tests), a
 and an RT-bar line for one contract without a duplicate-subscription error, and whether the candle visibly
 moves between bar edges in a real window, is asserted by no suite here.
 
+**P32 note (2026-12-11) — D110: the overnight session band; no new production module, one shipped mirror
+line.** Skeleton re-run against the current tree: **315 code files, 23 test-impact rows** (the growth since
+P31's 310 is P31's own suites landing). **P32 adds no production module, dependency, migration, settings
+key, wire version, op kind or channel**, and exactly **one** shipped `chart_assets/lwc/` file moves — the
+**unused** `SESSION_COLORS` mirror in `overlays.js` (one dict key + one comment sentence); `chart.js`,
+`primitives.js`, `envelope.js`, `chart.html` and the vendored bundle are byte-identical, because the page
+draws a region from the op's own `color` and validates no kind whitelist. The index shape is unchanged, so
+every annotation above carries forward; the generator's slash-suffixed root row was repaired back to the
+slash-free form the map lint requires (the standing generator note still applies).
+
+| Row moved by P32 | What the row now means | Status |
+|---|---|---|
+| `services/session_service.py` | `session_bands` emits a **third kind**, `overnight`, one per ET calendar day over `[20:00 D, 04:00 D+1)`, clipped to `[t_min, t_max]` with the same `e > s` gate and sorted by start; the ET-day loop starts one day earlier so the first loaded day's `00:00–04:00` tail is emitted; the docstrings name the third kind. `session_bands_for_range`, the Q-54 validation, the daily gate and both pre/post windows are untouched | `[changed in P32]` |
+| `ui/lwc_view.py` | `SESSION_COLORS` gains `"overnight": "#a1a1aa"` (the alpha `0.10`, `z -10`, the pre/post keys and the unknown-kind fallback are unchanged); four sentences (module overlay bullet, reference-constants comment, `session_regions`' docstring, `_is_futures_symbol`'s docstring) now name three kinds. **`session_regions`' body and every gate are untouched** — the third band appears because its input and its colour table changed | `[changed in P32]` |
+| `chart_assets/lwc/overlays.js` | the **unused** `SESSION_COLORS` mirror gains the same key and its comment names the four sessions. No rendering or validation code moves | `[changed in P32]` |
+| `chart_assets/lwc/envelope.test.js` | one new case: the shipped `validateEnvelope` accepts a `set_overlay` op carrying an `overnight` region (the "no page change" proof) | `[changed in P32]` |
+
+**Not touched by P32 (deliberately):** `services/market_calendar.py` (the D21 collapse's trading time —
+widening it is the Q123/DG141 trap), `services/chart_model.py`, `services/time_collapse_service.py`,
+`ui/lwc_bridge.py`, `ui/main_window.py`, `ui/popout_window.py`, `data/**`, `ibkr/**`, the whole
+fetch/backfill/planner/pacing path, and every shipped page asset except the one mirror line above.
+
+**Test rows / selection for P32.** The phase adds **two** suites — tests/test_p32_overnight_band.py (the
+service and renderer evidence; planned, lands with P32-01) and tests/test_p32_fence.py (the record/contract
+fence; planned, lands with P32-03) — and **edits five
+existing ones, each declared**: `tests/test_session_service.py` (one case, now three kinds),
+`tests/test_lwc_overlays.py` (the two Q-83 cases: the overnight bounds and the cross-midnight exemption),
+`tests/test_p12_mode_parity.py` (the kind set + the renderer drops the weekend windows),
+`tests/test_d48_presentation.py` (the Monday band count/kinds) and `chart_assets/lwc/envelope.test.js` (one
+new case). No pre/post expectation is deleted or loosened; the pre/post golden literal lives in the new
+suite. A change to `services/session_service.py` should select `test_session_service`,
+`test_p32_overnight_band`, `test_d48_presentation`, `test_p12_mode_parity` and `test_lwc_overlays`; a change
+to `ui/lwc_view.py`'s `SESSION_COLORS`/`session_regions` should select `test_lwc_overlays`,
+`test_p20_futures_scoping`, `test_p12_mode_parity`, `test_d48_presentation`, `test_lwc_time_parity`,
+`test_p32_overnight_band` and the `chart_assets/lwc` node suites; a change to
+`chart_assets/lwc/overlays.js` should select the `chart_assets/lwc` node suites plus `test_lwc_overlays`
+(its harness requires the module) and `test_lwc_time_parity` (the renderer boundary scan). **G8 is
+owner-run and not claimed:** whether the grey reads as a distinct band on the owner's display is asserted
+by no suite here.
+
+**Stale status cells (this note is the authority):** the `services/` and `ui/` combined rows still show
+their P5/P6 status for the files above; P32 changes them in place without moving any path.
+
 <!-- MAP-SKELETON:BEGIN -->
 ## Module index (generated — do not hand-edit inside the skeleton markers)
 
 - `(root)` — main.py, probe_D53_4phase.py, probe_deep.py, probe_live_backfill.py
-- `chart_assets/lwc/` — alarms.js, all.js, chart.js, chart.test.js, controls.test.js, envelope.js, envelope.test.js, follow_offset.test.js, gestures.js, gestures.test.js, interaction.controls.test.js, interaction.js, lightweight-charts.standalone.production.js, overlays.js, primitives.js, studies.js, tz_format.test.js, volume_scale.test.js
+- `chart_assets/lwc/` — alarms.js, all.js, chart.js, chart.test.js, controls.test.js, envelope.js, envelope.test.js, follow_offset.test.js, gestures.js, gestures.test.js, historical_row.test.js, interaction.controls.test.js, interaction.js, lightweight-charts.standalone.production.js, overlays.js, primitives.js, studies.js, tz_format.test.js, volume_scale.test.js
 - `config/` — __init__.py, instance_lock.py, paths.py, settings.py
 - `data/` — __init__.py, alarm_store.py, bar_aggregator.py, bar_cache.py, db.py, db_backup.py, drawing_store.py, models.py, popout_store.py, study_store.py
 - `ibkr/` — __init__.py, bridge.py, client.py, contracts.py, error_codes.py, id_manager.py, market_data.py, pacing.py, realtime_bars.py, stream_health.py, subscription_manager.py, utils.py
 - `packaging/` — __init__.py
 - `services/` — __init__.py, alarm_monitor.py, alarm_service.py, backfill_service.py, chart_model.py, contract_lookup_service.py, drawing_service.py, gap_vix_service.py, ict_service.py, indicator_service.py, market_calendar.py, md_line_guard.py, option_ladder.py, option_spread_engine.py, session_service.py, sound_service.py, symbol_search.py, time_collapse_service.py, volume_baseline.py
 - `spikes/lwc/` — spike_probe.py
-- `tests/` — conftest.py, test_add_symbol_dialog_d22.py, test_alarm_d21.py, test_alarm_service.py, test_alarm_store.py, test_backfill_progress.py, test_backfill_service.py, test_bar_aggregator.py, test_chart_model.py, test_chart_mouse_router.py, test_chart_view_seam.py, test_contract_lookup_d22.py, test_d101_control_cluster.py, test_d102_d103_surface_state.py, test_d104_stale_claims.py, test_d10_d13_integration.py, test_d21_flash_lifetime.py, test_d23_nonregression.py, test_d24_9_popout_persistence.py, test_d24_alarm_full_chain.py, test_d24_popouts.py, test_d24_smoke_gate.py, test_d25_alarm_monitor.py, test_d27_aggregator_priming.py, test_d27_backfill_granularity.py … (+191 more)
+- `tests/` — conftest.py, test_add_symbol_dialog_d22.py, test_alarm_d21.py, test_alarm_service.py, test_alarm_store.py, test_backfill_progress.py, test_backfill_service.py, test_bar_aggregator.py, test_chart_model.py, test_chart_mouse_router.py, test_chart_view_seam.py, test_contract_lookup_d22.py, test_d101_control_cluster.py, test_d102_d103_surface_state.py, test_d104_stale_claims.py, test_d105_d106_tick_candle.py, test_d107_d109_tick_line.py, test_d10_d13_integration.py, test_d21_flash_lifetime.py, test_d23_nonregression.py, test_d24_9_popout_persistence.py, test_d24_alarm_full_chain.py, test_d24_popouts.py, test_d24_smoke_gate.py, test_d25_alarm_monitor.py … (+195 more)
 - `ui/` — __init__.py, add_symbol_dialog.py, alarm_dialog.py, alarm_edit_dialog.py, chart_controls.py, chart_mouse_router.py, chart_view.py, dock_layout.py, drawing_groups_dialog.py, drawing_settings_common.py, drawing_tools.py, horizontal_line_settings_dialog.py, lwc_bridge.py, lwc_host.py, lwc_view.py, main_window.py, option_spreads_panel.py, popout_window.py, studies_dialog.py, ticker_session.py, toast.py, visual_conventions.py, watchlist_panel.py, zone_settings_dialog.py
 - `ui/overlays/` — __init__.py
 

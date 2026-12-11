@@ -42,6 +42,8 @@ from data.models import Bar
 from services.backfill_service import MissingSpan
 from services.market_calendar import is_trading_day, trading_days
 
+from d1_span import elide_d1
+
 EASTERN = ZoneInfo("America/New_York")
 
 TF5 = "5 mins"
@@ -92,8 +94,20 @@ CLAIM_PHRASES = (
 # lands after \n### D53, outside this pin. Again only this literal (now
 # 4de9f5642c…) and this comment changed: boundaries, the span-extraction
 # expressions and the exact-equality comparison below are byte-identical.
+#
+# Re-pinned 2026-12-11 for the owner-authorised 2026-12-10 overnight-band
+# decision (D110 / Phase P32), which amends D1's session table in place. The
+# protected span is now hashed from the marker sentence through the end of D52
+# with the `### D1 …` block elided by the one shared boundary rule,
+# `tests/d1_span.py::elide_d1`. That puts the authorised D1 wording outside the
+# pin while every line outside D1 stays pinned; when no D1 block exists the
+# elision is a no-op, so a deleted D1 block changes the digest and the gate
+# cannot pass vacuously. The earlier 2026-11-20 re-pin (4de9f5642c…) and its
+# preamble sentence / byte-identical disclosures stay as history; the
+# boundaries, the elision call and the exact-equality comparison below are
+# byte-identical in intent.
 PROTECTED_SPAN_SHA256 = (
-    "4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede"
+    "6d53894efab3d4d55430782746325e4ce72fb2a5b209a2cf741134b3b524e7b7"
 )
 
 
@@ -442,12 +456,15 @@ def test_t34_history_markers_intact():
     assert "AC-D53.3" in text
     assert "A144" in text
     assert "R107" in text
-    # No protected wording touched since the recorded snapshot: hash the
-    # protected span only (marker sentence through end of D52).
-    head, sep, _tail = text.partition("\n### D53 ")
+    # No protected wording touched since the recorded snapshot, apart from the
+    # owner-authorised 2026-12-10 D110 amendment inside the `### D1 …` block:
+    # hash the protected span (marker sentence through end of D52) with that
+    # block elided by the one shared boundary rule.
+    elided = elide_d1(text)
+    head, sep, _tail = elided.partition("\n### D53 ")
     assert sep
-    start = text.index("This is an existing repository.")
-    span = text[start : text.index("\n### D53 ")]
+    start = elided.index("This is an existing repository.")
+    span = elided[start : elided.index("\n### D53 ")]
     assert (
         hashlib.sha256(span.encode()).hexdigest() == PROTECTED_SPAN_SHA256
     ), "protected requirements history span changed"
@@ -462,18 +479,20 @@ def test_p28_t14_pin_matches_live_span():
     import pathlib
     import re
 
-    # Re-pinned 2026-11-20 for the same owner-approved closure of RG-P7-1,
-    # RG-P7-2 and RG-D23-1 that moved the protected span: Current Tech Stack /
-    # Constraints now record the LWC-only end state, the preamble sentence
-    # adjacent to the "This is an existing repository." marker was corrected to
-    # match — the marker sentence itself is byte-identical — and the D23.1
-    # record carries its reconciliation. Digest only: 4de9f5642c…
+    # Re-pinned 2026-12-11 for the owner-authorised 2026-12-10 overnight-band
+    # decision (D110 / P32), which amends D1 in place: the live span is now
+    # hashed with the `### D1 …` block elided via tests/d1_span.py::elide_d1,
+    # so the authorised D1 wording is outside the digest while every line
+    # outside D1 stays byte-identical. 4de9f5642c… is the prior pin trail and
+    # its preamble sentence correction stays history; the marker sentence
+    # itself remains byte-identical. Digest only.
     expected = (
-        "4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede"
+        "6d53894efab3d4d55430782746325e4ce72fb2a5b209a2cf741134b3b524e7b7"
     )
     text = pathlib.Path("docs/requirements/requirements.md").read_text()
-    start = text.index("This is an existing repository.")
-    span = text[start : text.index("\n### D53 ")]
+    elided = elide_d1(text)
+    start = elided.index("This is an existing repository.")
+    span = elided[start : elided.index("\n### D53 ")]
     live = hashlib.sha256(span.encode()).hexdigest()
     assert live == expected, (
         f"live protected span digest {live} != recorded pin {expected}"
@@ -496,7 +515,7 @@ def test_p28_t14_pin_matches_live_span():
 
 
 def test_p28_t14_repin_is_pin_only():
-    """Both fences keep the exact anchors/comparison; comments name the trail."""
+    """Both fences keep the exact anchors/comparison and the D1 elision call."""
     import pathlib
 
     fences = {
@@ -504,8 +523,9 @@ def test_p28_t14_repin_is_pin_only():
         "tests/test_p15_surfacing.py": "test_t33_history_markers_intact",
     }
     anchors = (
-        'start = text.index("This is an existing repository.")',
-        'span = text[start : text.index("\\n### D53 ")]',
+        "elided = elide_d1(text)",
+        'start = elided.index("This is an existing repository.")',
+        'span = elided[start : elided.index("\\n### D53 ")]',
         "hashlib.sha256(span.encode()).hexdigest() == PROTECTED_SPAN_SHA256",
     )
     relaxed = (

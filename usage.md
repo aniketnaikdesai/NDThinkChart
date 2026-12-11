@@ -147,10 +147,10 @@ until it reconnects.
 While a symbol is charted it also takes a live trade-tick feed, so the forming candle moves with each trade instead of only when a 5-second bar arrives; the arriving 5-second bar completes the candle (the bar owns its span, so volume lands once). One tick feed is held per symbol and released when the last view of that symbol closes; if the market-data line budget is exhausted, the tick feed is refused and the chart keeps updating from the 5-second bars.
 
 ### Chart Controls & Pan / Zoom (Phase D101)
-1. Four controls sit in the chart's top-right corner, just left of the price scale: **−** zoom out, **+** zoom in, **⌕** the magnifier, and **Reset** (back to the fresh framing for the loaded symbol)
-2. The **magnifier** is a toggle — with it on, drag a region on the chart to zoom into it. Its highlighted state says whether it is actually on, not merely what was last clicked: if the chart cannot honour the switch, the button does not claim it did
+1. Four controls sit in the chart's top-right corner, just left of the price scale: **−** zoom out, **+** zoom in, **⌕** the magnifier, and **Reset** (back to the fresh framing for the loaded symbol — Reset also clears any pinned price range and restores autoscale)
+2. The **magnifier** is a toggle — with it on, drag a **rectangle** on the chart to zoom into it on **both axes**; while a drag is in progress, `Esc` cancels it and leaves the view where it was. Its highlighted state says whether it is actually on, not merely what was last clicked: if the chart cannot honour the switch, the button does not claim it did
 3. A control that cannot act right now reports instead of pretending: while alarm placement is armed, the ⌕ magnifier and the pointer wheel / drag zoom are refused, and the status bar reads `Finish or cancel alarm placement before zooming` for a few seconds (the − / + buttons and the keyboard + / − keys still zoom, so the view can be reframed without leaving placement).
-4. The chart's own gestures keep working outside those modes: drag to pan, scroll to zoom, double-click an axis to reset it; with the chart focused, the arrow keys pan, `+` / `-` zoom and `Esc` gives focus back to the app
+4. The chart's own gestures keep working outside those modes: drag to pan, scroll to zoom, double-click an axis to reset it; with the chart focused, the arrow keys pan, `+` / `-` zoom and `Esc` gives focus back to the app (when no zoom drag is in progress)
 
 ### Collapse / Expand the Watchlist (Phase D44)
 1. Click the **Watchlist** header button to collapse the dock — it shrinks to a thin vertical bar showing the rotated `WATCHLIST` label

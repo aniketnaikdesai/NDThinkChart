@@ -1,1387 +1,1186 @@
 {
   "meta": {
-    "phase": "P31",
-    "plan_ref": "docs/plan.md#Phase P31",
-    "architecture_ref": "docs/architecture.md#Phase P31",
-    "requirements_ref": "docs/requirements/requirements.md#Phase P31",
-    "notes": "docs/tasks/task_manager_notes_P31.md",
-    "baseline_commit": "563532f",
+    "phase": "P32",
+    "plan_ref": "docs/plan.md#Phase P32",
+    "architecture_ref": "docs/architecture.md#Phase P32",
+    "requirements_ref": "docs/requirements/requirements.md#Phase P32",
+    "notes": "docs/tasks/task_manager_notes_P32.md",
+    "baseline_commit": "5155a8f",
     "status": "READY_FOR_BUILD"
   },
   "tasks": [
     {
-      "id": "P31-T1",
-      "title": "P31-01 \u2014 D105/D106: one candle per span, and the bar owns its span (tick ingress, aggregator state, session upsert, older-row republish)",
-      "description": "Add the tick-driven forming candle behind the existing bar path: `BarAggregator.push_tick` refines close/high/low of the in-progress bucket (never open, volume, period_start or `_last_pushed_ts`), `push` classifies an arriving bar as merge / roll / complete-the-retained-closed-bucket so a bar losing the period-boundary race completes that row instead of being dropped, `TickerSession.on_tick_price` fans one trade print out to every aggregator through `bar_updated`, and `_append_bar` becomes the `ts`-keyed upsert both paths share (floor cap kept). The view's older-`ts` branch stops emitting `update_bar` (the page refuses it and aborts the envelope) and republishes the series through the unchanged `set_series` \u2014 one `set_bars` + one `set_volume`, heikin recomputed over the whole series. Ticks never evaluate alarms, advance `_last_chart_price`, mark the stream live or persist anything. **Rework after the P31 review:** the P19 wave-watchdog case asserts the `ts`-keyed upsert (same-bucket push replaces in place, never appends a duplicate row) instead of the pre-P31 append (ESC-149), and `update_live_bar`'s docstring stops claiming history is never resent, naming the completed-row path's explicit series republish (ESC-155).",
+      "id": "P32-T1",
+      "title": "P32-01 \u2014 the band service's third kind: overnight [20:00 D, 04:00 D+1), clipped, one per ET day",
+      "description": "`services/session_service.py::session_bands` gains one emitted kind: for each ET date D in the loop it appends `{kind: \"overnight\", start_ts: max(_ts_at_et(D, 20), t_min), end_ts: min(_ts_at_et(D + 1 day, 4), t_max)}` only when `end_ts > start_ts`, and the ET-day loop starts at `start_date \u2212 1 day` so the first loaded day's `[00:00, 04:00)` tail is emitted (the D+1 endpoint is computed from the date through `_ts_at_et`, never by adding seconds). Pre/post windows, the clip pair, the `e > s` gate, the `start_ts` sort, the Q-54 validation, the daily-and-coarser early return and `session_bands_for_range`'s body stay byte-identical; the module head and `session_bands`' \"Returns\" docstring name the third kind. The service-evidence suite `tests/test_p32_overnight_band.py` is created here with the service half (s1\u2013s6; keep its fixture helpers module-level so P32-T3 reuses them) and the one existing three-day case in `tests/test_session_service.py` is updated to the three-kind contract.",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [],
       "acceptance_criteria": [
         {
-          "id": "AC-D105.1",
-          "criterion": "Given one attached view and a bucket with no bar yet, When k trade ticks inside one span are delivered, Then after each applied tick the timeframe's forming row has close == that price, high/low == the running extremes, volume unchanged, exactly one row for the timeframe, ts == the bucket start, and at least three distinct forming states were emitted across the ticks; a tick whose price adds no state emits nothing. (Measurable: row reads + `bar_updated` capture; the row count stays one.)"
+          "id": "AC-D110.1",
+          "criterion": "Given an intraday load whose range spans at least two ET days, When `session_bands(bars, tf)` runs, Then for every ET date D from `start_date \u2212 1 day` through `end_date` it emits exactly one `{\"kind\": \"overnight\", \"start_ts\": max(_ts_at_et(D, 20), t_min), \"end_ts\": min(_ts_at_et(D + 1 day, 4), t_max)}` when `end_ts > start_ts` (zero-length windows emit nothing), the entry carries no other keys, and the whole result is sorted by `start_ts`; the D+1 endpoint comes from the date through `_ts_at_et`, never from adding seconds."
         },
         {
-          "id": "AC-D105.3",
-          "criterion": "Given armed alarms, a set `_last_chart_price` and a not-yet-live stream, When a tick sequence arrives with no bars, Then no alarm evaluation occurs, `_last_chart_price` is unchanged, `stream_health.is_live` is still False and no SQLite insert/update occurs; When the first bar arrives, the stream is marked live exactly as today. (Measurable: evaluation/write spies + attribute reads.)"
+          "id": "AC-D110.2",
+          "criterion": "Given an intraday load, Then for any ET day D whose post band is emitted, post's `end_ts` equals the overnight start for D, and that overnight band's `end_ts` equals the next day's pre `start_ts` (exact integer equality, no tolerance), no emitted pair overlaps by a positive length, and a bar whose ts is exactly `20:00` falls inside the overnight window while one at `04:00` falls inside pre (`session_bands_for_range` over the same span returns the same overnight entries \u2014 its body is not edited and inherits the third kind)."
         },
         {
-          "id": "AC-D106.1",
-          "criterion": "Given a bucket built by ticks and then its 5-second bar, Then the session's series holds exactly one row at the bucket's ts for that timeframe and no row at ts + 5, and the view leg applies the corrected row without appending: a same/newer ts rides `update_bar`, a row older than the tail rides one `set_bars` + one `set_volume` (S-P31-8) and never an older-ts `update_bar`, so `apply_ops_to_bars` of the emitted envelope contains the corrected row. (Measurable: series keys + op capture + fold.)"
+          "id": "AC-D110.3",
+          "criterion": "Given a range whose first bar is `00:00 ET` on day D, Then the overnight entry for D\u22121 (the first loaded day's morning tail) has `start_ts == t_min`; given a range whose last bar is `23:55 ET`, the entry for that day has `end_ts == t_max`; and in every fixture no emitted band has `start_ts < t_min` or `end_ts > t_max` \u2014 clipped, never extrapolated."
         },
         {
-          "id": "AC-D106.2",
-          "criterion": "Given tick close 100.02 then a bar close 100.00 covering the same span, Then after the bar the candle's close is 100.00; a later tick at 100.03 moves it to 100.03; a tick high above the bar's high survives as the candle's high. In heikin mode the boundary republish's completed row uses its true predecessor and the forming row (whose predecessor changed) is re-sent in the same batch, with `_tick_candle_cols` never called for the older row. (Measurable: sequence assertions + payload vs `heikin_ashi(candle_display_rows(...))`.)"
+          "id": "AC-D110.4",
+          "criterion": "Given a daily-and-coarser timeframe (`1 day`, `1 week`, `1 month`), Then `session_bands` returns `[]` exactly as before; given an empty bar list, `[]`; given a load that ends exactly at `20:00 ET`, no overnight band of zero length is emitted (the `e > s` gate, unedited)."
         },
         {
-          "id": "AC-D106.3",
-          "criterion": "Given a tick-derived open and then two bars in one bucket, Then the candle's open equals the first bar's open and its volume equals the two bars' sum, ticks added no volume, and a late closing bar's volume is added exactly once. (Measurable: open/volume assertions across the sequence.)"
+          "id": "AC-D110.6",
+          "criterion": "Given a fixed two-day fixture and a golden list of the pre/post dicts written from the pre-change behaviour (instants the existing suite already asserts), When `session_bands` runs after the change, Then every `pre` and `post` entry equals that golden exactly in kind, `start_ts`, `end_ts` and relative order \u2014 the windows, the clip pair, the `e > s` gate and the sort are unchanged."
         },
         {
-          "id": "AC-D106.4",
-          "criterion": "Given any number of ticks at or after a bucket start, When the covering bar arrives, Then the bar is applied, not treated as a stale replay: `bar_updated` fires with the bar's close and `_last_pushed_ts` equals the bar's ts. A tick whose trade time is inside a span a bar has already closed is ignored and changes nothing; a tick at the span's end applies. Both arrival orders of the period-boundary race yield the same row, a bar for a bucket older than the one retained is a no-op, and an adopted week/month base survives a tick (mutated, never replaced). (Measurable: emission capture + row equality across orders.)"
-        },
-        {
-          "id": "AC-D108.1",
-          "criterion": "Given two aggregators (`1 min`, `15 mins`) on one session, When one tick arrives on the session's tick line, Then both forming rows advance and a tick on a foreign reqId (req_id + 1) moves neither \u2014 one tick sequence drives every loaded timeframe with no per-view ingress. (Measurable: both series' tails + emission counts.)"
-        },
-        {
-          "id": "ESC-149",
-          "criterion": "Given a session seeded with 8 ETH sessions x 192 five-minute bars (1536 rows, tail ts 19:55) and, after the history-wave watchdog fires, a push for that same 19:55 bucket at close 101.25 / volume 500.0, Then `session.get_bars(TF)` still holds 1536 rows, its tail ts is 19:55 and the tail's close/volume are 101.25/500.0 (the `ts`-keyed upsert replaced in place, AC-D106.1); a push for a genuinely newer bucket (20:00) appends exactly one row. (Measurable: row count + tail ts/close/volume.)"
-        },
-        {
-          "id": "ESC-155",
-          "criterion": "Given `LwcChartView.update_live_bar`'s docstring, Then it describes the tick path as the ops-only path and the completed-row path as an explicit series republish (one `set_bars` + one `set_volume` per bucket boundary per view), and contains no claim that history is never resent. (Measurable: `inspect.getdoc`.)"
+          "id": "AC-D110.8",
+          "criterion": "Given winter (EST) and summer (EDT) fixtures and the two DST-transition nights, Then the overnight instants are `ZoneInfo(\"America/New_York\")` wall-clock boundaries (never fixed offsets): `20:00` of D is `01:00 UTC` next day in winter and `00:00 UTC` in summer, `04:00` of D+1 is `09:00 UTC` winter / `08:00 UTC` summer, and the spring-forward night (2024-03-09 20:00 EST \u2192 2024-03-10 04:00 EDT) is one 7-hour band and the autumn night (2024-11-02 20:00 EDT \u2192 2024-11-03 04:00 EST) one 9-hour band \u2014 neither split nor dropped."
         }
       ],
       "tests": [
         {
-          "test_id": "P31-T1-01",
+          "test_id": "P32-T1-01",
           "linked_acceptance_criterion": [
-            "AC-D105.1"
+            "AC-D110.1"
           ],
           "type": "unit",
-          "description": "New suite case (a): a `TickerSession` on the duck-typed host (`tests/test_d67_forming_candle.py` shape), `_wall_now` a fake clock, `_tick_req_id = 7`; deliver five ticks at distinct prices inside one `1 min` bucket and read `get_bars('1 min')[-1]` plus the `bar_updated` emissions after each.",
-          "expected_result": "After each tick the row's close equals that price, high/low are the running extremes, volume is unchanged, exactly one row exists for `1 min`, its ts is the bucket start; at least three distinct states were emitted; no `ts + 5` row appears."
+          "description": "s1 in `tests/test_p32_overnight_band.py`: a winter EST ET day (2024-01-10) whose bars run 04:00\u201323:55, `session_bands(bars, \"5 mins\")`.",
+          "expected_result": "One entry of each kind in `start_ts` order (pre 04:00/09:30, post 16:00/20:00, overnight 20:00 Jan 10 \u2192 04:00 Jan 11); the overnight entry's `end_ts == _ts_at_et(2024-01-11, 4)` and `start_ts == _ts_at_et(2024-01-10, 20)`; no extra keys; every zero-length candidate absent."
         },
         {
-          "test_id": "P31-T1-02",
+          "test_id": "P32-T1-02",
           "linked_acceptance_criterion": [
-            "AC-D105.1"
+            "AC-D110.3"
           ],
           "type": "unit",
-          "description": "New suite case (b): one more tick at the last price with no new extreme (the content-equality predicate).",
-          "expected_result": "Zero `bar_updated` emissions and the row's six displayed fields are byte-for-byte what they were \u2014 a quiet tape emits nothing."
+          "description": "s3a: a range whose first bar is `00:00 ET` on day D and whose last bar is later than `04:00` the same day.",
+          "expected_result": "The D\u22121 overnight entry exists with `start_ts == t_min` (the 00:00 bar) and `end_ts == _ts_at_et(D, 4)`; no band starts before `t_min`."
         },
         {
-          "test_id": "P31-T1-03",
+          "test_id": "P32-T1-03",
           "linked_acceptance_criterion": [
-            "AC-D106.2"
+            "AC-D110.3"
           ],
           "type": "unit",
-          "description": "New suite case (c): tick close 100.02, then the covering bar with close 100.00 and high 100.04 (an earlier tick high was 100.05), then a tick at 100.03.",
-          "expected_result": "Close is 100.00 after the bar, 100.03 after the later tick, and the high remains the tick's 100.05 (the bar's narrower high does not cap it)."
+          "description": "s3b: a range whose middle day has evening bars through `23:55` and whose last bar is that `23:55`.",
+          "expected_result": "The evening entry for that day has `end_ts == t_max`; no band ends after `t_max`; a separate case loads bars that start after a window's mapped start and asserts the band is clipped, never extended left of `t_min`."
         },
         {
-          "test_id": "P31-T1-04",
+          "test_id": "P32-T1-04",
           "linked_acceptance_criterion": [
-            "AC-D106.3"
+            "AC-D110.6"
           ],
           "type": "unit",
-          "description": "New suite case (d): a tick opens a bucket, then two bars with distinct opens and volumes arrive.",
-          "expected_result": "The candle's open equals the first bar's open, its volume equals the two bars' sum, ticks contributed zero, and `open_from_tick` is False once a bar has set the open."
+          "description": "s4: the pre/post golden \u2014 a fixed two-day fixture compared against a literal list of pre/post dicts derived from the existing suite's asserted instants (not regenerated from the changed service).",
+          "expected_result": "`[b for b in bands if b[\"kind\"] in (\"pre\", \"post\")] == GOLDEN_PRE_POST` byte-for-byte (kind, start_ts, end_ts, order); the overnight entries are excluded only by that filter, and a widened or re-clipped pre/post window fails the equality."
         },
         {
-          "test_id": "P31-T1-05",
+          "test_id": "P32-T1-05",
           "linked_acceptance_criterion": [
-            "AC-D106.4"
+            "AC-D110.4"
           ],
           "type": "unit",
-          "description": "New suite case (e): 30 ticks, then the covering bar, then a tick whose `trade_ts` is inside the just-closed span, then a tick at the span's end.",
-          "expected_result": "The bar lands (`bar_updated` fired with the bar's close, `_last_pushed_ts` == the bar's ts); the inside-span tick emits nothing and changes no field; the span-end tick applies."
+          "description": "s5 + the load-ending-at-20:00 edge: `1 day`, `1 week`, `1 month` on the same bars; an empty list; and a load whose last bar is exactly `20:00 ET`.",
+          "expected_result": "`[]` for each daily-and-coarser timeframe and for the empty list; the 20:00-ending load yields no zero-length overnight band (and no band whose `end_ts == start_ts`)."
         },
         {
-          "test_id": "P31-T1-06",
+          "test_id": "P32-T1-06",
           "linked_acceptance_criterion": [
-            "AC-D106.4",
-            "AC-D106.3"
-          ],
-          "type": "integration",
-          "description": "New suite case (e2), the period-boundary fixture in both arrival orders: a `12:00` `1 min` candle from bars whose last ts is `12:00:50` (volume V, high H, low L); order A moves the clock to `12:01:00`, delivers a tick (opening `12:01`), then the `12:00:55` bar (volume b, close c, wider high h'); order B delivers the same bar while `12:00` is open, then the rollover tick.",
-          "expected_result": "Both orders produce the same `12:00` row field for field: volume V + b, close c, high max(H, h'), low min(L, l'), ts `12:00:00`, row count unchanged; one `bar_updated` carried that row with `is_new == False`; the open `12:01` candle's volume is still 0."
-        },
-        {
-          "test_id": "P31-T1-07",
-          "linked_acceptance_criterion": [
-            "AC-D106.1"
-          ],
-          "type": "integration",
-          "description": "New suite case (e2)'s view leg plus (f): with a `LwcChartView` whose tail is the `12:01` row, call `update_live_bar` with the corrected `12:00` row; separately assert row identity after ticks and after the bar, and that a row the series does not hold is a no-op.",
-          "expected_result": "The envelope holds exactly one `set_bars` and one `set_volume` and zero `update_bar`; the `apply_ops_to_bars` fold yields the corrected `12:00` row with volume V + b and the widened high/low; `_plotted`'s length is unchanged; the partial marker still names `12:01`; no row exists at `ts + 5`; the absent row is a silent no-op."
-        },
-        {
-          "test_id": "P31-T1-08",
-          "linked_acceptance_criterion": [
-            "AC-D105.3"
+            "AC-D110.8"
           ],
           "type": "unit",
-          "description": "New suite case (g): alarms armed, spies on `evaluate_alarms` and `AlarmStore.mark_triggered`, a DB write spy, a set `_last_chart_price`; ticks with no bars, then the first bar.",
-          "expected_result": "While only ticks arrive: zero evaluations, `last_chart_price` unchanged, `stream_health.is_live` False, no insert/update. After the first bar the stream is live exactly as the bar path does today."
+          "description": "s2: the DST-transition nights \u2014 bars across 2024-03-09/10 (spring forward) and 2024-11-02/03 (autumn back).",
+          "expected_result": "Exactly one overnight band per night; the spring one spans 7 real hours from `20:00 EST` (`2024-03-10T01:00Z`) to `04:00 EDT` (`2024-03-10T08:00Z`), the autumn one 9 real hours from `20:00 EDT` (`2024-11-03T00:00Z`) to `04:00 EST` (`2024-11-03T09:00Z`); neither is split in two nor missing."
         },
         {
-          "test_id": "P31-T1-09",
+          "test_id": "P32-T1-07",
           "linked_acceptance_criterion": [
-            "AC-D108.1"
+            "AC-D110.2"
           ],
           "type": "unit",
-          "description": "New suite case (h): one session with `1 min` and `15 mins` aggregators; one tick on reqId 7, then one on 8.",
-          "expected_result": "The tick on 7 advances both forming rows; the tick on 8 advances neither (the session filters by its own `_tick_req_id`)."
+          "description": "s6: `session_bands_for_range(t_min, t_max, tf)` over the same span as a bar load, plus the adjacency check on a full two-day fixture.",
+          "expected_result": "The helper's overnight entries equal `session_bands`' for the same range; post.`end_ts` == overnight.`start_ts` and overnight.`end_ts` == next pre.`start_ts`; a ts of exactly `20:00` lies in `[overnight.start_ts, overnight.end_ts)` while a ts of exactly `04:00` does not (it is the pre start); no two bands overlap by a positive length."
         },
         {
-          "test_id": "P31-T1-10",
+          "test_id": "P32-T1-08",
           "linked_acceptance_criterion": [
-            "AC-D106.2"
+            "AC-D110.1"
           ],
           "type": "unit",
-          "description": "New suite case (e3): the boundary fixture in `heikin` mode; patch `_tick_candle_cols` and assert its call count.",
-          "expected_result": "The emitted `set_bars` payload's open/close for the completed row equal `chart_model.heikin_ashi(chart_model.candle_display_rows(final_plotted, cmap))` at that index; the forming row's values equal the same computation over the final series; `_tick_candle_cols` was called zero times."
-        },
-        {
-          "test_id": "P31-T1-11",
-          "linked_acceptance_criterion": [
-            "AC-D106.4"
-          ],
-          "type": "unit",
-          "description": "New suite case (i), journey 88's edges: a bar two buckets old; a bar older than the retained bucket; a bar for the open bucket followed by one for the closed bucket; a `1 week` adopted base under a tick and under a rollover; a prime-leg bar (`on_historical_bar` -> `push`) and a tick after it.",
-          "expected_result": "The two-buckets-old and older-than-retained bars change no row and emit nothing; the open-bucket bar clears `_closing` so the following closed-bucket bar is ignored; the adopted week base is mutated not replaced, and a rollover retains the closed state in `_closing` (only `adopt_period_base`/`drop_period_base` null it); the prime-leg bar sets `_last_bar_span_end` and a later tick applies while a `trade_ts` inside the primed span is applied only because no realtime bar owns it."
-        },
-        {
-          "test_id": "P31-T1-12",
-          "linked_acceptance_criterion": [
-            "ESC-149"
-          ],
-          "type": "integration",
-          "description": "`tests/test_p19_prefetch_depth.py`'s watchdog case: after the watchdog strand-finalize, push `_et_ts(2026, 10, 2, 19, 55)` (the seeded tail's ts) with close 101.25 / volume 500.0, then push `_et_ts(2026, 10, 2, 20, 0)`.",
-          "expected_result": "After the same-bucket push: `len(session.get_bars(TF)) == seeded` (1536), the tail ts is still 19:55, and its close/volume are 101.25/500.0. After the 20:00 push: `seeded + 1` rows with 20:00 as the tail."
-        },
-        {
-          "test_id": "P31-T1-13",
-          "linked_acceptance_criterion": [
-            "ESC-155"
-          ],
-          "type": "unit",
-          "description": "In `tests/test_d105_d106_tick_candle.py`: read `inspect.getdoc(LwcChartView.update_live_bar)` and assert its wording.",
-          "expected_result": "The docstring names the explicit republish (`set_bars` + `set_volume`) for the completed-row path and contains no substring 'never resent'."
+          "description": "`tests/test_session_service.py`: rename `test_session_bands_intraday_returns_pre_post` to `..._returns_pre_post_overnight` and assert on its existing three-day January-2024 fixture.",
+          "expected_result": "3 `pre`, 3 `post`, 2 `overnight`, `len(bands) == 8`; the kind sequence in `start_ts` order; the first band clipped to `t_min`, the last to `t_max`; Jan 10's overnight window is 20:00 Jan 10 \u2192 04:00 Jan 11; the old \"no RTH or overnight\" line is gone. The other seven cases in the file are unchanged and green."
         }
       ],
       "expected_artifacts": [
-        "`ibkr/realtime_bars.py` \u2014 new module constant `RT_BAR_SECONDS = 5`; `subscribe` passes it where the literal `5` is passed today (argument order, values and the wire call unchanged).",
-        "`data/bar_aggregator.py` \u2014 `__init__(..., bar_span_seconds: int = 5)` (new keyword last, defaulted, stored); `_AggState.open_from_tick: bool = False`; `_last_bar_span_end`, `_last_tick_ts`, `_closing: _AggState | None`; `push` becomes a three-way classify (merge / roll / complete-the-retained-closed-bucket) with `_closing` retained on every rollover from a bar or a tick and nulled only by `adopt_period_base`/`drop_period_base`; `push_tick(trade_ts, price) -> tuple[Bar | None, bool]` per the plan's rules (non-finite/<=0 refused, older-than-last-span and older-than-last-tick ignored, never opens an older bucket, never moves open/volume/period_start, mutates an adopted base).",
-        "`ui/ticker_session.py` \u2014 `_tick_req_id` + `tick_req_id` property + the S0 comment rule; `on_tick_price(req_id, price, trade_ts=None)`; `_emit_forming_bar(bar, is_new)` with the content-equality predicate; `_append_bar` becomes the `ts`-keyed upsert (`bisect_left(..., key=int(b.ts))`, replace in place, absent ts a no-op) that keeps the existing `floor_bar_budget` cap; `_stamp_partial` gains the completed-row carry branch while its open-candle body is byte-identical.",
-        "`ui/lwc_view.py` \u2014 `update_live_bar`'s older-`ts` guard now calls the new `_replace_row`, which replaces the row in `_bars` and calls the unchanged `set_series(self._mode, list(self._bars))`; the docstring's out-of-order sentence splits into stale-tick (ignored) and older-bar (republished). `update_last_bar`, `set_series` and `_tick_candle_cols` untouched.",
-        "`tests/test_d105_d106_tick_candle.py` \u2014 new suite, cases (a), (b), (c), (d), (e), (e2), (e3), (f), (g), (h), (i).",
-        "`tests/test_p19_prefetch_depth.py` \u2014 only the wave-watchdog case's post-watchdog bar push becomes the `ts`-upsert assertion (unchanged length, tail ts 19:55, pushed close/volume) plus a genuinely-newer-bucket append (ESC-149); the wave/watchdog assertions above it are byte-identical.",
-        "`tests/test_d105_d106_tick_candle.py` \u2014 one added case reading `update_live_bar`'s docstring (ESC-155); every existing case unchanged."
+        "services/session_service.py \u2014 `session_bands` emits the `overnight` kind; module head and Returns docstring name it",
+        "tests/test_p32_overnight_band.py \u2014 new service-evidence suite (s1\u2013s6)",
+        "tests/test_session_service.py \u2014 the renamed three-kind case"
       ],
       "touches_files": [
-        "ibkr/realtime_bars.py",
-        "data/bar_aggregator.py",
-        "ui/ticker_session.py",
-        "ui/lwc_view.py",
-        "tests/test_d105_d106_tick_candle.py",
-        "tests/test_p19_prefetch_depth.py"
+        "services/session_service.py",
+        "tests/test_session_service.py",
+        "tests/test_p32_overnight_band.py"
       ],
-      "doc_required": false,
       "inputs": [
-        "`BarAggregator.push`'s frozen signature and bar-only semantics (one row per bucket, `_last_pushed_ts` monotonic replay guard, merge/rollover)",
-        "`TickerSession`'s bar ingress (`on_realtime_bar`, `_append_bar`, `_stamp_partial`, `bar_updated`, `get_bars`) and the `_wall_now` seam wired to `MainWindow._now_ts`",
-        "`LwcChartView.set_series(mode, rows)` \u2014 the reload path `_replace_row` reuses unchanged",
-        "`chart_model.heikin_ashi` / `candle_display_rows` / `is_bar_plotted` as the display projection",
-        "`floor_bar_budget(timeframe, extended_hours)` (D42/S18)"
+        "loaded Bar lists (Bar.ts seconds) for the fixtures",
+        "docs/plan.md#Phase P32 \u00a7 P32-01",
+        "docs/architecture.md#Phase P32 \u00a7 Frozen Interfaces"
       ],
       "outputs": [
-        "a forming row that moves on trade ticks and is superseded by its 5-second bar without a second observation of the span",
-        "a period-boundary bar that completes the just-closed row and reaches the view as a series republish",
-        "the two watermarks (`_last_bar_span_end`, `_last_tick_ts`) that keep the bar from being dropped and the stale tick from rewriting a closed span"
+        "session_bands returns pre/post/overnight dicts sorted by start_ts",
+        "a green service-evidence suite"
       ],
-      "size": "M",
+      "doc_required": false,
       "status": "done",
+      "size": "M",
       "context": {
         "read_files": [
           {
-            "path": "ibkr/realtime_bars.py",
-            "lines": "18-52",
-            "why": "edit: name the `5` barSize at line 46 as `RT_BAR_SECONDS`; read-only: `subscribe`'s readiness -> pacing -> id -> send -> stamp order"
+            "path": "services/session_service.py",
+            "lines": [
+              "1-20",
+              "39-115"
+            ],
+            "why": "edit: the module head docstring (1-5), the ET-day loop, its two clipped windows and the sort (84-107), and `session_bands`' Returns block \u2014 add the overnight branch and start the loop at `start_date \u2212 1 day`; read-only: the Q-54 ts validation (49-72) and `session_bands_for_range` (115-125) stay byte-identical"
           },
           {
-            "path": "data/bar_aggregator.py",
+            "path": "tests/test_session_service.py",
             "lines": [
-              "1-60",
-              "105-267"
+              "1-45"
             ],
-            "why": "edit: `TIMEFRAME_SECONDS`/`_AggState` (1-60), `_bucket_start` caller, constructor and period-base methods (120-210), `push` (211-254), `current_bar` (255-267); read-only: the ET/calendar anchoring in `_bucket_start`"
+            "why": "edit: `test_session_bands_intraday_returns_pre_post` becomes the three-kind case; read-only: the UTC-boundary, DST, boundary-clipping and Q-54 cases below keep their fixtures and assertions"
+          }
+        ],
+        "contracts": [
+          {
+            "ref": "services/session_service.py:session_bands",
+            "status": "existing"
           },
           {
-            "path": "ui/ticker_session.py",
+            "ref": "services/session_service.py:session_bands_for_range",
+            "status": "existing"
+          },
+          {
+            "ref": "services/session_service.py:_ts_at_et",
+            "status": "existing"
+          },
+          {
+            "ref": "services/session_service.py:_et_date",
+            "status": "existing"
+          },
+          {
+            "ref": "services/time_collapse_service.py:is_daily_or_coarser",
+            "status": "existing"
+          },
+          {
+            "status": "new",
+            "signature": "overnight entry: {\"kind\": \"overnight\", \"start_ts\": max(_ts_at_et(D, 20), t_min), \"end_ts\": min(_ts_at_et(D + 1 day, 4), t_max)} \u2014 appended only when end_ts > start_ts, one per ET date D from (start_date \u2212 1 day) through end_date; result sorted by start_ts",
+            "module": "services/session_service.py"
+          }
+        ],
+        "architecture_ref": "docs/architecture.md#Phase P32",
+        "plan_ref": "docs/plan.md#Phase P32",
+        "requirement_ids": [
+          "AC-D110.1",
+          "AC-D110.2",
+          "AC-D110.3",
+          "AC-D110.4",
+          "AC-D110.6",
+          "AC-D110.8",
+          "A258",
+          "A260",
+          "A261",
+          "A263",
+          "R201",
+          "R206"
+        ],
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_session_service.py tests/test_p32_overnight_band.py -q",
+        "memory_refs": [
+          "offscreen"
+        ],
+        "graph_excerpt": null,
+        "needs_graphify": false,
+        "size": "M"
+      }
+    },
+    {
+      "id": "P32-T2",
+      "title": "P32-02a \u2014 the grey key, the unused JS mirror, the three-kind docstrings and the four declared enumerations",
+      "description": "`ui/lwc_view.py::SESSION_COLORS` gains `\"overnight\": \"#a1a1aa\"` \u2014 the pre/post keys, `SESSION_POST_COLOR`, `SESSION_ALPHA = 0.10` and `SESSION_Z = -10` are untouched, and `session_regions`' body (every gate) is not edited by a single line; the four docstring/comment sites that describe the band set name the three kinds. The unused `SESSION_COLORS` mirror in `chart_assets/lwc/overlays.js` gains the same key with its comment naming the four sessions, and one new `set_overlay` case in `chart_assets/lwc/envelope.test.js` proves the shipped validator accepts an `overnight` region op. The four declared existing cases are updated to the three-kind contract (`tests/test_lwc_overlays.py` two Q-83 cases, `tests/test_p12_mode_parity.py`, `tests/test_d48_presentation.py`), and `tests/test_p32_overnight_band.py` gains the r8 mirror-equality pin and the r9 enumeration-count pin (read P32-T1's service half and its helpers first, then append).",
+      "agent": "build_worker",
+      "task_type": "build",
+      "dependencies": [
+        "P32-T1"
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "AC-D110.1",
+          "criterion": "Given the live modules, Then `ui/lwc_view.py::SESSION_COLORS == {\"pre\": \"#f59e0b\", \"post\": \"#60a5fa\", \"overnight\": \"#a1a1aa\"}`, `SESSION_POST_COLOR == \"#60a5fa\"`, `SESSION_ALPHA == 0.10` and `SESSION_Z == -10`; the JS `SESSION_COLORS` in `chart_assets/lwc/overlays.js` equals the Python table key-for-key and value-for-value (the mirror cannot lie); and the shipped `validateEnvelope` accepts a `set_overlay` op carrying one `{shape: \"region\", kind: \"overnight\", from: 1, to: 5, color: \"#a1a1aa\", alpha: 0.10, z: -10}` region."
+        },
+        {
+          "id": "AC-D110.4",
+          "criterion": "Given `ui/lwc_view.py::session_regions`' source, Then its body is unedited: the `not ext_hours or not bars or is_daily_or_coarser(timeframe)` early return, the futures-root suppression, the at-least-one-plotted-bar-in-`[start_ts, end_ts)` test, the `0 <= from < to <= n-1` guard and the `SESSION_COLORS.get(kind, SESSION_POST_COLOR)` paint are all still present, so ledger rows #4\u2013#8 remain true by non-modification."
+        },
+        {
+          "id": "AC-D110.6",
+          "criterion": "Given the four declared existing cases, Then each expects the three-kind contract and no pre/post expectation is deleted or loosened: `test_Q83_full_session_bands_map_inside_the_axis` expects the overnight row with both bounds, `test_Q83_no_region_crosses_a_day_with_no_bars` keeps the single-ET-date rule for pre/post and asserts every overnight-covered bar's ts lies in `[20:00 of the band's start date, 04:00 of the next ET date)`, `test_p12_t5_t52_bands_collapse_parity` expects the three-kind service set and zero rendered overnight regions on its weekend span, and `test_p8_t04_t11_bands_collapse_regions_absent_for_new_timeframes` expects the four bands of a single `00:00\u201323:59` ET day (`overnight`, `pre`, `post`, `overnight` by start)."
+        },
+        {
+          "id": "DOC-P32-02",
+          "criterion": "Given `ui/lwc_view.py`'s four named prose sites (the module overlay bullet, the reference-constants comment, `session_regions`' docstring intro and `_is_futures_symbol`'s docstring), Then each names the three kinds (contains `overnight`) and none still describes the band set as a two-kind table."
+        },
+        {
+          "id": "ENUM-P32-02",
+          "criterion": "Given the touched files, Then no band enumeration still states a two-kind contract: no `{\"pre\", \"post\"}` / `(\"pre\", \"post\")` band-kind literal remains in `ui/lwc_view.py`'s or the four touched test files' band expectations, and every kind list naming pre and post also names overnight \u2014 asserted as a count over the touched files so a \"widened until it passes\" edit cannot hide."
+        }
+      ],
+      "tests": [
+        {
+          "test_id": "P32-T2-01",
+          "linked_acceptance_criterion": [
+            "AC-D110.1"
+          ],
+          "type": "unit",
+          "description": "Read the live constants from `services` imports and `ui.lwc_view`.",
+          "expected_result": "`LV.SESSION_COLORS == {\"pre\": \"#f59e0b\", \"post\": \"#60a5fa\", \"overnight\": \"#a1a1aa\"}`, `LV.SESSION_POST_COLOR == \"#60a5fa\"`, `LV.SESSION_ALPHA == 0.10`, `LV.SESSION_Z == -10`."
+        },
+        {
+          "test_id": "P32-T2-02",
+          "linked_acceptance_criterion": [
+            "AC-D110.1"
+          ],
+          "type": "integration",
+          "description": "r8 in `tests/test_p32_overnight_band.py`: `_run_node({})` through the existing overlays.js harness (the one `tests/test_lwc_overlays.py:360` uses).",
+          "expected_result": "`_run_node({})[\"colors\"] == LV.SESSION_COLORS` \u2014 same keys, same hex strings."
+        },
+        {
+          "test_id": "P32-T2-03",
+          "linked_acceptance_criterion": [
+            "AC-D110.4"
+          ],
+          "type": "unit",
+          "description": "AST/source-shape pin on `ui/lwc_view.py::session_regions`: read the function source via `inspect.getsource` or `ast`.",
+          "expected_result": "The source still contains the ext_hours/daily/futures early return, the covered-bar test, the `0 <=` / `n - 1` guard, and the `SESSION_COLORS.get(kind, SESSION_POST_COLOR)` paint; the signature is `(bars, plotted, timeframe, ext_hours, symbol=None)`."
+        },
+        {
+          "test_id": "P32-T2-04",
+          "linked_acceptance_criterion": [
+            "AC-D110.1"
+          ],
+          "type": "unit",
+          "description": "One new case in `chart_assets/lwc/envelope.test.js` (node): `validateEnvelope({v: 1, ops: [{op: \"set_overlay\", series: \"overlays\", name: \"session\", regions: [{shape: \"region\", kind: \"overnight\", from: 1, to: 5, color: \"#a1a1aa\", alpha: 0.10, z: -10}]}]})`.",
+          "expected_result": "`.ok === true`, and no existing assertion in the file changes."
+        },
+        {
+          "test_id": "P32-T2-05",
+          "linked_acceptance_criterion": [
+            "AC-D110.6"
+          ],
+          "type": "unit",
+          "description": "Updated `tests/test_lwc_overlays.py::test_Q83_full_session_bands_map_inside_the_axis` on its `04:00\u201320:00` 15-minute two-day fixture.",
+          "expected_result": "Kind sequence `[\"pre\", \"post\", \"overnight\", \"pre\", \"post\"]`; the overnight row's `from` maps to the 20:00 ET bar of day 24 and its `to` to the 04:00 ET bar of day 25 \u2014 in the fixture's UTC minutes those are `_utc_minutes(24, 24*60)` and `_utc_minutes(25, 8*60)` (EDT = UTC\u22124); every row still satisfies `0 <= from < to <= n-1`."
+        },
+        {
+          "test_id": "P32-T2-06",
+          "linked_acceptance_criterion": [
+            "AC-D110.6"
+          ],
+          "type": "unit",
+          "description": "Updated `tests/test_lwc_overlays.py::test_Q83_no_region_crosses_a_day_with_no_bars`: the single-date assertion is scoped to pre/post; overnight gets the ET-window membership assertion.",
+          "expected_result": "Every pre/post region's covered bars are one ET date; for overnight, every bar whose index satisfies `from <= idx < to` (the half-open span \u2014 the `to` bar itself is the pre-market bar at 04:00) has a ts in `[20:00 of the band's start date, 04:00 of the next ET date)`; the RTH-only load still returns `[]`; no other case in the file changes."
+        },
+        {
+          "test_id": "P32-T2-07",
+          "linked_acceptance_criterion": [
+            "AC-D110.6"
+          ],
+          "type": "unit",
+          "description": "Updated `tests/test_p12_mode_parity.py::test_p12_t5_t52_bands_collapse_parity` on its Friday\u2192Monday span.",
+          "expected_result": "`{b[\"kind\"] for b in session_bands(bars, TIMEFRAME)} == {\"pre\", \"post\", \"overnight\"}`; the rendered 30-min and 15-min region kind lists are equal and carry no `overnight` kind (the weekend windows hold no plotted bar, so Q-83 drops them); the daily-and-coarser and Ext-Hours-OFF assertions are unchanged."
+        },
+        {
+          "test_id": "P32-T2-08",
+          "linked_acceptance_criterion": [
+            "AC-D110.6"
+          ],
+          "type": "unit",
+          "description": "Updated `tests/test_d48_presentation.py::test_p8_t04_t11_bands_collapse_regions_absent_for_new_timeframes` Monday assertion.",
+          "expected_result": "`session_bands_for_range(2026-10-26 00:00 ET, 2026-10-26 23:59 ET, \"1 hour\")` returns four bands whose kinds are `[\"overnight\", \"pre\", \"post\", \"overnight\"]` sorted by start (the morning tail and the evening head), replacing `len == 2`; the daily-and-coarser and `session_regions == []` halves are unchanged."
+        },
+        {
+          "test_id": "P32-T2-09",
+          "linked_acceptance_criterion": [
+            "DOC-P32-02",
+            "ENUM-P32-02"
+          ],
+          "type": "unit",
+          "description": "r9 in `tests/test_p32_overnight_band.py`: read `ui/lwc_view.py` and the four touched test files as text and count the band-kind enumerations.",
+          "expected_result": "No `{\"pre\", \"post\"}` / `(\"pre\", \"post\")` band-kind literal remains in those files; every band kind list naming pre and post also names overnight; each of the four docstring sites contains `overnight`; `SESSION_ALPHA`/`SESSION_Z`/the pre/post hex literals are unchanged."
+        }
+      ],
+      "expected_artifacts": [
+        "ui/lwc_view.py \u2014 `SESSION_COLORS` overnight key; four docstring/comment sites name three kinds; `session_regions` body untouched",
+        "chart_assets/lwc/overlays.js \u2014 the mirror key and its comment sentence",
+        "chart_assets/lwc/envelope.test.js \u2014 one `set_overlay` overnight-region case",
+        "tests/test_lwc_overlays.py, tests/test_p12_mode_parity.py, tests/test_d48_presentation.py \u2014 the four declared case updates",
+        "tests/test_p32_overnight_band.py \u2014 the r8 mirror pin and the r9 enumeration pin appended"
+      ],
+      "touches_files": [
+        "ui/lwc_view.py",
+        "chart_assets/lwc/overlays.js",
+        "chart_assets/lwc/envelope.test.js",
+        "tests/test_lwc_overlays.py",
+        "tests/test_p12_mode_parity.py",
+        "tests/test_d48_presentation.py",
+        "tests/test_p32_overnight_band.py"
+      ],
+      "inputs": [
+        "the `overnight` kind emitted by P32-T1's service",
+        "the plan's declared item-by-item enumeration updates (plan \u00a7 P32-02 deliverables 5\u20137)",
+        "docs/architecture.md#Phase P32 \u00a7 Frozen Interfaces"
+      ],
+      "outputs": [
+        "a three-key `SESSION_COLORS` in Python and its true JS mirror",
+        "the shipped validator's acceptance of the overnight region op",
+        "four updated enumerations and the two new pins"
+      ],
+      "doc_required": false,
+      "status": "done",
+      "size": "M",
+      "context": {
+        "read_files": [
+          {
+            "path": "ui/lwc_view.py",
             "lines": [
-              "203-260",
-              "385-400",
-              "455-545",
-              "595-760"
+              "93-104",
+              "296-306",
+              "1200-1230",
+              "1283-1360"
             ],
-            "why": "edit: `__init__`'s data-plane members (203-260), the S0 comment (388-400), `_append_bar` (618-630) and `_stamp_partial` (711-737) plus the new tick ingress beside `on_realtime_bar` (699-760); read-only: `ensure_rt_subscribed`/`release_rt`/`detach_view`/`teardown` (455-545) are P31-02's"
+            "why": "edit: the module overlay bullet (93-104), `_is_futures_symbol`'s docstring (296-306), the reference-constants comment plus the `SESSION_COLORS` literal (1200-1230), and `session_regions`' docstring intro (1283-1307); read-only: `session_regions`' body and every gate (1308-1360) \u2014 do not edit one line of it"
+          },
+          {
+            "path": "chart_assets/lwc/overlays.js",
+            "lines": [
+              "45-70"
+            ],
+            "why": "edit: the `SESSION_COLORS` mirror (line 56) and its comment sentence (line 55); read-only: `validateRegion`, `renderPlan`, the draw loop and the exports (they already carry the op's own colour)"
+          },
+          {
+            "path": "chart_assets/lwc/envelope.test.js",
+            "lines": [
+              "56-125"
+            ],
+            "why": "edit: add one `set_overlay` case in the envelope contract block; read-only: every existing assertion"
+          },
+          {
+            "path": "tests/test_lwc_overlays.py",
+            "lines": [
+              "360-380",
+              "563-647"
+            ],
+            "why": "edit: the two Q-83 cases; read-only: the `_run_node` harness (360-375) reused by the r8 pin, and the fixture/axis helpers (76-124, 279-310)"
+          },
+          {
+            "path": "tests/test_p12_mode_parity.py",
+            "lines": [
+              "102-151"
+            ],
+            "why": "edit: the band-kind set and the rendered-region assertion in the one parity case"
+          },
+          {
+            "path": "tests/test_d48_presentation.py",
+            "lines": [
+              "45-90"
+            ],
+            "why": "edit: the Monday band count/kinds; read-only: the daily-and-coarser and regions-empty halves"
+          }
+        ],
+        "contracts": [
+          {
+            "ref": "ui/lwc_view.py:session_regions",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_view.py:_is_futures_symbol",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_view.py:overlay_op",
+            "status": "existing"
+          },
+          {
+            "status": "new",
+            "signature": "SESSION_COLORS = {\"pre\": \"#f59e0b\", \"post\": \"#60a5fa\", \"overnight\": \"#a1a1aa\"}",
+            "module": "ui/lwc_view.py"
+          },
+          {
+            "status": "new",
+            "signature": "var SESSION_COLORS = { pre: \"#f59e0b\", post: \"#60a5fa\", overnight: \"#a1a1aa\" };",
+            "module": "chart_assets/lwc/overlays.js"
+          }
+        ],
+        "architecture_ref": "docs/architecture.md#Phase P32",
+        "plan_ref": "docs/plan.md#Phase P32",
+        "requirement_ids": [
+          "AC-D110.1",
+          "AC-D110.4",
+          "AC-D110.6",
+          "A259",
+          "A263",
+          "R203"
+        ],
+        "test_command": "node --test chart_assets/lwc/ && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_lwc_overlays.py tests/test_p12_mode_parity.py tests/test_d48_presentation.py tests/test_p32_overnight_band.py -q",
+        "memory_refs": [
+          "offscreen",
+          "lwc"
+        ],
+        "graph_excerpt": null,
+        "needs_graphify": false,
+        "size": "M"
+      }
+    },
+    {
+      "id": "P32-T3",
+      "title": "P32-02b \u2014 the renderer evidence: grey/composite/coverage, boundaries, clipped edges, gates, no data path, views, DST mapping",
+      "description": "Append the renderer half (r1\u2013r7) to `tests/test_p32_overnight_band.py`: the grey's parsed channels and composite contrast at `0.10` with per-bar coverage exactly 1; the post\u2192overnight\u2192pre boundary equality and the four boundary bars; the clipped midnight-crossing edges (`from == 0`, `to == n-1`, no negative index); every emission gate yielding zero bands of every kind plus the feed-break case yielding one region; the plotted-index/`ts`/spy no-data-path proof; view equality across two views and a different timeframe; and the UTC-mapped winter/summer ET instants. These cases assert `session_regions`' behaviour through its inputs and colour table only \u2014 its body and gates are not edited. Read the existing service half (s1\u2013s6) and its helpers before appending, then do not restate them.",
+      "agent": "build_worker",
+      "task_type": "build",
+      "dependencies": [
+        "P32-T1",
+        "P32-T2"
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "AC-D110.1",
+          "criterion": "Given a two-day break fixture (day D `04:00\u201319:55`, the `19:55\u219221:00` gap, `21:00\u201323:55`, day D+1 `00:00\u201303:55` then `04:00\u2013\u2026`) with Ext Hours ON, Then each overnight region's `color` parses to RGB channels whose spread is <= 12, its `alpha == 0.10` and `z == -10`; composited over `#141822` the grey differs from the background, the pre composite and the post composite by >= 12 total channel units; and for every plotted bar whose `ts` is in `[20:00, 04:00)` the number of overnight regions covering its index is exactly 1."
+        },
+        {
+          "id": "AC-D110.2",
+          "criterion": "Given pre/post/overnight regions on the same ET day, Then post's `to` equals overnight's `from` and overnight's `to` equals the next day's pre `from` (within 0.01), no two regions overlap by a positive length, and bars exactly at `20:00`, `04:00`, `09:30`, `16:00` are classified overnight, pre, none and post respectively."
+        },
+        {
+          "id": "AC-D110.3",
+          "criterion": "Given a range whose first bar is `00:00 ET`, Then the morning tail's region has `from == 0`; given a range whose last bar is `23:55`, Then the evening head's region has `to == n-1`; and no emitted region has a negative `from` (clipped, never extrapolated)."
+        },
+        {
+          "id": "AC-D110.4",
+          "criterion": "Given each gate in turn \u2014 Ext Hours OFF; `1 day`, `1 week`, `1 month`; a futures root in both toggle modes; an overnight window with zero plotted bars; a window whose mapped span leaves the axis \u2014 Then `session_regions` returns `[]` (zero bands of every kind); given a window holding bars on both sides of the `19:55\u219221:00` break, it returns exactly one overnight region covering bars on both sides."
+        },
+        {
+          "id": "AC-D110.5",
+          "criterion": "Given Ext Hours ON and a cached set containing overnight bars, Then `plotted_index_rows(bars, tf, True) == list(range(len(bars)))`, the bars' `ts` list is identical before and after a `session_regions` render, and a spy host (client/pacing/DB) records zero calls during the render."
+        },
+        {
+          "id": "AC-D110.7",
+          "criterion": "Given two independently built views over the same bars, timeframe and symbol, Then their `overlays[\"session\"]` payloads are identical; a view on a different timeframe emits its own bands on the same ET windows; and the call site passes exactly `(bars, plotted, timeframe, ext_hours, symbol)` \u2014 no view state."
+        },
+        {
+          "id": "AC-D110.8",
+          "criterion": "Given a view whose timezone is `UTC`, Then a winter (EST) overnight band maps its boundaries to `01:00 UTC` / `09:00 UTC` and a summer (EDT) one to `00:00 UTC` / `08:00 UTC`, both computed through `ZoneInfo(\"America/New_York\")` with no fixed-offset arithmetic."
+        }
+      ],
+      "tests": [
+        {
+          "test_id": "P32-T3-01",
+          "linked_acceptance_criterion": [
+            "AC-D110.1"
+          ],
+          "type": "unit",
+          "description": "r1: parse the overnight region's colour, compute its composite over `#141822` at 0.10, and count per-bar coverage on the two-day break fixture.",
+          "expected_result": "Channel spread <= 12; `alpha == 0.10`; `z == -10`; composite distance >= 12 total channel units from the background, the pre composite and the post composite; exactly one overnight region covers every plotted bar in `[20:00, 04:00)`."
+        },
+        {
+          "test_id": "P32-T3-02",
+          "linked_acceptance_criterion": [
+            "AC-D110.2"
+          ],
+          "type": "unit",
+          "description": "r2: boundary equality plus four boundary bars added exactly at 20:00, 04:00, 09:30 and 16:00 ET.",
+          "expected_result": "`post.to == overnight.from` and `overnight.to == next_pre.from` within 0.01; no positive-length overlap; the four bars are covered by overnight / pre / none / post respectively."
+        },
+        {
+          "test_id": "P32-T3-03",
+          "linked_acceptance_criterion": [
+            "AC-D110.3"
+          ],
+          "type": "unit",
+          "description": "r3: first-bar-`00:00` and last-bar-`23:55` fixtures, plus a load whose first bar sits after a window's mapped start.",
+          "expected_result": "`from == 0` for the morning tail, `to == n-1` for the evening head, and no region anywhere has `from < 0` or `to > n-1`."
+        },
+        {
+          "test_id": "P32-T3-04",
+          "linked_acceptance_criterion": [
+            "AC-D110.4"
+          ],
+          "type": "unit",
+          "description": "r4: each gate in turn (Ext Hours OFF; three daily-and-coarser timeframes; a futures root in both modes; an overnight window with no plotted bar; an off-axis window), then the break case.",
+          "expected_result": "`[]` for every gate case (no pre, post or overnight region); exactly one overnight region over the break bars, covering bars on both sides of the gap."
+        },
+        {
+          "test_id": "P32-T3-05",
+          "linked_acceptance_criterion": [
+            "AC-D110.5"
+          ],
+          "type": "unit",
+          "description": "r5: plotted-index equality, `ts` list equality across a render, and a spy host with client/pacing/DB counters.",
+          "expected_result": "`plotted_index_rows(bars, tf, True) == list(range(len(bars)))`; the `ts` list is unchanged; every spy count is 0."
+        },
+        {
+          "test_id": "P32-T3-06",
+          "linked_acceptance_criterion": [
+            "AC-D110.7"
+          ],
+          "type": "unit",
+          "description": "r6: two independently built views over identical inputs, one on another timeframe, plus a signature check of the call site's five arguments.",
+          "expected_result": "Identical `overlays[\"session\"]`; the other timeframe's bands land on the same ET windows but its own indices; the call site passes exactly the five named arguments and reads no view state."
+        },
+        {
+          "test_id": "P32-T3-07",
+          "linked_acceptance_criterion": [
+            "AC-D110.8"
+          ],
+          "type": "unit",
+          "description": "r7: a `UTC`-timezone view over a winter (EST) band and a summer (EDT) band.",
+          "expected_result": "Winter boundaries map to `01:00 UTC` / `09:00 UTC`; summer to `00:00 UTC` / `08:00 UTC`; both equal the `ZoneInfo(\"America/New_York\")` conversion of the same ET instants."
+        }
+      ],
+      "expected_artifacts": [
+        "tests/test_p32_overnight_band.py \u2014 the renderer half (r1\u2013r7) appended"
+      ],
+      "touches_files": [
+        "tests/test_p32_overnight_band.py"
+      ],
+      "inputs": [
+        "the `overnight` kind from P32-T1 and the colour table from P32-T2",
+        "the renderer fixtures/helpers in tests/test_lwc_overlays.py",
+        "docs/plan.md#Phase P32 \u00a7 P32-02 deliverable 8"
+      ],
+      "outputs": [
+        "a green renderer-evidence suite asserting the gates, coverage, boundaries and DST mapping"
+      ],
+      "doc_required": false,
+      "status": "done",
+      "size": "M",
+      "context": {
+        "read_files": [
+          {
+            "path": "tests/test_lwc_overlays.py",
+            "lines": [
+              "76-124",
+              "279-380",
+              "563-647"
+            ],
+            "why": "read-only: the `_bars`/`_view`/`_axis`/`_display_of_*` helpers, `_lwc_shapes`, the `_run_node` harness and the Q-83 fixtures/bounds the renderer cases mirror"
           },
           {
             "path": "ui/lwc_view.py",
             "lines": [
-              "2560-2610",
-              "2650-2705",
-              "3670-3703"
+              "845-880",
+              "960-1000",
+              "1290-1360"
             ],
-            "why": "edit: `update_live_bar`'s older-`ts` guard (2661-2664) and the new `_replace_row` beside it; read-only: `set_series` (2577) must be called unchanged, and `_tick_candle_cols` (3684) stays a last-row helper"
+            "why": "read-only: `drawing_axis`, `fractional_index_from_display`, `_drawing_frac` and the gates under test \u2014 `session_regions`' body is not edited by this task"
           },
           {
-            "path": "tests/test_bar_aggregator.py",
-            "lines": "1-92",
-            "why": "read-only: direct-`BarAggregator` test conventions and bucket fixtures the new cases extend"
+            "path": "services/session_service.py",
+            "lines": [
+              "39-135"
+            ],
+            "why": "read-only: the service output (`pre`/`post`/`overnight` instants) the renderer cases consume"
+          },
+          {
+            "path": "services/chart_model.py",
+            "lines": [
+              "59-93"
+            ],
+            "why": "read-only: `plotted_index_rows`' Ext-Hours-ON contract for the no-filter assertion"
           },
           {
             "path": "data/models.py",
-            "lines": "1-80",
-            "why": "read-only: the `Bar` fields (`ts`, `open`, `high`, `low`, `close`, `volume`, `partial`, `timeframe`) the new rows construct"
-          },
-          {
-            "path": "tests/test_p19_prefetch_depth.py",
-            "lines": "455-515",
-            "why": "edit: the watchdog case's post-watchdog bar push (ESC-149) \u2014 same-bucket push asserts the `ts`-keyed upsert, never an append; read-only: the wave/watchdog assertions above it"
-          },
-          {
-            "path": "tests/test_d105_d106_tick_candle.py",
-            "lines": "1-40",
-            "why": "edit: add the `update_live_bar` docstring case (ESC-155); read-only: the suite's existing fixtures"
+            "lines": [
+              "1-80"
+            ],
+            "why": "read-only: the `Bar` fields the fixtures construct"
           }
         ],
         "contracts": [
           {
-            "ref": "data/bar_aggregator.py:push",
+            "ref": "ui/lwc_view.py:session_regions",
             "status": "existing"
           },
           {
-            "ref": "data/bar_aggregator.py:current_bar",
+            "ref": "ui/lwc_view.py:drawing_axis",
             "status": "existing"
           },
           {
-            "ref": "data/bar_aggregator.py:adopt_period_base",
+            "ref": "ui/lwc_view.py:fractional_index_from_display",
             "status": "existing"
           },
           {
-            "ref": "data/bar_aggregator.py:drop_period_base",
+            "ref": "ui/lwc_view.py:_drawing_frac",
             "status": "existing"
           },
           {
-            "ref": "ui/ticker_session.py:on_realtime_bar",
+            "ref": "services/session_service.py:session_bands",
             "status": "existing"
           },
           {
-            "ref": "ui/ticker_session.py:_append_bar",
+            "ref": "services/chart_model.py:plotted_index_rows",
             "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:_stamp_partial",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:bar_updated",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:get_bars",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_view.py:set_series",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_view.py:update_live_bar",
-            "status": "existing"
-          },
-          {
-            "status": "new",
-            "signature": "RT_BAR_SECONDS = 5",
-            "module": "ibkr/realtime_bars.py"
-          },
-          {
-            "status": "new",
-            "signature": "def __init__(self, symbol, timeframe, on_bar_update=None, bar_span_seconds: int = 5):",
-            "module": "data/bar_aggregator.py"
-          },
-          {
-            "status": "new",
-            "signature": "def push_tick(self, trade_ts: int, price: float) -> tuple[Bar | None, bool]:",
-            "module": "data/bar_aggregator.py"
-          },
-          {
-            "status": "new",
-            "signature": "def on_tick_price(self, req_id: int, price: float, trade_ts: int | None = None) -> None:",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _emit_forming_bar(self, bar, is_new: bool) -> None:",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _replace_row(self, bar) -> None:",
-            "module": "ui/lwc_view.py"
           }
         ],
-        "architecture_ref": "docs/architecture.md#Phase P31",
-        "plan_ref": "docs/plan.md#Phase P31",
+        "architecture_ref": "docs/architecture.md#Phase P32",
+        "plan_ref": "docs/plan.md#Phase P32",
         "requirement_ids": [
-          "D105",
-          "D106",
-          "D108",
-          "R192",
-          "R195",
-          "R196",
-          "R198",
-          "R199"
+          "AC-D110.1",
+          "AC-D110.2",
+          "AC-D110.3",
+          "AC-D110.4",
+          "AC-D110.5",
+          "AC-D110.7",
+          "AC-D110.8",
+          "A261",
+          "A262",
+          "A264",
+          "R201",
+          "R202",
+          "R205"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d105_d106_tick_candle.py tests/test_p19_prefetch_depth.py tests/test_bar_aggregator.py tests/test_d67_forming_candle.py tests/test_d27_aggregator_priming.py tests/test_p7_w1_coalesce.py tests/test_d28_2_sessions.py tests/test_p13_hold_fix.py tests/test_lwc_alarms.py tests/test_lwc_time_parity.py tests/test_d60_follow_offset.py tests/test_lwc_popouts.py tests/test_d57_chevron.py -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p32_overnight_band.py -q",
         "memory_refs": [
           "offscreen",
           "lwc"
         ],
+        "graph_excerpt": null,
         "needs_graphify": false,
         "size": "M"
-      },
-      "generation": 1
+      }
     },
     {
-      "id": "P31-T2",
-      "title": "P31-02 \u2014 D107/D109: one budgeted tick line per symbol, acquired after the bar line, released only by its own holders",
-      "description": "Give each `TickerSession` an optional `S0_TICKS` line whose lifecycle is one derived predicate: `_sync_tick_line()` = `bool(_views) and _rt_holders > 0`, called at the end of `ensure_rt_subscribed`, `release_rt`, `detach_view` and from `teardown`. `_subscribe_tick` acquires after the bar line through the unchanged `_guard_md_lines` (tick line refused first at the cap, refusal never remembered) and can never raise \u2014 `PacingExceeded` defers exactly one retry, `IBKRNotReady`/`ValueError` return, any other exception warns and returns. `MainWindow` gains the `_LAST_TRADE_TICK_TYPE = 4` filter, the tick-only `_tick_req_to_session` routing map, the third `tick_price` consumer, the tick term in `_md_line_count`, the `S0_TICKS` retire resolver and a debug-only `_on_error` branch so a dead tick line is never a chart error. **Rework after the P31 review:** the three legacy fences P31's tick line and tick relay supersede are re-baselined to the shipped design without weakening their ACs \u2014 D41's forbidden-request set and no-`225` rule stay, with a recorder that keeps the generic-tick argument so the check is not vacuous (ESC-146); D45's relay fence states presence-parity with the session counterpart and keeps the behavioural half (ESC-147); D27's reconnect expectation is derived from both market-data line owners (ESC-148).",
+      "id": "P32-T4",
+      "title": "P32-03 \u2014 the phase fence: record presence, byte-identity, delta scope, contract pins, scope record, map/doc record, plus the D41\u2013D60 history gate re-expressed for the D1 amendment",
+      "description": "Create `tests/test_p32_fence.py` (modelled on `tests/test_p31_fence.py`, importing `phase_is_closed` from `test_d64_batch_gate`): pin the amended requirements record's presence (marker sentence, Current Tech Stack, the four session rows, AC-D1.1/.2/.5, AC-D110.1\u2013.9, A258\u2013A264, R200\u2013R207, a standalone `Status:` in every pre-existing phase section); compare the marker sentence, the Current Tech Stack and AC-D1.3/.4 byte-for-byte with `git show <meta.baseline_commit>:docs/requirements/requirements.md`; check the `git diff -U0` delta's hunks lie in the D1 block or the appended P32 section (heading-derived spans, skipped with a reason once the phase is closed); pin the live contracts (signatures, three-kind set, constants, mirror equality, `market_calendar.session_windows` not widened); record the phase scope as a diff allowlist with exactly one shipped `chart_assets/lwc/` asset (`overlays.js`); assert the map's P32 note, the absent `docs/pending_doc_sync.md`, the folded `usage.md` clauses and that G8 is named and claimed by nothing; and add `tests/test_d64_batch_gate.py` to the fence's `P32_ALLOWLIST` (a test file, so `SHIPPED_LWC_ASSETS` stays exactly `{\"chart_assets/lwc/overlays.js\"}`). In the same file, re-express \u2014 never relax \u2014 `tests/test_d64_batch_gate.py::test_p22_t5_ac1_history_intact`: P32's owner-authorised in-place D1 amendment makes its blanket `removed = [`-` lines]` assertion measure an unspecified property ('requirements.md is append-only forever'), so the replacement keeps the original intent (no pre-P22 wording touched) by (a) requiring the D41\u2013D60 span, heading-derived from the `### D41` heading up to the `## Phase P22` heading, to be byte-identical between `git show HEAD:docs/requirements/requirements.md` and the working tree, and (b) attributing every removed old line of `git diff HEAD -- docs/requirements/requirements.md` to the `### D1` block's span in HEAD's copy (the block carrying `#f59e0b`; the P32 section's `### D1 amendment \u2026` heading is not it), while the working-tree D1 block must still exist and still carry its four session name rows, its three colours and AC-D1.1\u2013AC-D1.4. A D1-only amendment passes; a reword of any D41\u2013D60 line, and a deleted D1 block, still fail.",
       "agent": "build_worker",
       "task_type": "build",
       "dependencies": [
-        "P31-T1"
+        "P32-T1",
+        "P32-T2",
+        "P32-T3"
       ],
       "acceptance_criteria": [
         {
-          "id": "AC-D107.1",
-          "criterion": "Given main + two same-symbol pop-outs on two timeframes + one reload, Then exactly one tick `reqMktData` line and one tick reqId exist for the symbol (one `entries_of_type(S0_TICKS)` entry, one `_tick_req_to_session` entry); two symbols produce two and two; a tick routed on one reqId never reaches the other session; no window opens a second tick line. (Measurable: fake-client call log + registry entries + routing map.)"
+          "id": "AC-D110.9",
+          "criterion": "Given `docs/requirements/requirements.md`, Then the marker sentence `This is an existing repository.`, the `Current Tech Stack` section, the D1 amendment's four session rows (window strings and `#f59e0b`/`#60a5fa`/`#a1a1aa` with `0.10`/`-10`), `AC-D1.1`, `AC-D1.2`, `AC-D1.5`, `AC-D110.1`\u2013`AC-D110.9`, `A258`\u2013`A264`, `R200`\u2013`R207` and a standalone `Status:` marker in every pre-existing phase section are present, and the marker sentence, the Current Tech Stack block and `AC-D1.3`/`AC-D1.4`'s bodies are byte-identical to `git show <meta.baseline_commit>:docs/requirements/requirements.md`."
         },
         {
-          "id": "AC-D107.2",
-          "criterion": "Given the projected line count, Then `_md_line_count` includes every tick line; at 90\u201399 the existing warning names the symbol and the subscription proceeds; at 100+ the tick line is refused, one message names the symbol and the count, `_md_line_count` is unchanged by the refusal, and the bar line is still subscribed. (Measurable: count output + message-once spy + per-line subscribe assertions.)"
+          "id": "AC-D110.9-SCOPE",
+          "criterion": "Given `git diff -U0 <meta.baseline_commit> -- docs/requirements/requirements.md`, Then every changed old-line number lies in the D1 decision block or in the appended `## Phase P32` section (or the hunk is a pure addition at EOF), computed from heading-derived spans and never hardcoded line numbers; the two diff-scoped cases skip with a reason once `phase_is_closed(meta[\"phase\"])` is true, while every presence and constant pin stays permanent."
         },
         {
-          "id": "AC-D107.3",
-          "criterion": "Given a refused tick line, Then the chart still advances at the 5-second cadence, no error dialog or error state is produced, the message appears once, and the `reqMktData` call count stays flat until the next acquisition trigger; after a line frees, the next load/attach subscribes the tick line. A `PacingExceeded` schedules exactly one retry; any other exception from `req_mkt_data` is logged once and never escapes `ensure_rt_subscribed`, `release_rt`, `detach_view` or the retry path. (Measurable: bar advance + message/request counters + a hostile-client fixture.)"
+          "id": "AC-D110.6",
+          "criterion": "Given the live modules, Then `SS.session_bands`' signature is unchanged, the golden fixture yields the three-kind set, `LV.SESSION_COLORS == {\"pre\": \"#f59e0b\", \"post\": \"#60a5fa\", \"overnight\": \"#a1a1aa\"}`, `SESSION_ALPHA == 0.10`, `SESSION_Z == -10`, `SESSION_POST_COLOR == SESSION_COLORS[\"post\"]`, `session_regions`' signature is unchanged, the Python\u2194JS mirror is equal, and `market_calendar.session_windows` still knows only `04:00\u201320:00` / `09:30\u201316:00` (Q123/A260 \u2014 not widened)."
         },
         {
-          "id": "AC-D109.1",
-          "criterion": "Given main + pop-out (holders 2), When the pop-out closes, Then holders is 1, the tick reqId is unchanged, no subscribe/cancel occurs and the main chart still advances on ticks; When the last holder releases, Then the tick and bar lines are cancelled exactly once each; a double release never goes below zero. A session with no view holds no tick line even while monitored, and its release cancels nothing. (Measurable: holder/id counters + fake-client cancel log.)"
+          "id": "AC-D110.5",
+          "criterion": "Given `git diff --name-only <meta.baseline_commit>` (plus untracked files), Then the changed set is a subset of {`services/session_service.py`, `ui/lwc_view.py`, `chart_assets/lwc/overlays.js`, `chart_assets/lwc/envelope.test.js`, `tests/test_session_service.py`, `tests/test_lwc_overlays.py`, `tests/test_p12_mode_parity.py`, `tests/test_d48_presentation.py`, `tests/test_p32_overnight_band.py`, `tests/test_p32_fence.py`, `tests/test_d64_batch_gate.py`, `usage.md`, `docs/`}, with exactly one shipped `chart_assets/lwc/` asset (`overlays.js`; `*.test.js` files are tests, not shipped assets) \u2014 no data-path, fetch, planner, pacing or market-calendar file is changed. The fence's hardcoded `P32_ALLOWLIST` must be a superset of this declared set (so it names `tests/test_d64_batch_gate.py`), while `SHIPPED_LWC_ASSETS` stays exactly `{\"chart_assets/lwc/overlays.js\"}` \u2014 the gate file is a test, not a shipped asset."
         },
         {
-          "id": "AC-D109.2",
-          "criterion": "Given a pop-out attach that raises after acquiring its hold, Then the holder count returns to its pre-attach value and the main chart's tick line, reqId and routing entry are untouched; Given an attach that raises before acquiring, Then nothing is released. (Measurable: recorded acquisition state + holder count before/after.)"
+          "id": "MAP-P32",
+          "criterion": "Given `docs/codebase-map.md`, Then its P32 note names the moved rows, the two new suites, the one shipped-asset line, the no-new-module statement and the G8 sentence, and the module skeleton's root row is the slash-free `(root)` the map lint requires."
         },
         {
-          "id": "ESC-146",
-          "criterion": "Given a `MainWindow` whose `md_manager.client` is the test's own recorder, When the chart loads one symbol and then switches to a second, Then the forbidden-request set is empty, every recorded `reqMktData` is attributed either to a watchlist row or to a session tick line registered in `_tick_req_to_session` / `session.tick_req_id`, no recorded generic-tick argument carries `\"225\"` (the recorder keeps the arguments, so the check can fail), and the superseded symbol's tick line is cancelled exactly once at the switch. (Measurable: recorder call log with arguments + cancel log + routing registry.)"
+          "id": "DOCFOLD-P32",
+          "criterion": "Given `usage.md` and `docs/`, Then `usage.md`'s Chart Controls section states the magnifier drags a rectangle on both axes, `Esc` cancels an in-progress drag without moving the view, and `Reset` clears the pinned price range and restores autoscale; the Load a Chart section carries the ESC-154 intra-bar bullet with its pop-out feed claim scoped to windows; and `docs/pending_doc_sync.md` is absent."
         },
         {
-          "id": "ESC-147",
-          "criterion": "Given each D41 relay name, Then `hasattr(MainWindow, name) == hasattr(TickerSession, counterpart)` for `_on_session_tick_price`/`on_tick_price` and `_on_session_tick_size`/`on_tick_size`, and a `bridge.tick_price.emit` on the session's live tick reqId advances the forming row with nothing raised, while an unknown reqId (9999) stays silent. (Measurable: `hasattr` parity both ways + excepthook recorder + row read.)"
+          "id": "G8-NOCLAIM",
+          "criterion": "Given the suite, Then G8 is recorded by name as owner-run and no case asserts that the grey reads as a distinct band on the owner's display (the phase claims no live evidence)."
         },
         {
-          "id": "ESC-148",
-          "criterion": "Given one watchlist row and one live session tick line before a simulated drop, When the connection is re-established, Then `len(fake.mkt_data) == 2 * (watchlist rows + live session tick lines)`, the ids group per owner into a distinct pre/post pair (watchlist 5->8, session tick 7->10), the post-drop tick reqId is in `_tick_req_to_session` and the pre-drop one is not; the watchlist-only premise is not restored. (Measurable: call log grouped by owner + routing map.)"
+          "id": "AC-D64.3-D1AMEND",
+          "criterion": "Given `git diff HEAD -- docs/requirements/requirements.md` and `git show HEAD:docs/requirements/requirements.md`, Then `tests/test_d64_batch_gate.py::test_p22_t5_ac1_history_intact` still fails on any touch to pre-P22 wording while admitting the owner-authorised D1-only amendment: (a) the D41\u2013D60 span \u2014 heading-derived as the `### D41` heading up to the `## Phase P22` heading, never hardcoded line numbers \u2014 is byte-identical between HEAD's copy and the working tree, so rewording any D41\u2013D60 line fails; (b) every removed old line in the diff maps into the `### D1` block's span of HEAD's copy (the `### D1 \u2026` heading whose body carries `#f59e0b`; the P32 section's `### D1 amendment \u2026` heading is not that block), so a removal outside D1 \u2014 including one inside D41\u2013D60 or inside AC-D1.3/AC-D1.4 \u2014 fails naming the offending line; (c) the working tree's D1 block still exists and still carries its four session rows' names, its three colours (`#f59e0b`, `#60a5fa`, `#a1a1aa`) and AC-D1.1\u2013AC-D1.4, so a blanket deletion of the block fails even though every removed line would fall inside the vanished span. Both halves are driven through pure helpers on synthetic git fixtures so each fails when it should; the gate's existing presence pins (marker sentence, `Current Tech Stack`, D41\u2013D60 headings, the reversal record) stay unchanged."
         }
       ],
       "tests": [
         {
-          "test_id": "P31-T2-01",
+          "test_id": "P32-T4-01",
           "linked_acceptance_criterion": [
-            "AC-D107.1"
-          ],
-          "type": "integration",
-          "description": "New suite case (a): a real `MainWindow` (`tests/test_d24_popouts.py` construction) with a recording `req_mkt_data`/`cancel_mkt_data`; one symbol, main chart + two pop-outs on two timeframes + one `prepare_load` reload.",
-          "expected_result": "Exactly one `reqMktData` for that symbol, one `entries_of_type(S0_TICKS)` entry and one `_tick_req_to_session` entry; a second symbol raises the totals to two and two; a tick delivered on one reqId moves only its own session."
-        },
-        {
-          "test_id": "P31-T2-02",
-          "linked_acceptance_criterion": [
-            "AC-D107.2"
-          ],
-          "type": "integration",
-          "description": "New suite case (b): force the projection to 95, then to 100 (monkeypatch `_md_line_count` or widen the option legs), loading one chart.",
-          "expected_result": "At 95 the tick line subscribes and one status message names the symbol; at 100 the tick line is refused, one message names the symbol and the count, `_md_line_count` is unchanged, and `session.rt_req_id is not None` (the bar line subscribed)."
-        },
-        {
-          "test_id": "P31-T2-03",
-          "linked_acceptance_criterion": [
-            "AC-D107.3"
-          ],
-          "type": "integration",
-          "description": "New suite case (c): with the tick line refused, deliver 200 ticks and five seconds of fake time, then a bar, then free a line and reload.",
-          "expected_result": "Zero `reqMktData` calls across the ticks and the fake time, exactly one message; the bar still advances the chart; after a line frees, the reload subscribes the tick line with no second message for that episode."
-        },
-        {
-          "test_id": "P31-T2-04",
-          "linked_acceptance_criterion": [
-            "AC-D107.3"
+            "AC-D110.9"
           ],
           "type": "unit",
-          "description": "New suite case (d): `PacingExceeded(0.4)` on the first tick `req_mkt_data`, with `QTimer.singleShot` patched.",
-          "expected_result": "No line, `_tick_retry_pending` set, exactly one `singleShot` with a delay >= 250 ms, the retry subscribes once, and a second `_sync_tick_line` in the same turn schedules nothing."
+          "description": "Presence pins read off `docs/requirements/requirements.md`.",
+          "expected_result": "Every named marker, section, row, criterion id, assumption/risk range and phase `Status:` marker is found; each failure names its own artefact."
         },
         {
-          "test_id": "P31-T2-05",
+          "test_id": "P32-T4-02",
           "linked_acceptance_criterion": [
-            "AC-D107.3"
-          ],
-          "type": "integration",
-          "description": "New suite case (d2): `req_mkt_data` raising a bare `RuntimeError` (the shape `reqMktData`'s re-raise produces) during `ensure_rt_subscribed`, and again during a `detach_view`-triggered sync.",
-          "expected_result": "Both calls return normally; the bar line is subscribed with its hold at 1, `_tick_req_id` is None, exactly one warning is logged, and a later `release_rt` cancels the bar line exactly once."
-        },
-        {
-          "test_id": "P31-T2-06",
-          "linked_acceptance_criterion": [
-            "AC-D109.1"
-          ],
-          "type": "integration",
-          "description": "New suite case (e): main + pop-out (holders 2); close the pop-out, deliver a tick, then release the last holder and release again.",
-          "expected_result": "After the close: holders 1, same `tick_req_id`, zero `reqMktData`/`cancelMktData` calls, a tick still moves the main chart. The last release cancels `cancelRealTimeBars` once and `cancelMktData` once; the double release leaves the holder count at 0, not -1, and cancels nothing further."
-        },
-        {
-          "test_id": "P31-T2-07",
-          "linked_acceptance_criterion": [
-            "AC-D109.2"
-          ],
-          "type": "integration",
-          "description": "New suite case (f): a pop-out attach that raises after acquiring its hold; a second attach that raises before acquiring.",
-          "expected_result": "The post-acquire failure returns holders to their pre-attach value and leaves the main's `tick_req_id` and routing entry untouched; the pre-acquire failure releases nothing and changes no count."
-        },
-        {
-          "test_id": "P31-T2-08",
-          "linked_acceptance_criterion": [
-            "AC-D109.1"
+            "AC-D110.9"
           ],
           "type": "unit",
-          "description": "New suite case (g), A252: a session with `views == []`, `monitored = True` and a hold; then a view attaches and takes its hold.",
-          "expected_result": "No tick line while headless; the monitor's `release_rt` cancels nothing; once a view attaches and holds, the tick line appears."
+          "description": "Byte-identity: `git show <meta.baseline_commit>:docs/requirements/requirements.md` compared with the working tree for the marker sentence, the Current Tech Stack block and AC-D1.3/AC-D1.4 bodies.",
+          "expected_result": "All four are byte-equal to the baseline; no digest is pinned, so a later authorised change needs no re-pin."
         },
         {
-          "test_id": "P31-T2-09",
+          "test_id": "P32-T4-03",
           "linked_acceptance_criterion": [
-            "AC-D107.1"
+            "AC-D110.9-SCOPE"
           ],
-          "type": "integration",
-          "description": "New suite case (h): `_replay_subscriptions()` with a live tick line, and with the line refused before the drop.",
-          "expected_result": "With a live line: a new reqId, the registry key moved, the old reqId cancelled through `_retire_tick_subscription` exactly once, and the routing map rebound to the new id. With the line refused: the replay issues no tick line at all."
+          "type": "unit",
+          "description": "Heading-derived delta scope: `git diff -U0 <baseline> -- docs/requirements/requirements.md`, each changed old-line mapped into the D1 span or the appended P32 span; skips with a reason when `phase_is_closed(\"P32\")`.",
+          "expected_result": "Every changed old-line number is in the D1 block or the P32 section (or the hunk is a pure EOF addition); on a closed phase the case skips with a named reason."
         },
         {
-          "test_id": "P31-T2-10",
+          "test_id": "P32-T4-04",
           "linked_acceptance_criterion": [
-            "AC-D107.3"
+            "AC-D110.6"
           ],
-          "type": "integration",
-          "description": "New suite case (i): an `_on_error` for the tick reqId, then the same error for the bar reqId.",
-          "expected_result": "The tick-reqId error produces no status message, no retry and no shortfall entry; the bar-reqId error still reaches the stream-failure path."
+          "type": "unit",
+          "description": "Contract pins read off `services/session_service.py`, `ui/lwc_view.py`, `chart_assets/lwc/overlays.js` and `services/market_calendar.py`.",
+          "expected_result": "The signatures, the three-kind set, the three colour keys, `0.10`, `-10`, `SESSION_POST_COLOR`, the mirror equality and the un-widened `session_windows` all hold."
         },
         {
-          "test_id": "P31-T2-11",
+          "test_id": "P32-T4-05",
           "linked_acceptance_criterion": [
-            "ESC-146"
+            "AC-D110.5"
           ],
-          "type": "integration",
-          "description": "`tests/test_d41_removal.py::test_removed_requests_are_never_issued`: `_RecordingClient.reqMktData` keeps `(reqId, args, kwargs)`, `cancelMktData` records its reqId; load TEST, then switch to TEST2.",
-          "expected_result": "`forbidden == []`; every recorded market-data reqId is a watchlist row or a session tick line registered in `win._tick_req_to_session` / the session's `tick_req_id`; no recorded string argument contains '225'; TEST's tick reqId appears once in the cancel log."
+          "type": "unit",
+          "description": "The scope record: `git diff --name-only <baseline>` plus untracked files against the allowlist (which names `tests/test_d64_batch_gate.py`), with the shipped-asset count restricted to `overlays.js` and `SHIPPED_LWC_ASSETS` unchanged; time-scoped like the delta case.",
+          "expected_result": "The changed set is a subset of the allowlist and the only shipped `chart_assets/lwc/` asset changed is `overlays.js`; a changed `tests/test_d64_batch_gate.py` is admitted as a test path and never counted as a shipped asset; on a closed phase it skips with a named reason."
         },
         {
-          "test_id": "P31-T2-12",
+          "test_id": "P32-T4-06",
           "linked_acceptance_criterion": [
-            "ESC-147"
+            "MAP-P32",
+            "DOCFOLD-P32"
           ],
-          "type": "integration",
-          "description": "`tests/test_d45_removal.py::test_no_dead_session_tick_relay`: assert the hasattr parity per name pair, then emit `tick_price` on the live session tick reqId and on 9999 inside the excepthook recorder.",
-          "expected_result": "Both pairs are either present on both sides or absent on both; the live-reqId emit moves the forming row's close and raises nothing; the 9999 emit records no exception."
+          "type": "unit",
+          "description": "Read `docs/codebase-map.md` and `usage.md`; assert the P32 note's named contents, the slash-free `(root)` skeleton row, the three zoom clauses, the ESC-154 intra-bar bullet and the absence of `docs/pending_doc_sync.md`.",
+          "expected_result": "Each named clause/row is present; the pending-doc file is absent; a missing clause fails with the file and the clause named."
         },
         {
-          "test_id": "P31-T2-13",
+          "test_id": "P32-T4-07",
           "linked_acceptance_criterion": [
-            "ESC-148"
+            "G8-NOCLAIM"
           ],
-          "type": "integration",
-          "description": "`tests/test_d27_reconnect.py`'s rebound-reqid case: one watchlist row + one live session tick line, drop + reconnect, then group `fake.mkt_data` by owner.",
-          "expected_result": "`len(fake.mkt_data) == 2 * (1 + 1)`; the watchlist group is (5, 8) and the session-tick group is (7, 10), each a distinct pre/post pair; 10 is in `_tick_req_to_session`, 7 is not."
+          "type": "unit",
+          "description": "Scan the fence suite and the phase's test files for a G8 claim.",
+          "expected_result": "G8 is mentioned as owner-run and no assertion in the phase's suites claims the on-screen grey observation."
+        },
+        {
+          "test_id": "P32-T4-08",
+          "linked_acceptance_criterion": [
+            "AC-D64.3-D1AMEND"
+          ],
+          "type": "unit",
+          "description": "Drive the gate's re-expressed helpers on synthetic git fixtures (`tmp_path` + `git init`, the `test_p30_t6_dg116_phase_base_scope_fence` pattern): a requirements file with a `### D1` block, a `### D2` heading, a `### D41` block and a `## Phase P22` heading. Case 1 amends a line inside D1; case 2 rewords a line inside the D41\u2013D60 span; case 3 deletes the whole D1 block.",
+          "expected_result": "Case 1 reports no breach and a byte-identical D41\u2013D60 span (the intended green); case 2 fails naming the reworded D41\u2013D60 line (both the span comparison and the removal attribution red); case 3 fails on the missing D1 block, not silently passes. No line number, hash or digest is pinned."
+        },
+        {
+          "test_id": "P32-T4-09",
+          "linked_acceptance_criterion": [
+            "AC-D64.3-D1AMEND"
+          ],
+          "type": "unit",
+          "description": "Run the live gate: `test_p22_t5_ac1_history_intact` on the P32 working tree \u2014 presence pins intact, the D41\u2013D60 span byte-identical to `git show HEAD:\u2026`, and every removed old line of the requirements diff inside the `### D1` block's span, with the working-tree D1 block still carrying its four session row names, its three colours and AC-D1.1\u2013AC-D1.4.",
+          "expected_result": "The gate passes for the authorised D1-only amendment while its D41\u2013D60 byte-identity half and its removal-attribution half both still fail on a D41\u2013D60 reword or an out-of-D1 removal; the gate's original presence pins (marker sentence, `Current Tech Stack`, D41\u2013D60 headings, reversal record) are unchanged."
         }
       ],
       "expected_artifacts": [
-        "`ui/ticker_session.py` \u2014 `_tick_req_id`, `_tick_retry_pending`, `tick_req_id` property; `_subscribe_tick` (never raises; optional-by-construction host lookups; refusal not remembered; `S0_TICKS` subscribe with `reissue`/`rebind`; `_register_tick_req_id` when present), `_unsubscribe_tick` (idempotent), `_reissue_tick`, `_rebind_tick_req_id`, `_retry_tick_line`, `_sync_tick_line`; the four call sites' tails and one-sentence docstrings; the S0 comment points at the rule.",
-        "`ui/main_window.py` \u2014 module constant `_LAST_TRADE_TICK_TYPE = 4`; `_tick_req_to_session` + `_register_tick_req_id`/`_unregister_tick_req_id`/`_retire_tick_subscription`; `set_cancel_hook(S0_TICKS, ...)`; the tick term in `_md_line_count`; `_on_session_tick_price` + `b.tick_price.connect(...)` after the watchlist connections (`tick_size` gains no consumer); `_on_error`'s tick branch before the session lookup.",
-        "`tests/test_d107_d109_tick_line.py` \u2014 new suite, cases (a), (b), (c), (d), (d2), (e), (f), (g), (h), (i) against a real `MainWindow` with a recorder in place of the market-data calls.",
-        "`tests/test_d41_removal.py` \u2014 `_RecordingClient.reqMktData` keeps the arguments and `cancelMktData` records the reqId; only `test_removed_requests_are_never_issued`'s market-data half is re-baselined (ESC-146).",
-        "`tests/test_d45_removal.py` \u2014 only `test_no_dead_session_tick_relay`'s name check and its behavioural half are re-baselined (ESC-147).",
-        "`tests/test_d27_reconnect.py` \u2014 only the post-drop market-data expectation is re-derived from both owners (ESC-148)."
+        "tests/test_p32_fence.py \u2014 the phase fence (record presence, byte-identity, delta scope, contract pins, scope record, map/doc record, G8 no-claim)",
+        "the task result's recorded diff listing for the scope record",
+        "tests/test_d64_batch_gate.py \u2014 `test_p22_t5_ac1_history_intact` re-expressed (D41\u2013D60 byte-identity + D1-span removal attribution + the D1 block's survival guard), never relaxed; its helpers are pure and fixture-testable"
       ],
       "touches_files": [
-        "ui/ticker_session.py",
-        "ui/main_window.py",
-        "tests/test_d107_d109_tick_line.py",
-        "tests/test_d41_removal.py",
-        "tests/test_d45_removal.py",
-        "tests/test_d27_reconnect.py"
-      ],
-      "doc_required": false,
-      "inputs": [
-        "`ensure_rt_subscribed`/`release_rt`/`detach_view`/`teardown` and `_rt_holders` (the hold accounting the predicate reads)",
-        "`MainWindow._guard_md_lines`, `md_manager.req_mkt_data`/`cancel_mkt_data`, `sub_manager.subscribe/unsubscribe/set_cancel_hook/replay_all`, `S0_TICKS`",
-        "`services/md_line_guard.assess` (the unchanged refusal message with symbol + count) and `MD_LINE_CAP = 100`",
-        "`ibkr/bridge.IBBridge.tick_price = pyqtSignal(int, int, float)` and the option-leg `QTimer.singleShot` deferral pattern"
-      ],
-      "outputs": [
-        "one `S0_TICKS` line per symbol, counted in `_md_line_count`, refused first when the pool is exhausted",
-        "a lease derived from (views, RT holders) so a headless monitor holds none and a pop-out close cannot release the main chart's line",
-        "a tick line whose failures are logged at most once and never raise out of the bar path"
-      ],
-      "size": "M",
-      "status": "done",
-      "context": {
-        "read_files": [
-          {
-            "path": "ui/ticker_session.py",
-            "lines": [
-              "203-260",
-              "385-400",
-              "455-545",
-              "632-700"
-            ],
-            "why": "edit: `__init__` members (203-260), the S0 comment (388-400) and the tails of `detach_view`/`ensure_rt_subscribed`/`release_rt`/`teardown` (455-545) plus the new tick-line methods beside `_subscribe_rt` (632-700); read-only: `_reissue_rt`/`_rebind_rt_req_id` are the shape the tick pair mirrors"
-          },
-          {
-            "path": "ui/main_window.py",
-            "lines": [
-              "826-850",
-              "940-1025",
-              "1110-1245",
-              "3145-3225"
-            ],
-            "why": "edit: `set_cancel_hook` block (835-840), the watchlist `tick_price` connections (948-951) and the new routing slot beside them, `get_or_create_session`/`_req_to_session`/`_md_line_count`/`_guard_md_lines` (1110-1245), `_on_error` (3156+); read-only: the retire resolvers (1144-1174) are the shape the tick resolver mirrors"
-          },
-          {
-            "path": "services/md_line_guard.py",
-            "lines": "1-60",
-            "why": "read-only: `MD_LINE_CAP`/`MD_LINE_WARN_AT` and `assess`'s message shape \u2014 the guard is called unchanged, never edited"
-          },
-          {
-            "path": "tests/test_d28_2_sessions.py",
-            "lines": "1-80",
-            "why": "read-only: the `MainWindow` construction + fake-client fixture pattern the new suite uses"
-          },
-          {
-            "path": "tests/test_d41_removal.py",
-            "lines": "220-395",
-            "why": "edit: `_RecordingClient` (223-247), `_make_window` (249-270) and the market-data half of `test_removed_requests_are_never_issued` (349-392) \u2014 keep the argument so the '225' check can fail (ESC-146); read-only: the forbidden-request recorder"
-          },
-          {
-            "path": "tests/test_d45_removal.py",
-            "lines": "700-745",
-            "why": "edit: `_D41_REMOVED_SESSION_TICK_SLOTS` and `test_no_dead_session_tick_relay`'s hasattr loop (712-735) become the counterpart-parity check (ESC-147); read-only: `_RecordingExcepthook`"
-          },
-          {
-            "path": "tests/test_d27_reconnect.py",
-            "lines": "185-235",
-            "why": "edit: the post-drop market-data expectation (220-229) is regrouped per owner (ESC-148); read-only: the RT reqId assertions above it"
-          }
-        ],
-        "contracts": [
-          {
-            "ref": "ui/ticker_session.py:ensure_rt_subscribed",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:release_rt",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:detach_view",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:teardown",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/ticker_session.py:rt_req_id",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/main_window.py:_guard_md_lines",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/main_window.py:_register_req_id",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/main_window.py:_unregister_req_id",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/main_window.py:_md_line_count",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/main_window.py:_on_error",
-            "status": "existing"
-          },
-          {
-            "ref": "services/md_line_guard.py:assess",
-            "status": "existing"
-          },
-          {
-            "ref": "services/md_line_guard.py:MD_LINE_CAP",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/market_data.py:req_mkt_data",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/market_data.py:cancel_mkt_data",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/subscription_manager.py:S0_TICKS",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/subscription_manager.py:subscribe",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/subscription_manager.py:set_cancel_hook",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/subscription_manager.py:replay_all",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/bridge.py:tick_price",
-            "status": "existing"
-          },
-          {
-            "status": "new",
-            "signature": "def _sync_tick_line(self) -> None:  # wanted = bool(self._views) and self._rt_holders > 0",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _subscribe_tick(self) -> None:  # never raises",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _unsubscribe_tick(self) -> None:  # idempotent at _tick_req_id is None",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _reissue_tick(self) -> int:",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _rebind_tick_req_id(self, new_id: int) -> None:",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _retry_tick_line(self) -> None:",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "tick_req_id  # read-only property beside rt_req_id, -> int | None",
-            "module": "ui/ticker_session.py"
-          },
-          {
-            "status": "new",
-            "signature": "_LAST_TRADE_TICK_TYPE = 4",
-            "module": "ui/main_window.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _on_session_tick_price(self, req_id: int, tick_type: int, price: float) -> None:",
-            "module": "ui/main_window.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _register_tick_req_id(self, req_id: int, session: TickerSession) -> None:",
-            "module": "ui/main_window.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _unregister_tick_req_id(self, req_id: int) -> None:",
-            "module": "ui/main_window.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _retire_tick_subscription(self, req_id: int) -> None:",
-            "module": "ui/main_window.py"
-          }
-        ],
-        "architecture_ref": "docs/architecture.md#Phase P31",
-        "plan_ref": "docs/plan.md#Phase P31",
-        "requirement_ids": [
-          "D107",
-          "D109",
-          "R193",
-          "R197"
-        ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_d107_d109_tick_line.py tests/test_d41_removal.py tests/test_d45_removal.py tests/test_d27_reconnect.py tests/test_d24_popouts.py tests/test_d28_2_sessions.py tests/test_d68_hold_balance.py tests/test_p13_hold_fix.py tests/test_d25_alarm_monitor.py tests/test_p7_w4_deferral.py tests/test_d84_d88_readiness.py tests/test_d89_d90_stream_budget.py tests/test_d71_replay_transaction.py tests/test_d65_option_chain.py -q",
-        "memory_refs": [
-          "offscreen",
-          "lwc"
-        ],
-        "needs_graphify": false,
-        "size": "M"
-      },
-      "generation": 1
-    },
-    {
-      "id": "P31-T3",
-      "title": "P31-03 \u2014 the page path and the bounded replay source: one transport, one log rule over both entry shapes, the completed row the page can apply",
-      "description": "The boundary republish and the tick ingress must not grow the recovery source: `LwBridge`'s log becomes one rule over both entry shapes \u2014 a `set_bars`/`set_volume`/`clear` for a series first drops that series' earlier entries in place and rebuilds the live index from the survivors, and a live `update_bar` rewrites its `(series, ts)` slot; `LIVE_OPS` stays `{\"update_bar\"}`, `flush`/`_stage`/`ENVELOPE_VERSION`/`CHANNELS` are untouched, and `apply_ops_to_bars(replay_log()) == apply_ops_to_bars(all_ops_sent)` always holds. `release_resources` clears the new index. A new node suite boots the real `chart.js` against a fake Lightweight Charts that refuses an older-time `update` and proves the rejected shape loses the row while the replace (`set_bars` + `set_volume` \u2192 `setData`) applies it \u2014 asserted on the fake series state, never on `lwSnapshot()`. No shipped page asset changes.",
-      "agent": "build_worker",
-      "task_type": "build",
-      "dependencies": [
-        "P31-T1"
-      ],
-      "acceptance_criteria": [
-        {
-          "id": "AC-D105.2",
-          "criterion": "Given the main chart on `1 min` and a same-symbol pop-out on `15 mins`, When one tick is delivered, Then both forming rows advance and neither view receives the other timeframe's bar, and exactly one tick reqId exists. A 100-tick burst in one span followed by one flush yields `counters()['emissions'] == 1` and `counters()['emitted'] <= 2` (one `update_bar` per series), and the replay log grows by at most the number of distinct `(series, ts)` keys, never by 200. (Measurable: per-view capture + bridge counters + log length.)"
-        },
-        {
-          "id": "AC-D106.1",
-          "criterion": "Given P31-01's completed-row envelope (`set_bars` + `set_volume`, no `update_bar`), When it is applied by the real `chart.js` against a fake LWC, Then the page applies it with `setData`: the corrected `12:00` row's close/high/low/volume are the series' state, no row is appended, and the partial marker still names `12:01`. (Measurable: fake series rows + `update` call count + marker.)"
-        },
-        {
-          "id": "AC-D106.2",
-          "criterion": "Given the rejected shape `{update_bar(12:01), update_bar(12:00), update_bar(volume, 12:00)}`, When the page applies it, Then the fake series throws for the older time, `applyOps`' catch loses the remaining ops, and the candle series still holds the pre-bar close for `12:00` with an untouched volume series \u2014 observed on the fake LWC series state, never on `lwSnapshot()` (which `upsertRow` updates before `update()` throws). A staged tick op followed by the replace in one envelope applies as the replace only. (Measurable: fake series rows + recorded throw.)"
-        },
-        {
-          "id": "AC-D106.3",
-          "criterion": "Given the replace envelope, Then the volume series' `12:00` value equals the corrected volume (the bars' sum, ticks adding nothing) and the forming row's own volume is unchanged. (Measurable: volume series rows.)"
-        },
-        {
-          "id": "AC-D108.1",
-          "criterion": "Given one session and two attached `LwcChartView`s on different timeframes, Then one tick moves both forming candles, neither receives the other's bar, and `bar_updated` emits exactly once per changed tick \u2014 a second view costs no extra ingress. (Measurable: per-view tails + emission counter.)"
-        },
-        {
-          "id": "AC-D108.2",
-          "criterion": "Given a third view attached mid-bucket after ticks, Then its first paint shows the tick-built forming row with the same close/high/low/ts as `session.get_bars(tf)[-1]` without waiting for a bar. (Measurable: the view's first rendered row vs the session tail.)"
-        },
-        {
-          "id": "S-P31-6",
-          "criterion": "Given the replay log, Then per series it holds at most one replace entry (the newest) plus the live `update_bar` entries that followed it, with last-wins per `(series, ts)`. For every sequence \u2014 including `[update_bar(ts=100, 1.0), set_bars([(100, 9.0), (200, 9.0)]), update_bar(ts=100, 2.0)]` and 200 boundary republish cycles \u2014 `apply_ops_to_bars(replay_log()) == apply_ops_to_bars(all_ops_sent)`, and `len(replay_log())` is identical after cycle 20 and after cycle 200 (bounded by 2 * (1 + live keys), never 2 * 200). A stale index degrades to an append, never to a corrupted op; `ENVELOPE_VERSION`, `CHANNELS`, `flush`, `_stage`, `_live_buf` and the emit path are unchanged. (Measurable: log length + fold equality both ways.)"
-        },
-        {
-          "id": "DG140",
-          "criterion": "Given the tree, Then op construction (a dict literal whose `\"op\"` is `\"update_bar\"` and which carries a `series`) appears only in `ui/lwc_view.py` and `ui/lwc_bridge.py`; `ui/ticker_session.py` references no `send_ops`/`send_channel` attribute and constructs no op; its `QTimer` attribute-name set is the pre-P31 set and it never names `COALESCE_MS`; and no shipped page asset is modified. (Measurable: `ast` checks.)"
-        }
-      ],
-      "tests": [
-        {
-          "test_id": "P31-T3-01",
-          "linked_acceptance_criterion": [
-            "AC-D108.1"
-          ],
-          "type": "integration",
-          "description": "New suite case (a), first half: one session, two `LwcChartView`s constructed without a host (`tests/test_lwc_alarms.py` pattern) on `1 min` and `15 mins`, both attached and synced; deliver one tick.",
-          "expected_result": "Both forming candles move; neither view receives the other's bar; a counter on `bar_updated` shows exactly one emission for the changed tick."
-        },
-        {
-          "test_id": "P31-T3-02",
-          "linked_acceptance_criterion": [
-            "AC-D108.2"
-          ],
-          "type": "integration",
-          "description": "New suite case (a), second half: attach a third view mid-bucket after ticks.",
-          "expected_result": "Its first paint matches `session.get_bars(tf)[-1]` on close/high/low/ts without waiting for a bar."
-        },
-        {
-          "test_id": "P31-T3-03",
-          "linked_acceptance_criterion": [
-            "AC-D105.2"
-          ],
-          "type": "integration",
-          "description": "New suite case (b): 100 ticks with distinct prices inside one span, then one explicit `flush()`; then one more tick and a flush; then a flush with no new tick.",
-          "expected_result": "The first flush: `counters()['emissions'] == 1`, `counters()['emitted'] <= 2`, and `len(replay_log())` grew by at most the number of distinct `(series, ts)` keys (not 200). The second flush adds one emission; the empty flush adds none."
-        },
-        {
-          "test_id": "P31-T3-04",
-          "linked_acceptance_criterion": [
-            "S-P31-6"
-          ],
-          "type": "unit",
-          "description": "New suite case (c): build `[set_bars, update_bar(A, v1), directive, update_bar(A, v2), update_bar(B, w)]` in two bridges \u2014 one with the new rule, one with a hand-rolled append-only log.",
-          "expected_result": "`apply_ops_to_bars(compacted) == apply_ops_to_bars(full)`; `replay_log()` keeps arrival order for distinct keys and adds no key to any op."
-        },
-        {
-          "test_id": "P31-T3-05",
-          "linked_acceptance_criterion": [
-            "S-P31-6"
-          ],
-          "type": "unit",
-          "description": "New suite case (c2), RC-2's exact sequence: `[update_bar(ts=100, close=1.0), set_bars([(100, 9.0), (200, 9.0)]), update_bar(ts=100, close=2.0)]`; the same for a `set_volume`-only replace and for `clear`.",
-          "expected_result": "The compacted log replays `100 \u2192 2.0` and `200 \u2192 9.0` (`apply_ops_to_bars(compacted) == apply_ops_to_bars(full)`); `replay_log()` holds three entries (the replace cleared the slot so the second update appended); the `set_volume` and `clear` variants empty only their own series' slots."
-        },
-        {
-          "test_id": "P31-T3-06",
-          "linked_acceptance_criterion": [
-            "S-P31-6"
-          ],
-          "type": "unit",
-          "description": "New suite case (c3), RC-13: drive 200 boundary cycles through one bridge (`set_bars(rows_k)` + `set_volume(rows_k)` + a couple of live `update_bar`s before each, on a 300-row series), keeping the flat list sent.",
-          "expected_result": "`len(replay_log())` after cycle 20 equals the length after cycle 200 and is `<= 2 * (1 + live_keys)`, never `2 * 200`; `apply_ops_to_bars(replay_log()) == apply_ops_to_bars(all_ops_sent)`; the candle rows equal the newest `set_bars`' rows plus the updates after it; a live op after the 200th replace appends and a second same-key op rewrites its slot (the log grows by one, not two)."
-        },
-        {
-          "test_id": "P31-T3-07",
-          "linked_acceptance_criterion": [
-            "S-P31-6"
-          ],
-          "type": "unit",
-          "description": "New suite case (d): clear `bridge._op_log` under the live index (the `release_resources` shape) and send a live op for a key the index still names.",
-          "expected_result": "The op appends, no exception is raised, and the log stays usable (the stale-index guard degrades to an append)."
-        },
-        {
-          "test_id": "P31-T3-08",
-          "linked_acceptance_criterion": [
-            "S-P31-6"
-          ],
-          "type": "unit",
-          "description": "New suite case (e): a `set_bars` arriving after many same-key updates; and an update for a key that existed before the replace but whose value the replace sets differently.",
-          "expected_result": "Replay yields the replace's rows plus only the updates that arrived after it; the pre-replace value is not clobbered back (RC-2's failure mode, asserted directly)."
-        },
-        {
-          "test_id": "P31-T3-09",
-          "linked_acceptance_criterion": [
-            "DG140"
-          ],
-          "type": "unit",
-          "description": "New suite case (f): the same `ast` checks P31-04 pins, run here so the two waves cannot drift \u2014 op-construction modules, the session's attribute/op check, the session's `QTimer` name set, and no `COALESCE_MS` reference.",
-          "expected_result": "Op construction appears only in `ui/lwc_view.py` and `ui/lwc_bridge.py`; `ui/ticker_session.py` has no `send_ops`/`send_channel` attribute and no op literal; its `QTimer` names are the pre-P31 set; `COALESCE_MS` is not named there."
-        },
-        {
-          "test_id": "P31-T3-10",
-          "linked_acceptance_criterion": [
-            "AC-D106.2"
-          ],
-          "type": "e2e",
-          "description": "New node suite (`chart_assets/lwc/historical_row.test.js`, `node --test`), case (a): boot the real `chart.js` against a fake LWC whose `series.update` throws for an older time; apply `{v:1, ops:[update_bar(12:01), update_bar(12:00), update_bar(volume, 12:00)]}` through `applyOps`.",
-          "expected_result": "The fake throws (recorded), `applyOps` swallows it and the remaining ops are lost; the fake candle series still holds the pre-bar close for `12:00` and the volume series is untouched \u2014 asserted on the fake series state, not `lwSnapshot()`."
-        },
-        {
-          "test_id": "P31-T3-11",
-          "linked_acceptance_criterion": [
-            "AC-D106.1",
-            "AC-D106.3"
-          ],
-          "type": "e2e",
-          "description": "New node suite case (b): apply the P31-01 envelope `{v:1, ops:[set_bars(rows with corrected 12:00 and forming 12:01), set_volume(...)]}`.",
-          "expected_result": "The fake series state's `12:00` close/high/low/volume equal the corrected values (the `lwSnapshot()` fold agrees); the `12:01` forming row is unchanged; the partial marker still names `12:01`; `update` was never called."
-        },
-        {
-          "test_id": "P31-T3-12",
-          "linked_acceptance_criterion": [
-            "AC-D106.2"
-          ],
-          "type": "e2e",
-          "description": "New node suite case (c): `[update_bar(12:01, v1), set_bars(rows)]` in one envelope.",
-          "expected_result": "The envelope applies as the replace only (`flush`'s supersession rule), so the page never sees an older-time update even when the tick was staged first."
-        }
-      ],
-      "expected_artifacts": [
-        "`ui/lwc_bridge.py` \u2014 `_live_log_index: dict[str, dict[int, int]]` (series -> ts -> slot); `send_ops` calls `_log_append` per validated op instead of `extend`; `_log_append` (replace shape drops that series' entries then appends; live shape rewrites its matching slot else appends); `_drop_series_entries` (in-place `self._op_log[:] = keep`, rebuild the index from survivors); `_slot_matches(idx, op)` (same kind/series/first ts); the three rule sentences reworded; the class docstring's state list updated.",
-        "`ui/lwc_view.py` \u2014 `release_resources` clears `getattr(bridge, '_live_log_index', None)` beside the existing bucket loop, with the comment that a map left behind points into a cleared log; nothing else in the file changes.",
-        "`tests/test_p31_page_path.py` \u2014 new suite, cases (a), (b), (c), (c2), (c3), (d), (e), (f).",
-        "`chart_assets/lwc/historical_row.test.js` \u2014 new node suite, cases (a), (b), (c); boots the real `chart.js` against a fake LWC whose `update` throws `Cannot update oldest data` for an older time and whose `setData` replaces and re-runs `applyPartialMarker`.",
-        "`tests/test_d69_d70_bridge_contract.py` \u2014 only the module docstring's log-fidelity sentence and `test_ac2`'s log-fidelity assertions (the narrowed rule + the fold-equivalence proof); its flush assertions and every other case unchanged.",
-        "`tests/test_p11_symbol_memory.py` \u2014 only the fresh-frame case's observation window: the append-slice becomes a read of the bounded log's tail from its last `set_bars`; the asserted behaviour is identical.",
-        "Every shipped `chart_assets/lwc/` file byte-identical (`chart.js`, `envelope.js`, `primitives.js`, the vendored bundle)."
-      ],
-      "touches_files": [
-        "ui/lwc_bridge.py",
-        "ui/lwc_view.py",
-        "tests/test_d69_d70_bridge_contract.py",
-        "tests/test_p11_symbol_memory.py",
-        "tests/test_p31_page_path.py",
-        "chart_assets/lwc/historical_row.test.js"
-      ],
-      "doc_required": false,
-      "inputs": [
-        "`LwBridge.send_ops`/`_stage`/`flush` (S-P25-5's three-step supersession) and `_op_log` as the replay source",
-        "`apply_ops_to_bars` (Python reconstruction) and `replay_log`/`handle_page_ready` (replay path)",
-        "`chart.js`'s `applyOps` catch, `applyRows` -> `setData`, `upsertRow` -> `series.update` (setSnapshot precedes the throw), `applyPartialMarker`",
-        "`LwcChartView.release_resources`' existing bucket loop and `tests/test_lwc_alarms.py`'s host-free view construction"
-      ],
-      "outputs": [
-        "a replay log bounded by candle rows per series, replay-neutral across replaces and across N boundary republishes",
-        "a page-proven completed-row path: the replace applies, the rejected older-time update does not",
-        "two declared existing-suite observation-window edits, no shipped page asset change"
-      ],
-      "size": "M",
-      "status": "done",
-      "context": {
-        "read_files": [
-          {
-            "path": "ui/lwc_bridge.py",
-            "lines": [
-              "40-70",
-              "90-130",
-              "370-410",
-              "410-540",
-              "680-730"
-            ],
-            "why": "edit: the rule sentence (58), constants (90-125), `__init__`'s log state (378-400), `send_ops`' log call (422-436) + new helpers, the `flush` docstring sentence (490); read-only: `_stage`/`flush`'s rule (438-530) and `replay_log`/`handle_page_ready` (695-720) must not change"
-          },
-          {
-            "path": "ui/lwc_view.py",
-            "lines": [
-              "2570-2615",
-              "3620-3680"
-            ],
-            "why": "edit: one `clear()` in `release_resources` (3626-3680); read-only: `set_series` (2577) is the unchanged republish entry point"
-          },
-          {
-            "path": "chart_assets/lwc/chart.js",
-            "lines": [
-              "1580-1680",
-              "1770-1855"
-            ],
-            "why": "read-only: `applyOps`' catch (1608-1670), `applyRows` -> `setData` (1781-1795) and `upsertRow`'s setSnapshot-before-update order (1797-1855) \u2014 the page is not edited; the node suite boots it"
-          },
-          {
-            "path": "tests/test_d69_d70_bridge_contract.py",
-            "lines": "140-235",
-            "why": "edit: `test_ac2`'s log-fidelity assertions only (146-200) and the module docstring sentence; read-only: its flush assertions and every other case must stay byte-identical"
-          },
-          {
-            "path": "tests/test_p11_symbol_memory.py",
-            "lines": "70-100",
-            "why": "edit: the fresh-frame observation window (`before = len(...)` / `log[before:]`, 84-95) becomes a tail read; read-only: the rest of the case and the asserted behaviour"
-          },
-          {
-            "path": "tests/test_lwc_alarms.py",
-            "lines": "180-200",
-            "why": "read-only: `_view()`'s host-free `LwcChartView` construction the new suite mirrors"
-          },
-          {
-            "path": "chart_assets/lwc/chart.test.js",
-            "lines": "1-120",
-            "why": "read-only: the in-process stub-document + fake-LWC harness the new node file mirrors (do not edit this file)"
-          }
-        ],
-        "contracts": [
-          {
-            "ref": "ui/lwc_bridge.py:send_ops",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:flush",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:replay_log",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:apply_ops_to_bars",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:handle_page_ready",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:counters",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:LIVE_OPS",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:COALESCE_MS",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:ENVELOPE_VERSION",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:CHANNELS",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_view.py:release_resources",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_view.py:set_series",
-            "status": "existing"
-          },
-          {
-            "status": "new",
-            "signature": "def _log_append(self, op: dict) -> None:",
-            "module": "ui/lwc_bridge.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _drop_series_entries(self, series: str) -> None:",
-            "module": "ui/lwc_bridge.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _slot_matches(self, idx: int, op: dict) -> bool:",
-            "module": "ui/lwc_bridge.py"
-          },
-          {
-            "status": "new",
-            "signature": "self._live_log_index: dict[str, dict[int, int]] = {}  # series -> ts -> _op_log slot",
-            "module": "ui/lwc_bridge.py"
-          }
-        ],
-        "architecture_ref": "docs/architecture.md#Phase P31",
-        "plan_ref": "docs/plan.md#Phase P31",
-        "requirement_ids": [
-          "D105",
-          "D106",
-          "D108",
-          "D69",
-          "R194"
-        ],
-        "test_command": "node --test chart_assets/lwc/ && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p31_page_path.py tests/test_d69_d70_bridge_contract.py tests/test_p11_symbol_memory.py tests/test_d99_page_ready_delivery.py tests/test_lwc_bridge.py tests/test_lwc_time_parity.py tests/test_d67_forming_candle.py tests/test_lwc_popouts.py tests/test_d104_stale_claims.py tests/test_p7_w1_coalesce.py tests/test_lwc_alarms.py tests/test_lwc_studies.py -m 'not webengine' -q",
-        "memory_refs": [
-          "offscreen",
-          "lwc"
-        ],
-        "needs_graphify": false,
-        "size": "M"
-      },
-      "generation": 3
-    },
-    {
-      "id": "P31-T4",
-      "title": "P31-04 \u2014 the fence and the phase record: history intact, the DG140 structural guard, the pins, the scope listing",
-      "description": "Land the phase's evidence as one suite that can fail for the right reason: the `D1`\u2013`D109` history fence, the frozen-value pins read off the live modules, DG140's structural guard (`ast` op-construction set, the session never talking to the page, its `QTimer` name set, the `tick_price`/`tick_size` consumer counts), and the scope record \u2014 the union of `git diff --name-only <meta.baseline_commit>` and untracked files inside the P31 allowlist, with any shipped `chart_assets/lwc/` change a red. The `docs/codebase-map.md` P31 note is Plan-owned and asserted read-only. G7 is recorded as owner-run and claimed by no case. **Rework after the P31 review:** the P28 readiness scan's bare-name hit is removed by renaming the pin's local (`replay_all` -> `replay_sig`) while the `Attribute` pin stays falsifiable (ESC-150); the P30 gate assertion stops requiring a file a phase need not edit (ESC-151); and the allowlist is widened to every `tests/` path the graph declares, with the fence asserting that invariant so an under-declared phase reddens instead of a rework tripping the footprint check (ESC-152).",
-      "agent": "build_worker",
-      "task_type": "build",
-      "dependencies": [
-        "P31-T1",
-        "P31-T2",
-        "P31-T3"
-      ],
-      "acceptance_criteria": [
-        {
-          "id": "AC-D109.3",
-          "criterion": "Given `docs/requirements/requirements.md`, Then the marker sentence `This is an existing repository.` is present, the `D1`\u2013`D104` defect record is present per id (a heading at its existing level), `AC-D1.1`\u2013`AC-D104.3` plus `AC-D105.1`\u2013`AC-D109.3` are present, A1\u2013A257 and R1\u2013R199 are present, every pre-existing phase `Status:` marker is present, and the `Current Tech Stack` section is present and names exactly one chart engine. (Measurable: marker/heading/id presence per artifact; a missing id fails.)"
-        },
-        {
-          "id": "PINS",
-          "criterion": "Given the live modules (not prose), Then `realtime_bars.RT_BAR_SECONDS == 5`; `LwBridge.COALESCE_MS == 33` and `LwBridge.LIVE_OPS == frozenset({\"update_bar\"})`; `ENVELOPE_VERSION == 1`; `CHANNELS` is unchanged; `S0_TICKS` is one of the registry's types and is in `_replay_subscriptions`' include set; `IBBridge.tick_price`'s signature is `(int, int, float)`; `MainWindow._LAST_TRADE_TICK_TYPE == 4`; `TickerSession.on_tick_price`'s signature is `(self, req_id, price, trade_ts=None)`; `BarAggregator.push`'s signature is unchanged and `push_tick` returns a 2-tuple; `LwcChartView.update_live_bar`'s signature is `(self, bar)`; `md_line_guard.MD_LINE_CAP == 100`; `_guard_md_lines`' and `SubscriptionManager.replay_all`'s signatures are unchanged. (Measurable: import + `inspect.signature`.)"
-        },
-        {
-          "id": "DG140",
-          "criterion": "Given every module under `ui/`, `services/`, `data/` and `ibkr/` parsed with `ast`, Then the module set holding an op-construction dict literal (`\"op\" == \"update_bar\"` and a `series` key) is exactly {`ui/lwc_view.py`, `ui/lwc_bridge.py`}; `ui/ticker_session.py` has no `send_ops`/`send_channel` attribute and no op literal; its `QTimer` attribute-name set is exactly {`_history_wave_timer`, `_silence_timer`, `_wave_continue_timer`, `_prime_timer`} and it never names `COALESCE_MS`; `b.tick_price` has exactly three consumer connections and `tick_size` exactly one. (Measurable: `ast` per module; a structural failure names its own module.)"
-        },
-        {
-          "id": "SCOPE",
-          "criterion": "Given the run's baseline commit read from `docs/tasks/task-graph.json` `meta.baseline_commit`, Then the union of `git diff --name-only <baseline>` and the untracked files is a subset of the P31 allowlist (the four production files, the four new `tests/` modules, the one new node suite, the two declared existing-suite edits, and `docs/`), any changed shipped `chart_assets/lwc/` file (`chart.js`, `envelope.js`, `primitives.js`, the vendored bundle) is a red, and `docs/codebase-map.md` carries the P31 note (four moved rows, five new suites, the no-new-module/no-shipped-page-asset statement, the G7 sentence). (Measurable: git listing + map text.)"
-        },
-        {
-          "id": "ESC-150",
-          "criterion": "Given `tests/test_p31_fence.py` and the P28 readiness scan over `ui/`, `ibkr/` and `tests/`, Then the scan reports zero hits (no bare `Name` node named `replay_all` anywhere in the tree), while the pin still resolves `SubscriptionManager.replay_all` through an `Attribute` node and asserts its parameter list and `include_types=None` default, so removing the live method still reddens the pin. (Measurable: the scan's own case + the pin's assertions.)"
-        },
-        {
-          "id": "ESC-151",
-          "criterion": "Given the DG116 derivation case in `tests/test_d64_batch_gate.py`, Then it requires only `allowlist == expected` (the graph's `tests/` footprint), the D19/D20 disjointness and the `_breaches_from_names` probes \u2014 no unconditional assertion that this gate file is a member \u2014 so a phase that does not edit the gate passes, and `_breaches_from_names([\"tests/test_d64_batch_gate.py\"], frozenset())` still reports the breach. (Measurable: the case's assertions + the probe.)"
-        },
-        {
-          "id": "ESC-152",
-          "criterion": "Given the P31 task graph, Then every `tests/` path declared in any task's `touches_files` is a member of `P31_ALLOWLIST` (the five re-baselined legacy suites included), the delta-scope case passes with the rework's edits present, and `tests/test_d84_d88_readiness.py` is edited by no task (ESC-150's fix lives in the fence). (Measurable: graph read + `P31_ALLOWLIST` membership + the git-listing case.)"
-        }
-      ],
-      "tests": [
-        {
-          "test_id": "P31-T4-01",
-          "linked_acceptance_criterion": [
-            "AC-D109.3"
-          ],
-          "type": "unit",
-          "description": "`tests/test_p31_fence.py`: the history fence reads `docs/requirements/requirements.md` and asserts each named artefact \u2014 the marker sentence, a heading per `D1`\u2013`D104`, every `AC-D*` id, A1\u2013A257, R1\u2013R199, each pre-existing phase `Status:` marker, and the `Current Tech Stack` section with exactly one chart engine.",
-          "expected_result": "Every named artefact is present; the test fails naming any missing id, heading or marker, and fails if the tech-stack section names zero or two chart engines."
-        },
-        {
-          "test_id": "P31-T4-02",
-          "linked_acceptance_criterion": [
-            "PINS"
-          ],
-          "type": "unit",
-          "description": "The pin assertions import the live modules and compare `inspect.signature` / constant values to the frozen contracts.",
-          "expected_result": "All pins match: `RT_BAR_SECONDS == 5`, `COALESCE_MS == 33`, `LIVE_OPS == frozenset({'update_bar'})`, `ENVELOPE_VERSION == 1`, `MD_LINE_CAP == 100`, the three signatures named in the AC, `_LAST_TRADE_TICK_TYPE == 4`, and `push_tick`'s 2-tuple shape."
-        },
-        {
-          "test_id": "P31-T4-03",
-          "linked_acceptance_criterion": [
-            "DG140"
-          ],
-          "type": "unit",
-          "description": "Parse every module under `ui/`, `services/`, `data/` and `ibkr/` with `ast` and collect the modules holding a dict literal with `\"op\": \"update_bar\"` and a `series` key.",
-          "expected_result": "The set is exactly {`ui/lwc_view.py`, `ui/lwc_bridge.py`}; a third module constructing an op fails and the message names it."
-        },
-        {
-          "test_id": "P31-T4-04",
-          "linked_acceptance_criterion": [
-            "DG140"
-          ],
-          "type": "unit",
-          "description": "`ast` check over `ui/ticker_session.py`: no `send_ops`/`send_channel` attribute access and no op-construction dict literal.",
-          "expected_result": "Zero matches \u2014 the session never talks to the page."
-        },
-        {
-          "test_id": "P31-T4-05",
-          "linked_acceptance_criterion": [
-            "DG140"
-          ],
-          "type": "unit",
-          "description": "`ui/ticker_session.py`'s `QTimer` attribute names and `COALESCE_MS` reference, plus the `b.tick_price`/`b.tick_size` consumer-connection counts in `ui/main_window.py`.",
-          "expected_result": "`QTimer` names are exactly the four pre-P31 names, `COALESCE_MS` is absent, `tick_price` has exactly three consumer connections and `tick_size` exactly one."
-        },
-        {
-          "test_id": "P31-T4-06",
-          "linked_acceptance_criterion": [
-            "SCOPE"
-          ],
-          "type": "unit",
-          "description": "Read `meta.baseline_commit` from `docs/tasks/task-graph.json`; union `git diff --name-only <baseline>` with `git ls-files --others --exclude-standard` and compare to the P31 allowlist.",
-          "expected_result": "Every changed or new path is inside the allowlist; any shipped `chart_assets/lwc/` file other than the new `historical_row.test.js` fails as a red; the test lists the offending paths."
-        },
-        {
-          "test_id": "P31-T4-07",
-          "linked_acceptance_criterion": [
-            "SCOPE"
-          ],
-          "type": "unit",
-          "description": "Read `docs/codebase-map.md` and assert the P31 note's required content.",
-          "expected_result": "The P31 note names the four moved rows (`ibkr/realtime_bars.py`, `data/bar_aggregator.py`, `ui/ticker_session.py`, `ui/main_window.py`, `ui/lwc_bridge.py` as the moved set), the five new suites, the no-new-module / no-shipped-page-asset statement and the G7 owner-run sentence."
-        },
-        {
-          "test_id": "P31-T4-08",
-          "linked_acceptance_criterion": [
-            "ESC-150"
-          ],
-          "type": "unit",
-          "description": "Run the P28 readiness scan case (`tests/test_d84_d88_readiness.py::test_p28_t2_05_dead_replay_absent_everywhere`) after renaming the fence pin's local.",
-          "expected_result": "The scan reports zero hits across `ui/`, `ibkr/`, `tests/`; the fence's pin still asserts `SubscriptionManager.replay_all`'s `[self, include_types]` parameters and the `None` default through the `Attribute` node."
-        },
-        {
-          "test_id": "P31-T4-09",
-          "linked_acceptance_criterion": [
-            "ESC-151"
-          ],
-          "type": "unit",
-          "description": "`tests/test_d64_batch_gate.py -k allowlist_derivation`, plus `_breaches_from_names(['tests/test_d64_batch_gate.py'], frozenset())`.",
-          "expected_result": "The derivation case passes under the P31 graph; the probe still returns `['tests/test_d64_batch_gate.py']`, so an undeclared gate edit is still a breach."
-        },
-        {
-          "test_id": "P31-T4-10",
-          "linked_acceptance_criterion": [
-            "ESC-152"
-          ],
-          "type": "unit",
-          "description": "In `tests/test_p31_fence.py`: for every `path` in the graph's `tests/` footprint assert `_in_allowlist(path)`; then run the delta-scope case.",
-          "expected_result": "No graph-declared `tests/` path is missing from `P31_ALLOWLIST` (it names the five re-baselined suites), and the delta-scope case is green."
-        }
-      ],
-      "expected_artifacts": [
-        "`tests/test_p31_fence.py` \u2014 the history fence, the pins, the DG140 `ast` guard, the scope record and the map-note assertion; the module docstring records that G7 is owner-run and claimed by no case here.",
-        "A recorded diff listing (printed by the suite on failure only) against `meta.baseline_commit` \u2014 the run's actual commit, never a hand-typed one.",
-        "No production file and no existing test case changes; `docs/codebase-map.md` is read-only for this task (Plan-owned, denied to workers) and its P31 note is already present in the run baseline.",
-        "`tests/test_d64_batch_gate.py` \u2014 only the DG116 derivation case's unconditional gate-membership assertion changes (ESC-151); the gate's other cases are untouched.",
-        "`tests/test_p31_fence.py` \u2014 the pin's local renamed (ESC-150), `P31_ALLOWLIST` widened by the five re-baselined suites and this gate (ESC-152), and one case asserting every graph-declared `tests/` path is in the allowlist (ESC-152)."
-      ],
-      "touches_files": [
-        "tests/test_p31_fence.py",
+        "tests/test_p32_fence.py",
         "tests/test_d64_batch_gate.py"
       ],
-      "doc_required": false,
       "inputs": [
-        "the P31 allowlist (plan \u00a7 P31-04 item 4) and the run's baseline commit in `docs/tasks/task-graph.json`",
-        "the live modules' constants and signatures (the pins)",
-        "`docs/codebase-map.md`'s P31 note, written by Plan at the run baseline"
+        "the final P32 tree (P32-T1\u2026T3 done)",
+        "docs/tasks/task-graph.json `meta.baseline_commit` and `meta.phase` (read-only)",
+        "docs/plan.md#Phase P32 \u00a7 P32-03 and docs/architecture.md#Phase P32 \u00a7 Frozen Interfaces",
+        "tests/test_d64_batch_gate.py \u2014 the live `test_p22_t5_ac1_history_intact` gate and its `_git` helper"
       ],
       "outputs": [
-        "a fence suite that fails for its own reason per artefact, not on a raw string the tree does not contain",
-        "the recorded proof that no shipped page asset changed and no out-of-scope file moved"
+        "a green fence suite pinning the record, contracts and scope"
       ],
-      "size": "S",
+      "doc_required": false,
       "status": "done",
+      "size": "M",
       "context": {
         "read_files": [
           {
-            "path": "docs/codebase-map.md",
-            "lines": "718-771",
-            "why": "read-only: the P31 note the fence asserts (moved rows, five suites, no-shipped-page-asset statement, G7 sentence) \u2014 Plan-owned; never edit it"
-          },
-          {
-            "path": "ibkr/realtime_bars.py",
-            "lines": "1-55",
-            "why": "read-only: `RT_BAR_SECONDS` and `subscribe`'s signature for the pin assertions"
-          },
-          {
-            "path": "ui/lwc_bridge.py",
-            "lines": "90-125",
-            "why": "read-only: `ENVELOPE_VERSION`, `COALESCE_MS`, `LIVE_OPS`, `KNOWN_SERIES`, `CHANNELS` values the pins compare"
-          },
-          {
-            "path": "ui/ticker_session.py",
+            "path": "tests/test_p31_fence.py",
             "lines": [
-              "203-260",
-              "455-545"
+              "40-120",
+              "300-380"
             ],
-            "why": "read-only: the `QTimer` attributes and the session's method surface the structural guard parses"
+            "why": "template: the fence's structure, the `phase_is_closed` time-scoping pattern (8) and the scope-record shape; do not copy its P31 pins \u2014 every P32 value is read off the live tree"
           },
           {
-            "path": "ui/main_window.py",
-            "lines": "1195-1245",
-            "why": "read-only: `_md_line_count`/`_guard_md_lines` shapes the pins and the `tick_price` consumer count read"
+            "path": "tests/test_d64_batch_gate.py",
+            "lines": [
+              "90-150"
+            ],
+            "why": "read-only: `phase_is_closed`' contract \u2014 import it (`from test_d64_batch_gate import phase_is_closed`), never re-implement it"
           },
           {
-            "path": "services/md_line_guard.py",
-            "lines": "1-45",
-            "why": "read-only: `MD_LINE_CAP` for the pin"
+            "path": "usage.md",
+            "lines": [
+              "140-165"
+            ],
+            "why": "read-only: assert the Chart Controls zoom clauses (149-153) and the Load a Chart ESC-154 intra-bar bullet (142-148) are present; do not rewrite them"
+          },
+          {
+            "path": "chart_assets/lwc/overlays.js",
+            "lines": [
+              "45-60"
+            ],
+            "why": "read-only: the JS mirror the contract pin compares with Python's table"
+          },
+          {
+            "path": "services/market_calendar.py",
+            "lines": [
+              "190-220"
+            ],
+            "why": "read-only: `session_windows` must still build only `04:00\u201320:00` / `09:30\u201316:00` \u2014 the Q123/A260 pin"
+          },
+          {
+            "path": "docs/codebase-map.md",
+            "lines": [
+              "760-800"
+            ],
+            "why": "read-only: the P32 note and the skeleton's root row \u2014 the map is Plan-owned and Build-denied, so this task asserts the note rather than editing it; report a stale note instead of writing one"
+          },
+          {
+            "path": "tests/test_d64_batch_gate.py",
+            "lines": [
+              "56-66",
+              "148-175"
+            ],
+            "why": "edit: `test_p22_t5_ac1_history_intact` (148-175) keeps its presence pins and its removal scan is replaced by the D41\u2013D60 byte-identity half plus the D1-span attribution half (pure helpers, so a fixture test can prove both reds); `_git` (56-66) is the diff/`git show` runner to reuse. `phase_is_closed` (97-121) is a read-only contract \u2014 keep its signature and docstring"
+          }
+        ],
+        "contracts": [
+          {
+            "ref": "services/session_service.py:session_bands",
+            "status": "existing"
+          },
+          {
+            "ref": "services/session_service.py:session_bands_for_range",
+            "status": "existing"
+          },
+          {
+            "ref": "ui/lwc_view.py:session_regions",
+            "status": "existing"
+          },
+          {
+            "ref": "services/market_calendar.py:session_windows",
+            "status": "existing"
+          }
+        ],
+        "architecture_ref": "docs/architecture.md#Phase P32",
+        "plan_ref": "docs/plan.md#Phase P32",
+        "requirement_ids": [
+          "AC-D110.9",
+          "AC-D110.5",
+          "AC-D110.6",
+          "AC-D1.1",
+          "AC-D1.2",
+          "AC-D1.5",
+          "A258",
+          "A259",
+          "A260",
+          "G8",
+          "Q123",
+          "DG141",
+          "DG143"
+        ],
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p32_fence.py tests/test_d64_batch_gate.py -q",
+        "memory_refs": [
+          "offscreen"
+        ],
+        "graph_excerpt": null,
+        "needs_graphify": false,
+        "size": "M"
+      }
+    },
+    {
+      "id": "P32-T5",
+      "title": "P32 amendment \u2014 re-express the five pre-D1 history gates and the two P31 live-graph fence cases for the D1 carve-out, through one shared D1-boundary helper",
+      "description": "Add `tests/d1_span.py` as the single owner of the `### D1 \u2026` block boundary (`heading_blocks`, `d1_block`, `elide_d1`, `removed_old_lines`, `outside_d1_removals`; heading-derived, delimited by the next heading at the same or a shallower level, and never the P32 record's `### D1 amendment \u2026` heading) and move the private copies in `tests/test_d64_batch_gate.py` and `tests/test_p32_fence.py` onto it by import. Re-express, never relax, the five gates that pin the pre-D1 requirements bytes: `tests/test_d60_follow_offset.py::test_p21_t3_ac2_history_intact` and `tests/test_p20_proxy_guard.py::test_p20_t3_ac2_history_intact` attribute every removed old line of `git diff -U0 HEAD -- docs/requirements/requirements.md` to HEAD's D1 span while keeping their presence pins, and `tests/test_p14_cache_guard.py`'s two gates plus `tests/test_p15_surfacing.py::test_t33_history_markers_intact` digest the marker-sentence-to-D53 span with the D1 block elided and carry one identical new pin. Phase-scope `tests/test_p31_fence.py`'s graph-declared-tests guard to `meta.phase == \"P31\"` while keeping its mechanism alive against a synthetic P31-shaped graph in `tmp_path`, widen `P32_ALLOWLIST` to this task's declared files, and re-point `tests/test_d64_batch_gate.py`'s guard adjudication at the carve-out form; the helper's falsifiability suite is the new `tests/test_p32_d1_span.py`.",
+      "agent": "build_worker",
+      "task_type": "build",
+      "dependencies": [
+        "P32-T1",
+        "P32-T2",
+        "P32-T3",
+        "P32-T4"
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "AC-D110.9-D1ELIDE",
+          "criterion": "Given the live `docs/requirements/requirements.md`, the two history fences (`tests/test_p14_cache_guard.py::test_t34_history_markers_intact`, `tests/test_p15_surfacing.py::test_t33_history_markers_intact`) and the re-pin gate (`tests/test_p14_cache_guard.py::test_p28_t14_pin_matches_live_span`), When each computes its protected span \u2014 `text[start : text.index(\"\\n### D53 \")]` from the marker sentence `This is an existing repository.` \u2014 over the text with the `### D1 \u2026` block removed by `tests/d1_span.py::elide_d1`, Then all three compare sha256 against one identical recorded digest equal to the live D1-elided span digest; the elision removes exactly the D1 heading line through the line before the next heading (text unchanged when no such block exists, so a deleted D1 block cannot pass vacuously); and a change to any line of that span outside the D1 block still changes the digest and fails all three."
+        },
+        {
+          "id": "AC-D110.9-PINCOMMENT",
+          "criterion": "Given the two `PROTECTED_SPAN_SHA256 = (` sites and the `expected = (` site inside `tests/test_p14_cache_guard.py::test_p28_t14_pin_matches_live_span`, Then each contiguous comment block above them names the 2026-12-10 owner-authorised overnight-band decision (D110) and the D1-elision rule, and still carries the pin-trail tokens the P28/P30 gates require (`4de9f5642c`, `preamble sentence`, `byte-identical`), so `tests/test_p28_t14_repin_is_pin_only` and `tests/test_p30_fence.py` stay green; and the repin gate still rejects the two relaxed forms (`in span`, `startswith`) and now also reddens if either fence body loses its `elide_d1` call."
+        },
+        {
+          "id": "AC-D60.6-D1REMOVAL",
+          "criterion": "Given `git diff -U0 HEAD -- docs/requirements/requirements.md` and `git show HEAD:docs/requirements/requirements.md`, Then both legacy gates (`tests/test_d60_follow_offset.py::test_p21_t3_ac2_history_intact`, `tests/test_p20_proxy_guard.py::test_p20_t3_ac2_history_intact`) keep every presence pin they had (marker sentence, Current Tech Stack, their D-range headings, the reversal record) and replace the blanket empty-diff assertion with the D1 carve-out: HEAD's copy carries a `### D1 \u2026` block, every removed old line number lies inside that block's span, and a removal outside it fails naming the line and its old line number."
+        },
+        {
+          "id": "AC-P31-GRAPHSCOPE",
+          "criterion": "Given `docs/tasks/task-graph.json`, When `tests/test_p31_fence.py` runs its graph-declared-tests guard, Then that case skips with a named reason unless `meta.phase == \"P31\"`, while the guard's decision is a pure function over a graph path that still executes: a synthetic P31-shaped graph declaring one allowlisted and one non-allowlisted `tests/` path yields exactly the non-allowlisted path, and an all-allowlisted graph yields none, so an under-declared graph is still caught; the module docstring states the phase-scoping and no longer claims the guard is ungated."
+        },
+        {
+          "id": "AC-P32-SCOPEAMEND",
+          "criterion": "Given `git diff --name-only <meta.baseline_commit>` plus untracked files, Then `P32_ALLOWLIST` names every path this task declares in the graph (`tests/d1_span.py`, `tests/test_p32_d1_span.py`, `tests/test_d60_follow_offset.py`, `tests/test_p20_proxy_guard.py`, `tests/test_p14_cache_guard.py`, `tests/test_p15_surfacing.py`, `tests/test_p31_fence.py`) so `tests/test_p32_fence.py::test_the_delta_scope_is_inside_the_p32_allowlist` and `::test_the_p32_allowlist_covers_the_graph_declared_paths` stay green, `SHIPPED_LWC_ASSETS` stays exactly `{\"chart_assets/lwc/overlays.js\"}`, and `tests/test_d64_batch_gate.py::test_p22_t5_ac3_guards_adjudicated_and_page_core_green` is re-pointed to assert the carve-out form (the D1 attribution call present in both guard files) instead of the removed empty-diff line \u2014 re-pointed, never deleted."
+        },
+        {
+          "id": "AC-D1-HELPER-ONE",
+          "criterion": "Given the `tests/` tree, Then the heading boundary and the D1 selection are defined once, in `tests/d1_span.py`, and every consumer obtains them by import: no module other than `tests/d1_span.py` defines a heading-span or D1-boundary helper, so the five re-expressed gates and the two earlier sites cannot drift apart."
+        }
+      ],
+      "tests": [
+        {
+          "test_id": "P32-T5-01",
+          "linked_acceptance_criterion": [
+            "AC-D110.9-D1ELIDE"
+          ],
+          "type": "unit",
+          "description": "Run the three digest gates on the live tree: `tests/test_p14_cache_guard.py::test_t34_history_markers_intact`, `tests/test_p15_surfacing.py::test_t33_history_markers_intact`, `tests/test_p14_cache_guard.py::test_p28_t14_pin_matches_live_span`.",
+          "expected_result": "All three pass: the recorded digest equals the live D1-elided span digest and all three sites carry the identical literal; the digest is computed once from the live tree with the elision applied (never invented, never copied from the superseded value)."
+        },
+        {
+          "test_id": "P32-T5-02",
+          "linked_acceptance_criterion": [
+            "AC-D110.9-D1ELIDE"
+          ],
+          "type": "unit",
+          "description": "Pure falsifiability in `tests/test_p32_d1_span.py` on synthetic requirements text carrying `### D1 \u2026`, `### D2 \u2026` and `### D3 \u2026` heads: (i) reword a line inside the D1 block, (ii) reword a line inside the D2 block, (iii) delete the D1 heading line.",
+          "expected_result": "(i) the elided-span digest is unchanged and `elide_d1` drops exactly the D1 heading through the line before `### D2`; (ii) the digest changes and differs from the recorded pin; (iii) `elide_d1` returns the text unchanged (no block to elide), so the span digest differs from the pin and the gate reddens instead of passing vacuously."
+        },
+        {
+          "test_id": "P32-T5-03",
+          "linked_acceptance_criterion": [
+            "AC-D110.9-PINCOMMENT"
+          ],
+          "type": "unit",
+          "description": "Read the three pin-comment sites and `test_p28_t14_repin_is_pin_only`'s anchor list; run that gate.",
+          "expected_result": "Each comment block contains `2026-12-10`, the overnight band / D110 and the elision rule, and still contains `4de9f5642c`, `preamble sentence`, `byte-identical`; the repin gate's anchors name the `elide_d1` call and still ban `in span` / `startswith`; the gate passes, and it would red if a fence body lost its elision call."
+        },
+        {
+          "test_id": "P32-T5-04",
+          "linked_acceptance_criterion": [
+            "AC-D60.6-D1REMOVAL"
+          ],
+          "type": "unit",
+          "description": "Run both legacy history gates on the live tree: `test_p21_t3_ac2_history_intact` and `test_p20_t3_ac2_history_intact`.",
+          "expected_result": "Both pass: the marker sentence, Current Tech Stack, their D-range headings and the reversal record are still pinned, HEAD's D1 block is found, and the D1 attribution returns no offending removal for the authorised amendment."
+        },
+        {
+          "test_id": "P32-T5-05",
+          "linked_acceptance_criterion": [
+            "AC-D60.6-D1REMOVAL"
+          ],
+          "type": "unit",
+          "description": "Helper falsifiability in `tests/test_p32_d1_span.py` on a synthetic `-U0` diff: a removal inside HEAD's D1 span, a removal inside `### D2`, and a head text carrying no D1 block.",
+          "expected_result": "The in-D1 removal yields no offence; the D2 removal is returned as `(old_line_number, text)`; with no D1 block in HEAD every removal is reported \u2014 so an unattributable diff can never pass."
+        },
+        {
+          "test_id": "P32-T5-06",
+          "linked_acceptance_criterion": [
+            "AC-P31-GRAPHSCOPE"
+          ],
+          "type": "unit",
+          "description": "Run `tests/test_p31_fence.py::test_every_graph_declared_tests_path_is_in_the_allowlist` against the live P32 graph, and read the module docstring's guard claim.",
+          "expected_result": "The case skips with a reason naming the graph phase (P32) instead of failing on P32's `tests/` paths; the docstring states the phase-scoping and no longer claims the guard is ungated."
+        },
+        {
+          "test_id": "P32-T5-07",
+          "linked_acceptance_criterion": [
+            "AC-P31-GRAPHSCOPE"
+          ],
+          "type": "unit",
+          "description": "Feed the guard's decision function synthetic P31-shaped graphs written to `tmp_path`: one declaring `tests/test_p31_fence.py` plus `tests/test_not_p31_allowlisted.py`, one declaring only allowlisted paths.",
+          "expected_result": "The first names exactly `tests/test_not_p31_allowlisted.py`; the second names none \u2014 the mechanism still catches under-declaration while the live case is phase-scoped."
+        },
+        {
+          "test_id": "P32-T5-08",
+          "linked_acceptance_criterion": [
+            "AC-P32-SCOPEAMEND"
+          ],
+          "type": "unit",
+          "description": "Run the P32 fence's scope record and allowlist-superset cases (`test_the_delta_scope_is_inside_the_p32_allowlist`, `test_the_p32_allowlist_covers_the_graph_declared_paths`) after widening `P32_ALLOWLIST`.",
+          "expected_result": "Both green: the changed-plus-untracked set lies inside the allowlist and the allowlist covers the graph-declared paths; `SHIPPED_LWC_ASSETS` is still exactly `{\"chart_assets/lwc/overlays.js\"}`."
+        },
+        {
+          "test_id": "P32-T5-09",
+          "linked_acceptance_criterion": [
+            "AC-P32-SCOPEAMEND"
+          ],
+          "type": "unit",
+          "description": "Run `tests/test_d64_batch_gate.py::test_p22_t5_ac3_guards_adjudicated_and_page_core_green` and read its assertions.",
+          "expected_result": "It passes while still asserting a non-weakening property in both guard files (the D1 attribution call), so the adjudication is re-pointed, never deleted; its collect-only and node halves are unchanged."
+        },
+        {
+          "test_id": "P32-T5-10",
+          "linked_acceptance_criterion": [
+            "AC-D1-HELPER-ONE"
+          ],
+          "type": "unit",
+          "description": "AST/import scan of `tests/` for heading-span and D1-boundary definitions and for their consumers.",
+          "expected_result": "Only `tests/d1_span.py` defines the heading-block span and the D1 selection; `tests/test_d64_batch_gate.py`, `tests/test_p32_fence.py`, `tests/test_p14_cache_guard.py`, `tests/test_p15_surfacing.py`, `tests/test_d60_follow_offset.py` and `tests/test_p20_proxy_guard.py` each import from it."
+        }
+      ],
+      "expected_artifacts": [
+        "tests/d1_span.py \u2014 the single D1-boundary / elision / removal-attribution helper (new)",
+        "tests/test_p32_d1_span.py \u2014 the helper's falsifiability suite (new)",
+        "tests/test_d60_follow_offset.py \u2014 `test_p21_t3_ac2_history_intact` re-expressed to the D1 removal carve-out",
+        "tests/test_p20_proxy_guard.py \u2014 `test_p20_t3_ac2_history_intact` re-expressed to the D1 removal carve-out",
+        "tests/test_p14_cache_guard.py \u2014 both history gates digest the D1-elided span; one new pin and its comment",
+        "tests/test_p15_surfacing.py \u2014 the third history gate digest the D1-elided span; the same pin",
+        "tests/test_p31_fence.py \u2014 the graph-declared-tests guard phase-scoped, its mechanism exercised against a synthetic P31 graph",
+        "tests/test_d64_batch_gate.py \u2014 private boundary helpers moved onto `tests/d1_span.py`; the guard adjudication re-pointed",
+        "tests/test_p32_fence.py \u2014 `P32_ALLOWLIST` widened; its duplicate helper moved onto `tests/d1_span.py`"
+      ],
+      "touches_files": [
+        "tests/d1_span.py",
+        "tests/test_p32_d1_span.py",
+        "tests/test_d60_follow_offset.py",
+        "tests/test_p20_proxy_guard.py",
+        "tests/test_p14_cache_guard.py",
+        "tests/test_p15_surfacing.py",
+        "tests/test_p31_fence.py",
+        "tests/test_d64_batch_gate.py",
+        "tests/test_p32_fence.py"
+      ],
+      "inputs": [
+        "the P32 tree as it stands (P32-T1\u2026T4 done, `tests/test_d64_batch_gate.py::test_p22_t5_ac1_history_intact` already re-expressed for the D1 amendment)",
+        "docs/tasks/task-graph.json `meta.phase` and `meta.baseline_commit` (read-only)",
+        "the seven failures the full suite reports, with their current source (named in the acceptance criteria)"
+      ],
+      "outputs": [
+        "one shared D1-boundary helper and seven gates that admit the authorised D1 amendment while still failing every unauthorised requirements change",
+        "a full suite with no history-gate or live-graph-fence failures"
+      ],
+      "doc_required": false,
+      "status": "done",
+      "size": "M",
+      "context": {
+        "read_files": [
+          {
+            "path": "tests/test_p14_cache_guard.py",
+            "lines": [
+              "60-100",
+              "425-550"
+            ],
+            "why": "edit: the pin literal + its contiguous comment trail (60-100), the two history cases (425-495) and the re-pin gate with its no-relaxation anchor list (498-546)"
+          },
+          {
+            "path": "tests/test_p15_surfacing.py",
+            "lines": [
+              "62-95",
+              "419-460"
+            ],
+            "why": "edit: the mirrored pin and comment (62-95) and `test_t33_history_markers_intact` (419-460) \u2014 same elision, same digest, same comment tokens"
+          },
+          {
+            "path": "tests/test_d60_follow_offset.py",
+            "lines": [
+              "150-185"
+            ],
+            "why": "edit: the blanket `git diff HEAD` + empty-stdout assertion (176-185) becomes the D1 removal attribution; the presence pins above it stay"
+          },
+          {
+            "path": "tests/test_p20_proxy_guard.py",
+            "lines": [
+              "204-228"
+            ],
+            "why": "edit: the sibling gate \u2014 same carve-out, its own D-range headings and marker/stack pins unchanged"
           },
           {
             "path": "tests/test_p31_fence.py",
             "lines": [
-              "120-175",
-              "480-530",
-              "840-915"
+              "40-70",
+              "130-170",
+              "868-950"
             ],
-            "why": "edit: `P31_ALLOWLIST` (131-147, ESC-152), the `replay_all` signature pin's local name (510-512, ESC-150) and the delta-scope case (857-910); read-only: the history fence"
+            "why": "edit: the module docstring's 'not gated' claim (40-70), `P31_ALLOWLIST` (130-170), and the two graph cases to split into a phase-scoped assertion plus a synthetic-graph mechanism assertion (868-950)"
           },
           {
             "path": "tests/test_d64_batch_gate.py",
-            "lines": "255-275",
-            "why": "edit: the DG116 derivation case's unconditional gate-membership assertion (ESC-151); read-only: the rest of the gate"
+            "lines": [
+              "160-250",
+              "710-735"
+            ],
+            "why": "edit: create `tests/d1_span.py` from `_heading_blocks`/`_d1_block` (162-196) and `_removed_lines` (219-248) verbatim in behaviour, then import them here under the existing names (`_d1_block` still returns None when absent, `_removed_lines` keeps its (old_lineno, text) shape); the guard adjudication (710-735) is re-pointed at the carve-out form \u2014 `_span_between`/`_p22_history_breaches` stay local"
+          },
+          {
+            "path": "tests/test_p32_fence.py",
+            "lines": [
+              "105-135",
+              "620-700"
+            ],
+            "why": "edit: `P32_ALLOWLIST` (108-123) gains this task's seven paths; its duplicate `_heading_blocks`/`_d1_block` (168-205) move onto the shared module with a thin assert-non-None wrapper; the scope and superset cases (620-700) must stay green"
           }
         ],
         "contracts": [
           {
-            "ref": "ibkr/realtime_bars.py:subscribe",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:LIVE_OPS",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:COALESCE_MS",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:ENVELOPE_VERSION",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/lwc_bridge.py:CHANNELS",
-            "status": "existing"
-          },
-          {
-            "ref": "ui/main_window.py:_guard_md_lines",
-            "status": "existing"
-          },
-          {
-            "ref": "services/md_line_guard.py:MD_LINE_CAP",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/subscription_manager.py:S0_TICKS",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/subscription_manager.py:replay_all",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/bridge.py:tick_price",
-            "status": "existing"
-          },
-          {
-            "ref": "ibkr/bridge.py:tick_size",
-            "status": "existing"
+            "status": "new",
+            "signature": "def heading_blocks(text: str) -> list[dict]",
+            "module": "tests/d1_span.py"
           },
           {
             "status": "new",
-            "signature": "RT_BAR_SECONDS = 5",
-            "module": "ibkr/realtime_bars.py"
+            "signature": "def d1_block(text: str) -> dict | None",
+            "module": "tests/d1_span.py"
           },
           {
             "status": "new",
-            "signature": "_LAST_TRADE_TICK_TYPE = 4",
-            "module": "ui/main_window.py"
+            "signature": "def elide_d1(text: str) -> str",
+            "module": "tests/d1_span.py"
           },
           {
             "status": "new",
-            "signature": "def on_tick_price(self, req_id: int, price: float, trade_ts: int | None = None) -> None:",
-            "module": "ui/ticker_session.py"
+            "signature": "def removed_old_lines(diff_text: str, rel: str) -> list[tuple[int, str]]",
+            "module": "tests/d1_span.py"
           },
           {
             "status": "new",
-            "signature": "def _sync_tick_line(self) -> None:",
-            "module": "ui/ticker_session.py"
+            "signature": "def outside_d1_removals(head_text: str, diff_text: str, rel: str) -> list[tuple[int, str]]",
+            "module": "tests/d1_span.py"
           },
           {
             "status": "new",
-            "signature": "def push_tick(self, trade_ts: int, price: float) -> tuple[Bar | None, bool]:",
-            "module": "data/bar_aggregator.py"
-          },
-          {
-            "status": "new",
-            "signature": "def _replace_row(self, bar) -> None:",
-            "module": "ui/lwc_view.py"
-          },
-          {
-            "status": "new",
-            "signature": "self._live_log_index: dict[str, dict[int, int]] = {}",
-            "module": "ui/lwc_bridge.py"
+            "signature": "def _graph_declared_tests_breaches(graph_path: Path, allowlist: frozenset[str] = P31_ALLOWLIST) -> list[str]",
+            "module": "tests/test_p31_fence.py"
           }
         ],
-        "architecture_ref": "docs/architecture.md#Phase P31",
-        "plan_ref": "docs/plan.md#Phase P31",
+        "architecture_ref": "docs/architecture.md#Phase P32",
+        "plan_ref": "docs/plan.md#Phase P32",
         "requirement_ids": [
-          "AC-D109.3",
-          "DG140",
-          "R199"
+          "AC-D110.9",
+          "AC-D1.1",
+          "AC-D1.2",
+          "AC-D1.5",
+          "AC-D64.3-D1AMEND"
         ],
-        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p31_fence.py tests/test_d64_batch_gate.py -q",
+        "test_command": "QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_p32_d1_span.py tests/test_d60_follow_offset.py tests/test_p20_proxy_guard.py tests/test_p14_cache_guard.py tests/test_p15_surfacing.py tests/test_p31_fence.py tests/test_p32_fence.py tests/test_d64_batch_gate.py tests/test_p30_fence.py -q",
         "memory_refs": [
-          "offscreen",
-          "lwc"
+          "offscreen"
         ],
+        "graph_excerpt": null,
         "needs_graphify": false,
-        "size": "S"
-      },
-      "generation": 1
+        "size": "M"
+      }
     }
   ]
 }

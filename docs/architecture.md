@@ -12775,3 +12775,281 @@ a read of its bounded tail from the last `set_bars` onward; the asserted behavio
 | S-P31-6 | **The replay log keeps one live entry per `(series, ts)`.** `send_ops` applies **one rule over both entry shapes**: a `LIVE_OPS` key rewrites its existing `_op_log` slot (verified against the slot first) instead of appending, and a `set_bars`/`set_volume`/`clear` for a series **drops that series' earlier entries** (live slots and any older replace) before it is appended — leaving the newest replace plus the live entries that followed it; directives (no `series`) keep plain arrival order; the live index is rebuilt from the survivors after any drop, and `release_resources` clears it with the log. Rationale: with per-tick `update_bar` ops the log grows at the tick rate and `handle_page_ready` replays it whole on every renderer recovery (DG134), so the recovery cost would be set by market activity; `update_bar` sets the whole row, so last-wins per key is idempotent — the same rule the page coalescer already applies — and a replace **resets** its series in both reconstructions (`apply_ops_to_bars` and the page's `mergeRows`/`setData`), so dropping what it supersedes changes nothing that replay produces. The result is bounded by one series' worth of rows per series however many boundaries pass: N republishes leave a constant-length log (P31-03's N-boundary case asserts it, and asserts the replay equals the uncompacted sequence's). Alternative: leave the log append-only and accept the growth (rejected — a measured ~2 ops per tick per view; a live session would carry millions of entries and a multi-second recovery); do not log tick ops (rejected — breaks D99/DG134's "every accepted op is in the log" single source and paints a stale forming bar after a recovery); keep the replaces append-only and accept the growth (rejected — 390 full-series entries a session per series; RC-13); keep the newest *two* replaces per series (rejected — a bound chosen to satisfy a test rather than a rule, and still two series' worth of rows). | `[revises P25: D69/S-P25-5 — _op_log keeps every accepted op → one live entry per (series, ts)]`; implements F4/DG140's "the bridge is the only rate control", `AC-D105.2`'s bound; protects R194 |
 | S-P31-7 | **A tick-line error is silence, not an error state.** `_on_session_tick_price` routes by a tick-only reqId map; `_on_error` recognises a tick reqId and logs at debug with no status line and no retry; `stream_health` stays bar-fed. Rationale: F1/A256/DG137 — the bars are the floor, a dead tick line degrades to today's cadence, and the bar badge must not be reachable from a tick; keeping the tick reqIds out of `_req_to_session` is what leaves the bar/historical error semantics of `:3179-3196` untouched. Alternative: register tick reqIds in the shared table (rejected — its `else` branch would hand a tick error to `on_historical_error`); surface a transient message per tick error (rejected — a new error state no requirement asks for, and a storm risk). | `[new in P31]` — implements F1, A256, `AC-D105.3`'s liveness half, Journey 91, DG137, R198; `[extends D27.4/P28: the stream-health authority stays the bar subscription]` |
 | S-P31-8 | **A completed older row rides a replace, not an update.** `update_live_bar`'s `bar.ts < last.ts` branch replaces the row in `_bars` and calls `set_series(self._mode, list(self._bars))`, which emits `set_bars` + `set_volume` for that timeframe (and a `set_partial` only on a marker transition); no `update_bar` is emitted for a completed row. Rationale: the page's live `update_bar` path is `chart.js::upsertRow` → `series.update(row)` (`chart.js:1818`), and the bundled Lightweight Charts throws `Cannot update oldest data, last time=…, new time=…` for a time older than the series' last — `applyOps` catches it around the whole envelope (`chart.js:1338-1344`), so an older-`ts` op would abort the rest of the batch and leave the visible candle uncorrected (RC-9). `applyRows` → `setData` is the path the page already uses for every reload: order-free, marker-resetting (`applyPartialMarker`), and it recomputes the whole series, which is also the only way the completed row's heikin value gets its true predecessor and the forming row's heikin value is re-sent after its predecessor changed (RC-10). Cost is bounded to one replace per boundary per timeframe per view and only when a bar loses the race (AR-P31-15). Alternative: pass `historicalUpdate=true` from `upsertRow` for an older time (rejected — edits the hot live path at three update sites, requires a fake that models the library's guard, throws on a non-existent point, and still needs the heikin work done in the view); send a per-row HA pair for the old and forming rows (rejected — a second HA implementation at an index, for a value `build_series_ops` already computes exactly). | `[new in P31]` — implements D106 rule 2/3/4's "the bar is applied when it arrives" on the page, `AC-D106.1`–`.3`, RC-9, RC-10; `[revises nothing: `update_live_bar`'s signature, its same-`ts`/newer-`ts` branches and `set_series` are unchanged; the phase's one transport is the same `send_ops`]` |
+
+## Phase P32 — Overnight session band: a third session kind, grey, midnight-crossing, with every bar still plotted (D110) — drafted 2026-12-11
+
+> Companion: `docs/plan.md` § *Phase P32* (traceability, three waves `P32-01`…`P32-03`,
+> assumptions **AP-P32-1…8**, flagged issue **FI-P32-1**).
+> Requirements input: `docs/requirements/requirements.md` (`Status: READY_FOR_PLAN`) — **Phase P32
+> (D110)**, Journeys 92–94, `AC-D110.1`–`AC-D110.9`, A258–A264, R200–R207, the nine-row
+> non-regression ledger, **G8** (owner-run live gate — named, never claimed), `open_questions.md` Q123
+> (non-blocking), `design_gaps.md` DG141/DG143.
+>
+> **Baseline.** The build starts from the task graph's `meta.baseline_commit` — the commit the P32 draft
+> sits on (HEAD at drafting is `5155a8f`, plus the analyst's uncommitted `docs/` draft; the Q-96/Q-97/Q-98
+> quick deltas are already in the tree). No commit hash is copied into a test.
+>
+> **Verification note.** `verify_cache.py check --phase P32` reports `new` for
+> `services/session_service.py`, `chart_assets/lwc/overlays.js` and all five surveyed suites, and
+> `changed (phase mismatch)` for `ui/lwc_view.py` — no surviving P32 entry — so every site below was read
+> directly in the working tree at the baseline: `services/session_service.py` (whole file, 125 lines: the
+> docstring `:1-5`, `_et_date`/`_et_midnight`/`_ts_at_et` `:26-36`, the ET-day loop and its two clipped
+> windows `:84-112`, `session_bands_for_range` `:115-125`), `ui/lwc_view.py`
+> (`SESSION_COLORS`/`SESSION_ALPHA`/`SESSION_Z`/`SESSION_POST_COLOR` `:1223-1227`, `overlay_op`/
+> `clear_overlay_op` `:1272-1280`, `session_regions` `:1283-1349`, `drawing_axis` `:845`,
+> `fractional_index_from_display` `:865`, `_drawing_frac` `:979`, `_is_futures_symbol` `:297-305`, the
+> overlay composition `:3492-3510`, the module overlay bullet `:93-104`, the "reference constants" comment
+> `:1202-1215`), `services/chart_model.py::plotted_index_rows` `:59-93`,
+> `services/time_collapse_service.py::is_daily_or_coarser` `:53-70`,
+> `services/market_calendar.py::session_windows` `:195-216` (read only — **not** changed),
+> `chart_assets/lwc/overlays.js` (`SESSION_COLORS` `:56`, `validateRegion` `:239-303`, `renderPlan`
+> `:452-470`, the region draw loop `:622-632`, the exports `:841-852`), and the five suites the plan names.
+>
+> **No page change is needed, and it is proved rather than assumed.** The page never maps a region's
+> `kind` to a colour: `validateRegion` requires only a non-empty `kind` string and `REGION_SHAPES` already
+> contains `"region"` (`overlays.js:239-262`), `renderPlan` clones the op's row and carries its `alpha`
+> (`:452-470`), and the draw loop fills with `region.color` at `region.alpha` (`:622-632`). The colour
+> travels in the op, so an `overnight` region needs **no page code**. What P32 does touch there is the
+> **unused mirror** `SESSION_COLORS` (`:56`, defined and exported, referenced by nothing in `chart.js`,
+> `primitives.js` or the draw loop), kept equal to Python's by a case so it cannot lie (the D104 stale-claim
+> precedent), plus one new case in `envelope.test.js` proving the shipped validator accepts the op the
+> renderer will emit.
+
+### Relationship to prior phases
+
+One decision, stated once; anything unlabeled below would read as `[new in P32]`.
+
+- **`[new in P32: the session table gains a third kind, and it lands as a value change in two existing tables — no new engine, no new op]`**
+  — D110. `services/session_service.py::session_bands` gains a third emitted kind, `overnight`, computed on
+  the two existing bands' own rules (per ET calendar day, from the loaded bars, clipped to
+  `[t_min, t_max]`, sorted by `start_ts`); `ui/lwc_view.py::SESSION_COLORS` gains its colour. Nothing else
+  in the pipeline learns a new concept: the window is `[20:00 D, 04:00 D+1)`, the kind is a string the
+  renderer already passes through untouched, and the page already draws `shape: "region"` from the op's own
+  colour.
+- **`[extends P20: S-P20-5 futures scoping — zero bands, now of every kind]`** — the futures suppression
+  stays in `session_regions` and is asserted for the third kind in both toggle modes. An equity session
+  table would mis-shade a root that trades through the night, so the suppression is a preserved rule
+  (non-regression ledger #7), not a P32 choice.
+- **`[extends P8/P12: the one daily-and-coarser predicate, and `30 mins` parity]`** —
+  `is_daily_or_coarser` is untouched; `30 mins` is intraday, so the third kind applies there through the
+  same call (`AC-D110.4`, DG97/S-P8-4's existing contract).
+- **`[extends P21/Q-83: the coverage gate is what makes a per-day third band safe]`** — a window is shaded
+  only when a **plotted** bar lies inside its half-open span and its mapped span stays on the axis
+  (`session_regions:1326-1343`). That is what lets the service emit an overnight window for every ET day —
+  weekends, holidays and RTH-only loads included — without a grey sliver reaching into a neighbouring day's
+  candles. P32 adds **no new gate**; it relies on this one and asserts it for the new kind.
+- **`[revises nothing]`** — D1's pre/post rows, `AC-D1.3`/`AC-D1.4`, `AC-D1.5`'s membership rule, the D21
+  collapse, `market_calendar.session_windows`, `plotted_index_rows`, the gap overlay, studies, event
+  markers, the drawing axis, the overlay channel and `ENVELOPE_VERSION` are unchanged. The record's own
+  `AC-D1.1`/`AC-D1.2` are amended by the analyst in this batch (requirements work), not by this phase's
+  code.
+- **`[existing]` — unchanged and consulted:** `session_regions`' gates and body;
+  `drawing_axis`/`_drawing_frac`/`fractional_index_from_display`; `plotted_index_rows`;
+  `is_daily_or_coarser`; `_is_futures_symbol`'s behaviour; `overlay_op`/`clear_overlay_op` and the
+  `overlays` channel; the page's `validateRegion`/`renderPlan`/region draw loop;
+  `services/market_calendar.py::session_windows` (**deliberately not widened** — Q123/A260: the
+  `19:55→21:00` break keeps folding).
+
+### Codebase Summary (existing repository — P32 surface; pointer + deltas)
+
+The module index is `docs/codebase-map.md` (refreshed this phase; **no new production module**). What this
+phase touches, and what each site encodes today:
+
+| Site | What it encodes today | P32 disposition |
+|---|---|---|
+| `services/session_service.py::session_bands` | the docstring names `04:00-09:30` and `16:00-20:00` only; the ET-day loop (`start_date`…`end_date`) clips each window to `[t_min, t_max]` and appends only when `e > s`; the result is sorted by `start_ts`; daily-and-coarser returns `[]`; invalid `ts` rows are skipped with one warning (Q-54) | `[new/changed]` — the docstring and the return contract gain `overnight`; the loop gains one branch (`[20:00 D, 04:00 D+1)`, clipped the same way) and starts one ET day earlier so the first loaded day's `00:00–04:00` tail has a band. Pre/post windows, their clip rule, the sort and the Q-54 validation are byte-identical |
+| `services/session_service.py::session_bands_for_range` | a thin helper that fakes two bars from `t_min`/`t_max` and delegates | `[existing]` — not edited; it inherits the third kind, and the one case that counts its bands is updated to say so |
+| `ui/lwc_view.py` (`SESSION_COLORS` `:1224`) | `{"pre": "#f59e0b", "post": "#60a5fa"}`, with `SESSION_POST_COLOR` as the unknown-kind fallback; `SESSION_ALPHA = 0.10`, `SESSION_Z = -10` | `[new/changed]` — one key (`"overnight": "#a1a1aa"`); the two existing keys, the alpha, the z and the fallback do not move |
+| `ui/lwc_view.py::session_regions` | returns `[]` when `not ext_hours`, when daily-and-coarser, for a futures root or an empty load; per band: require one **plotted** bar in `[start_ts, end_ts)`, map `from`/`to` through `drawing_axis` + `_drawing_frac`, drop unless `0 <= from < to <= n-1`; emit `{shape, kind, from, to, color, alpha, z}` | `[existing]` — **body untouched**. The third kind appears because its input (`session_bands`) and its colour table changed; every gate is preserved and asserted for the new kind |
+| `ui/lwc_view.py` docstrings (`:93-104`, `:1202-1215`, `:1283-1307`) and `_is_futures_symbol`'s (`:298-302`) | say "the **unchanged** `session_bands`", "pre/post bands", "session pre/post bands as engine regions", "no D1 pre/post bands" | `[new/changed]` — the sentences name the three kinds and stop reading as "two". Docstrings only; a stale claim is the D104 defect shape and is fixed here rather than left for a review |
+| `chart_assets/lwc/overlays.js` (`SESSION_COLORS` `:56`, comment `:55`) | a mirror of the Python constant, read by the parity harness; **unused for rendering** (the op carries the colour) | `[new/changed]` — the same third key, so the mirror is true; the exports, `validateRegion`, `renderPlan` and the draw loop are untouched |
+| `chart_assets/lwc/envelope.test.js` | the node contract suite for the shipped validator (`validateEnvelope`) | `[new/changed]` — one new case: a `set_overlay` op carrying an `overnight` region validates `ok` (the "no page change" proof) |
+| `tests/test_session_service.py`, `tests/test_lwc_overlays.py`, `tests/test_p12_mode_parity.py`, `tests/test_d48_presentation.py` | enumerate the band kinds as `{pre, post}`; one case asserts a region never spans two ET dates | `[new/changed]` — three-kind enumerations, the overnight bounds, and the one cross-midnight exemption (declared item by item in the plan) |
+| `services/market_calendar.py::session_windows` | `04:00–20:00` (ETH) and `09:30–16:00` (RTH) per ET trading day — the D21 collapse's notion of trading time | `[existing]` — **deliberately not widened** (Non-Goals; A260; consequence recorded as Q123/DG141/DG143) |
+
+### Summary
+
+The chart already plots the overnight bars; it just paints them like regular hours. P32 gives them a
+session of their own the cheapest way this architecture allows: the band service emits a third kind on its
+existing per-ET-day, clip-to-loaded-range rules, and the renderer's colour table gains one key. The band is
+**one region per ET day, wrapping midnight and attributed to the day it starts**, so it abuts the post band
+at `20:00` and the next day's pre band at `04:00` with no seam and no overlap; the feed's collapsed
+`19:55→21:00` break sits inside the span, not shaded over as if it held trades. Nothing is filtered, cached
+or fetched differently, the D21 collapse and the trading calendar are untouched, and the futures
+suppression and the daily-and-coarser gate keep their meaning for the new kind.
+
+### Tech Stack Decisions
+
+Constrained (existing) choices first — every one is a hard input, none is re-opened:
+
+| Decision | Choice | Rationale | Alternatives considered |
+|---|---|---|---|
+| Language / runtime | `[existing]` Python 3.11+ in the repo `.venv` (PyQt6 + QtWebEngine) | every site is an edit inside a module that exists | — |
+| Chart engine | `[existing]` Lightweight Charts v5.2.1, **vendored**, in-page behind the `LwBridge`; no pyqtgraph, no engine selector | the band is one more region on the shipped overlay channel | a second engine or a Qt painting path (rejected — P6-T13 removed it; the Current Tech Stack forbids it) |
+| Overlay transport | `[existing]` `set_overlay` on the `overlays` envelope, `{v: 1, ops: []}`; a `region` is a full-pane vertical band | the third kind is a new **value**, not a new op: `ENVELOPE_VERSION`, `CHANNELS` and the region shape are unchanged | a new op kind or channel (rejected — no new payload, and a second transport is what F4/DG140 forbids) |
+| Band computation | `[existing]` `services/session_service.py`, pure, per ET calendar day, `ZoneInfo`, clipped to the loaded range | the third window is the same arithmetic one row lower in the same loop | computing the band in the renderer (rejected — a second authority for session time); computing it in `market_calendar` (rejected — that is *trading* time; widening it moves bar positions and every time-anchored overlay, the Q123/DG141 trap) |
+| Band shape `[new in P32]` | **one region per ET day**, `[20:00 D, 04:00 D+1)`, attributed to the day it starts | abuts post at `20:00` and the next pre at `04:00` on the *same mapped instant* (no seam by construction), half the ops of a split design, and it matches D1's start-day attribution (A258). Region count ≤ one per loaded ET day | two same-day regions `[20:00,24:00)` + `[00:00,04:00)` (allowed by the requirements' Constraints; rejected — identical rendering, but two 0.10 fills meeting at one pixel is exactly R202's seam/double-alpha artefact, and it doubles the op count for no visual gain) |
+| Colour `[new in P32]` | `#a1a1aa` neutral grey at the shipped `0.10` alpha and `z -10` | A259: achromatic (channel spread 0), the app's existing slate family (the crosshair's `#94a3b8`), measurably distinct from the background and from both band composites at `0.10` | a warm or blue-tinged grey (rejected — a channel spread > 12 stops being "grey" and would blur the session cue); a different alpha for the new band (rejected — the alpha is frozen by `AC-D110.6`) |
+| Test harness | `[existing]` pytest + `pytest-qt` **offscreen**, fake bridge/client hosts; the `node --test` overlay harness for anything touching a shipped page asset | every criterion is offscreen-assertable, and the node harness (`envelope.test.js`) already validates the shipped envelope/region contract | a live-TWS check (G8 is owner-run and named, never a suite gate) |
+
+### System Components
+
+- `[new/changed] services/session_service.py` — the band authority: `session_bands` emits `pre`, `post`
+  **and `overnight`**, one per ET calendar day, from the loaded bars, clipped to `[t_min, t_max]` and sorted
+  by start. The overnight window is `[20:00 D, 04:00 D+1)` where `D` is the loop's ET date, so the band is
+  attributed to the day it starts; the loop begins at `start_date − 1 day` so the first loaded day's
+  `00:00–04:00` tail is emitted (the extra iteration cannot change the pre/post output: the previous day's
+  windows all end by `20:00`, before `t_min`).
+- `[existing] ui/lwc_view.py::session_regions` — the mapping and gate layer, **unedited**: it iterates
+  whatever kinds the service returns, keeps a band only when a plotted bar lies in `[start_ts, end_ts)` and
+  `0 <= from < to <= n-1`, and paints `SESSION_COLORS.get(kind, SESSION_POST_COLOR)` at the shared alpha and
+  z. The third kind is emitted by the data it consumes.
+- `[new/changed] ui/lwc_view.py` (constants + docstrings) — `SESSION_COLORS` gains `"overnight"`; the four
+  sentences that describe the band set (module bullet, reference-constants comment, `session_regions`
+  docstring, `_is_futures_symbol` docstring) name the three kinds.
+- `[new/changed] chart_assets/lwc/overlays.js` — the unused colour mirror gains the same key so it stays
+  true; no rendering or validation code changes.
+- `[existing]` untouched production this phase depends on: `services/chart_model.py::plotted_index_rows`
+  (every bar plots with Ext Hours ON — A262), `services/time_collapse_service.py::is_daily_or_coarser`,
+  `services/market_calendar.py::session_windows` (not widened), the page's `validateRegion`/`renderPlan`/draw
+  loop, `ui/lwc_bridge.py`'s `overlays` channel, `ENVELOPE_VERSION`, the drawing axis, and the whole data
+  path (cache, planner, pacing, fetch).
+- `[new]` suites: `tests/test_p32_overnight_band.py`, `tests/test_p32_fence.py`.
+
+### Data Model
+
+**No persisted entity, no migration, no settings key, no `Bar` change.** Everything below is
+presentation-side and in memory:
+
+| Item | Shape | Notes |
+|---|---|---|
+| band dict (`session_bands` → `session_regions`) | `[new/changed]` `{kind: "pre" \| "post" \| "overnight", start_ts: int, end_ts: int}` — the **shape is unchanged**; the value set gains `"overnight"` | the third kind is the whole data-model delta. `start_ts`/`end_ts` are epoch seconds at ET wall-clock boundaries from `ZoneInfo`; the window is half-open `[20:00 D, 04:00 D+1)` and already clipped to the load's range when the renderer sees it |
+| region dict (renderer → page) | `[existing]` `{shape: "region", kind: str, from: float, to: float, color: str, alpha: 0.10, z: -10}` | unchanged in shape; `kind` carries `"overnight"` and `color` carries `#a1a1aa`. The page's `validateRegion` accepts any non-empty `kind` (`overlays.js:246-248`) |
+| `SESSION_COLORS` | `[new/changed]` `{"pre": "#f59e0b", "post": "#60a5fa", "overnight": "#a1a1aa"}` | `SESSION_POST_COLOR` (the unknown-kind fallback) stays `#60a5fa`; `SESSION_ALPHA = 0.10` and `SESSION_Z = -10` stay as shipped |
+| `chart_assets/lwc/overlays.js::SESSION_COLORS` | `[new/changed]` the same three keys | a mirror only — no page code reads it (`chart.js`, `primitives.js` and the draw loop use the op's `color`) |
+| SQLite / `BarCache` / settings | `[existing]` | **no read, write, key or mode split changes**; the band is a view of in-memory bars (`AC-D110.5`) |
+
+### Integration Points
+
+- `[existing]` **IBKR historical/realtime feed** — untouched. The phase issues no request, changes no
+  `TIMEFRAME_CONFIG` entry, no planner chunk and no cache key; the overnight bars are already in the cache
+  and already plotted with Ext Hours ON (`plotted_index_rows` returns `range(n)`), which is the whole point
+  of `AC-D110.4`/A262.
+- `[existing]` **the `overlays` bridge channel / `set_overlay` op** — the third region rides the existing
+  op, the existing channel and the existing `{v: 1, ops: []}` envelope. No new op, no version bump, no
+  second channel.
+- `[existing]` **the page's overlay primitive** — `validateRegion` → `renderPlan` → the ctx region loop.
+  Accepts the new kind with no edit (proved by reading `:239-303`, `:452-470`, `:622-632` and by a node
+  case).
+- `[new]` **none.** P32 adds no external service, no dependency, no socket, no file format.
+
+### Frozen Interfaces
+
+Every entry is `[existing]` and **unmodified by this phase**, or (the mirror) documented as the one
+deliberate value change. Task Manager gives workers these contracts verbatim, never the implementation.
+
+- `services/session_service.py` — verbatim: `def session_bands(bars, timeframe: str) -> List[Dict]:`
+  (**signature frozen**; the returned `pre` and `post` entries are frozen byte-for-byte — windows, clipping,
+  order — and the *set* of kinds is not frozen, see below) ·
+  `def session_bands_for_range(t_min: int, t_max: int, timeframe: str) -> List[Dict]:` (**body frozen** —
+  it keeps delegating to `session_bands` through the two fake bars) · the `_et_date` / `_et_midnight` /
+  `_ts_at_et` helpers (ET wall clock through `ZoneInfo`, never a fixed offset). Owner:
+  `services/session_service.py`.
+- `services/time_collapse_service.py` — verbatim: `def is_daily_or_coarser(timeframe: str | None) -> bool:`
+  (the one daily-and-coarser predicate, `S-P8-4`/R95). Owner: `services/time_collapse_service.py`.
+- `services/chart_model.py` — verbatim: `def plotted_index_rows(bars: Sequence, timeframe: str | None,
+  ext_hours: bool) -> list:` (every index with Ext Hours ON; the RTH display filter only when OFF; never
+  mutates `Bar.ts`). Owner: `services/chart_model.py`.
+- `ui/lwc_view.py` — verbatim: `def drawing_axis(plotted: Sequence, timeframe: str | None, ext_hours: bool,
+  symbol=None) -> tuple[list, list, object]:` · `def fractional_index_from_display(x, xs: Sequence,
+  indices: Sequence) -> float:` · `def _drawing_frac(xs: Sequence, indices: Sequence, ts, cmap=None) ->
+  float:` · `def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None, ext_hours: bool,
+  symbol=None) -> list:` (**signature and body frozen** — every gate inside it is preserved: `ext_hours`,
+  `is_daily_or_coarser`, `_is_futures_symbol`, the plotted-bar-in-window test, `0 <= from < to <= n-1`) ·
+  `def overlay_op(name: str, regions: Sequence) -> dict:` · `def clear_overlay_op(name: str) -> dict:` ·
+  `SESSION_ALPHA = 0.10` · `SESSION_Z = -10` · `SESSION_POST_COLOR = SESSION_COLORS["post"]` ·
+  `def _is_futures_symbol(symbol) -> bool:` (**behaviour** frozen; its docstring is edited). Owner:
+  `ui/lwc_view.py`.
+- `chart_assets/lwc/overlays.js` — verbatim: `OVERLAY_NAMES = ["session", "rth_gaps", "vix_sd", "ict"]` ·
+  `REGION_SHAPES = ["band", "hline", "segment", "point", "region"]` (contains `"region"`) ·
+  `function validateRegion(region)` (a region needs a non-empty `kind`, finite `from`/`to` with
+  `to >= from`, finite `z`, non-empty `color`, numeric `alpha` **when present** — no kind whitelist) ·
+  `function renderPlan()` (clones each row, carries `alpha`) · the ctx region loop (`fillStyle =
+  region.color`, `applyAlpha(context, region.alpha)`). Owner: `chart_assets/lwc/overlays.js`.
+- `services/market_calendar.py` — verbatim: `def session_windows(...)` (the `04:00–20:00` ETH and
+  `09:30–16:00` RTH boundary pairs per ET trading day; **frozen — not widened**). Owner:
+  `services/market_calendar.py`.
+
+**Not frozen (changed this phase; no worker may assume the old contract):** `SESSION_COLORS`' key set (gains
+`"overnight"`); `session_bands`' **emitted kind set** and the loop's `start_date − 1 day`; the module and
+function docstrings that name two kinds (`services/session_service.py`'s head and `session_bands`' "Returns"
+block; `ui/lwc_view.py`'s overlay bullet, its reference-constants comment, `session_regions`' docstring and
+`_is_futures_symbol`'s docstring); the `overlays.js` `SESSION_COLORS` mirror and its one-line comment; the
+four existing suites' band enumerations (declared item by item in the plan); the two new suites; and
+`docs/architecture.md` § P32 / `docs/plan.md` § P32 / this map's P32 note.
+
+### Non-Functional Approach
+
+- **Display-only, and proved so (`AC-D110.5`, ledger #1).** `session_bands` reads `bars` and returns dicts;
+  `session_regions` reads `bars`/`plotted` and returns dicts. Their inputs are unchanged by rendering and
+  the plotted index set stays `range(len(bars))` with Ext Hours ON (`session_bands` never touches
+  `plotted_index_rows`; nothing in the band path imports a store, a client or a pacing manager — the
+  renderer's `FORBIDDEN` boundary test already asserts that). A spy host passed into the render path records
+  zero client/pacing/DB calls; the fence's file scope proves no load-path module moved.
+- **Boundary exactness, not tolerance (`AC-D110.2`).** Both sides of every shared edge are the **same
+  timestamp mapped by the same function**, so `post.to == overnight.from` and `overnight.to == next
+  pre.from` are bit-identical — the assertion is equality, with the requirement's `0.01` only as a floor for
+  readers. Overlap is defined as a **positive-length** intersection, so two regions touching at one
+  fractional index are not an overlap and cannot double the alpha.
+- **The collapsed feed break is inside the span, not a hole (`AC-D110.3(d)/(e)`, R201).** Measured on the
+  live cache (526 bars, `2026-12-08 00:00` → `2026-12-09 21:45`, Ext Hours ON): `20:00 → 239.077`,
+  `21:00 → 240.0`, `00:00 → 276.0`, `04:00 → 324.0`, and the existing post band already ends at
+  `239.077`. So the overnight band is `84.923` index units wide and begins exactly where post ends; the
+  `19:55→21:00` break contributes the leading `0.923` units and hides nothing (no bar exists there). A
+  naive "band width zero because the raw window spans a collapsed gap" implementation cannot arise here —
+  the window's two ends are distinct instants whose display-x differ by at least the collapsed pitch — and
+  the wave asserts the measured start/end rather than trusting the argument.
+- **Degenerate loads are asserted as "nothing", not extrapolated (`FI-P32-1`).** A window clipped to zero
+  length emits nothing (the frozen `e > s` clip plus `from < to`): a load whose last bar is exactly `20:00`
+  gets no grey band, exactly as a load whose last bar is exactly `16:00` gets no blue band today. The
+  wave asserts that shape as *no band and no negative/creeping `from`*, and the per-bar coverage count is
+  asserted on loads that extend past the window's start (the realistic case, and Journey 92's own fixture).
+- **One region per day, so cost is a function of the load (`R202`).** At most one extra band per ET day at
+  the service level and at most one extra region per *covered* stretch at the renderer level (weekend and
+  holiday windows are dropped by the coverage gate), all crossing in one `set_overlay` op that the bridge
+  already carries. No per-frame work, no timer, no new op.
+- **Views agree by construction (`AC-D110.7`).** `session_regions` is a pure function of
+  `(bars, plotted, timeframe, ext_hours, symbol)` and carries no view state; a pop-out on the same symbol
+  and timeframe builds the same bars through the shared session, so its region list is equal — asserted,
+  not assumed, and asserted to be a call-site fact (no view-specific argument).
+- **DST is wall clock, never arithmetic (`AC-D110.8`, `AC-D1.4`).** Both ends come from
+  `_ts_at_et(date, hour)` through `ZoneInfo`, so a spring-forward night is one band covering 7 real hours
+  and an autumn night 9; nothing is split at midnight or dropped, and a `UTC` view sees `01:00`/`09:00` UTC
+  in winter and `00:00`/`08:00` UTC in summer.
+- **Offscreen only, with one named live gate (G8).** Every criterion runs on fixtures. Whether the grey
+  reads as a distinct band on the owner's display at `0.10` is **G8** — owner-run, never claimed by a case,
+  a wave exit or this record.
+
+### Architecture Risks
+
+| Risk | Severity | Likelihood | Mitigation |
+|---|---|---|---|
+| AR-P32-1 — the grey at `0.10` is invisible on the dark theme, or reads as a smudge that dims the candles (R200) | M | M | `AC-D110.1`'s composite floor (≥ 12 total channel units against `#141822`, the pre composite and the post composite) plus G8; the tone is A259 and can change without re-scoping a criterion |
+| AR-P32-2 — a naive band starts on the `19:55` post bar (or on `20:00` when no bar exists there) and shades post-market grey (R201) | M | M | the window is keyed on ET instants, not on bar positions; `AC-D110.2`'s boundary equality and `AC-D110.1`'s per-bar count; the break fixture is explicit |
+| AR-P32-3 — a two-region-per-day implementation leaves a midnight seam, overlaps, or doubles the alpha (R202) | M | L | one midnight-crossing region (S-P32-1); equality-based boundary assertions; overlap defined as positive-length |
+| AR-P32-4 — the existing two-kind tests are "fixed" by widening them until anything passes, hiding a real pre/post regression (R203) | H | M | the pre/post **golden literal** in the new suite, the requirement that no pre/post expectation is deleted or loosened, and the fence pinning the kind set plus `#f59e0b`/`#60a5fa`/`0.10`/`-10` |
+| AR-P32-5 — adding the band tempts a change to `session_windows`/the collapse so that "overnight is trading time", moving every bar, drawing, alarm label and gap overlay (R204) | H | M | stated Non-Goal + A260; `market_calendar` is outside the phase's file scope, so the fence's diff check reds it; `AC-D110.5`'s spy |
+| AR-P32-6 — the third band is added in the renderer but the futures suppression is lost, or the service is made symbol-aware in a way that shades futures (R205) | M | M | `session_regions`' body is frozen and its futures branch precedes the band loop; the futures case is asserted for all three kinds in both modes; ledger #7 pinned |
+| AR-P32-7 — the first loaded ET day's `00:00–04:00` tail is never shaded because the loop starts at the first bar's ET date (R206) | M | M | the loop starts one day earlier (S-P32-1); `AC-D110.3`'s first-bar-`00:00` case asserts `from == 0` and `to == 04:00` |
+| AR-P32-8 — an edge-of-load window that clips to zero length is read as a coverage failure and "fixed" by extrapolating a band off the axis | L | M | `FI-P32-1` records the tension and the adopted reading; the case asserts *no band, no extrapolation*; the `0 <= from < to <= n-1` guard is frozen |
+| AR-P32-9 — the unused JS mirror is edited and mistaken for a page rendering change (or is left stale) | L | M | the mirror's parity is asserted against Python's table, the fence allows exactly that one shipped asset and reds any other, and the "no page code needed" argument is written down where a worker reads it |
+
+### Architecture Decisions (relationship-labelled)
+
+| # | Decision | Relationship |
+|---|---|---|
+| S-P32-1 | **The third kind is computed in the band service, as one midnight-crossing window per ET day, and the day loop starts one day early.** `session_bands` appends `{"kind": "overnight", "start_ts": _ts_at_et(D, 20), "end_ts": _ts_at_et(D+1, 4)}` clipped to `[t_min, t_max]` when the clipped length is positive, inside the existing `start_date`…`end_date` loop **extended to `start_date − 1`**; the sort by `start_ts` is unchanged. Rationale: the service is the one place session time is computed for display (`session_regions` only maps and gates), so a second authority is not needed; `[20:00, 04:00)` as one window is what makes the band abut post at `20:00` and the next pre at `04:00` on the same instant with no seam; the day-early iteration is the minimum change that shades the first loaded day's tail, and it provably cannot alter pre/post output because the previous day's windows all end by `20:00`, before `t_min`. Alternative: two same-day windows (`[20:00,24:00)` + `[00:00,04:00)`) — allowed by the requirements, rejected for the midnight seam/double-alpha risk and double the ops (R202); computing the band in `market_calendar` or widening `session_windows` — rejected, that is trading time and moves bars and every anchored overlay (Q123/DG141); a per-bar classification in the renderer — rejected, it would put a second session rule beside the service's. | `[new in P32]` — implements D110.1–D110.3, `AC-D110.1`–`.4`, Journeys 92 and 93, A258, A261, R201, R206. Proves `[extends P21/Q-83]`'s coverage gate is the right place to drop uncovered windows. |
+| S-P32-2 | **The renderer's share is one colour key; its gates and body are not touched.** `SESSION_COLORS["overnight"] = "#a1a1aa"`; `SESSION_ALPHA`, `SESSION_Z`, `SESSION_POST_COLOR` and `session_regions`' body (the `ext_hours`/daily/futures/covered/on-axis gates, `drawing_axis`, `_drawing_frac`) stay as shipped. Rationale: `session_regions` is already kind-agnostic — it maps whatever kind the service returns and looks the colour up in the table — so the smallest correct change is the table entry; keeping the gates untouched is what makes the ledger's rows #4–#8 true by non-modification rather than by re-testing an edited predicate. Alternative: a kind-specific branch in `session_regions` (rejected — a branch with nothing in it to decide, and it invites a per-kind divergence); a new overlay name (rejected — the `session` overlay is the band set, and `OVERLAY_NAMES` is frozen). | `[new in P32]` — implements D110.1/D110.2's constants half, `AC-D110.1`, `AC-D110.6`, ledger #9; preserves ledger #4–#8 by leaving the code alone. |
+| S-P32-3 | **No page code changes; the unused JS mirror is kept true and the acceptance is proved in the node suite.** `overlays.js::SESSION_COLORS` gains the same key (its comment updated); `chart.js`, `primitives.js`, `envelope.js`, `chart.html` and the vendored bundle are untouched; a new `envelope.test.js` case validates a `set_overlay` op carrying an `overnight` region, and a Python case asserts the JS table equals the Python table. Rationale: the page draws `region.color` at `region.alpha` and validates only that `kind` is a non-empty string, so a page change would be dead code; leaving the mirror stale would be a second copy of the session table that lies the moment a reader opens it (D104's exact defect shape). Alternative: no JS edit at all (rejected — the mirror then contradicts Python's, and the requirement's "the record and the renderer describe the same four sessions" would not hold for the shipped asset); deleting the JS copy (rejected — a shipped-asset change with no requirement behind it). | `[new in P32]` — implements D110.1's "grey means grey" on the shipped asset, `AC-D110.1`, `AC-D110.6`; proves `[revises nothing]` in the page. |
+| S-P32-4 | **The pre/post contract is pinned by a golden literal, and every existing kind-enumeration is updated item by item — never widened.** The new suite carries the exact pre/post band list (ET instants) the pre-change service produced for a fixed fixture and asserts the live list's `pre`/`post` entries equal it; the four existing suites' enumerations are updated to the three-kind contract, and the one case that asserted "no region spans two ET dates" gains an explicit overnight exemption **bounded by the overnight window itself** rather than dropping the rule for all kinds. Rationale: `AC-D110.6`'s failure mode (R203) is a test that is loosened until it passes; a literal golden cannot be satisfied by a widening, and keeping the single-day rule for pre/post preserves what the original case was actually protecting. Alternative: regenerate expectations from the changed service (rejected — a tautology); delete the cross-day case (rejected — it is the guard against a band reaching into a neighbour's candles). | `[new in P32]` — implements `AC-D110.6`, A263, R203; preserves ledger #2, #3, #9. |
+| S-P32-5 | **The record fence pins the constants, the three-kind contract and the record's own text, and its diff-scope check is time-scoped.** `tests/test_p32_fence.py` asserts the amended D1 table's four rows, `AC-D1.1`/`AC-D1.2`/`AC-D1.5` and `AC-D110.1`–`.9`, A258–A264 and R200–R207 present; the marker sentence and the `Current Tech Stack` block byte-identical to `git show <meta.baseline_commit>:docs/requirements/requirements.md`; `AC-D1.3`/`AC-D1.4` bodies unchanged against the same baseline; the three-kind contract, `#f59e0b`/`#60a5fa`/`#a1a1aa`, `0.10`, `-10` and the Python↔JS mirror equality read off the live modules. The fixed-baseline hunk check (changed lines confined to D1's block and the appended P32 section) uses `phase_is_closed` and skips once the phase's review log ends `Status: REVIEW_COMPLETE` (Q-98, the P31 precedent), while every presence/constant pin stays permanent. Rationale: `AC-D110.9` asks for both halves — a record that is right now and a delta that stays inside its declared scope; a permanent fixed-baseline diff would redden every later phase (Q-98), so only the delta half is time-scoped. Alternative: a pinned `PROTECTED_SPAN_SHA256` (rejected — P30 needed three re-pins when authorised deltas landed; comparing against the baseline commit says what `AC-D110.9` says without a literal to re-pin); no diff check at all (rejected — the requirement names it). | `[new in P32]` — implements `AC-D110.9`, `AC-D110.6`, D110.5; `[extends Q-98: the phase-closed predicate the P31 fence and the batch gate already use]`. |

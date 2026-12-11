@@ -40,6 +40,8 @@ from data.bar_cache import BarCache
 from data.models import Bar
 from services.market_calendar import is_trading_day, trading_days
 
+from d1_span import elide_d1
+
 EASTERN = ZoneInfo("America/New_York")
 
 TF5 = "5 mins"
@@ -85,8 +87,20 @@ CLAIM_PHRASES = (
 # lands after \n### D53, outside this pin. Again only this literal (now
 # 4de9f5642c…) and this comment changed: boundaries, the span-extraction
 # expressions and the exact-equality comparison below are byte-identical.
+#
+# Re-pinned 2026-12-11 for the owner-authorised 2026-12-10 overnight-band
+# decision (D110 / Phase P32), which amends D1's session table in place. The
+# protected span is now hashed from the marker sentence through the end of D52
+# with the `### D1 …` block elided by the one shared boundary rule,
+# `tests/d1_span.py::elide_d1`. That puts the authorised D1 wording outside the
+# pin while every line outside D1 stays pinned; when no D1 block exists the
+# elision is a no-op, so a deleted D1 block changes the digest and the gate
+# cannot pass vacuously. The earlier 2026-11-20 re-pin (4de9f5642c…) and its
+# preamble sentence / byte-identical disclosures stay as history; the
+# boundaries, the elision call and the exact-equality comparison below are
+# byte-identical in intent.
 PROTECTED_SPAN_SHA256 = (
-    "4de9f5642c8eb4ce497478380635f1f6e165d5216690d85c1974ea7a0b845ede"
+    "6d53894efab3d4d55430782746325e4ce72fb2a5b209a2cf741134b3b524e7b7"
 )
 
 
@@ -447,12 +461,15 @@ def test_t33_history_markers_intact():
     assert "AC-D54.4" in text
     assert "A148" in text
     assert "R108" in text
-    # No protected wording touched: the marker-through-D52 span still matches
-    # the P16-narrowed snapshot.
-    head, sep, _tail = text.partition("\n### D53 ")
+    # No protected wording touched, apart from the owner-authorised
+    # 2026-12-10 D110 amendment inside the `### D1 …` block: the
+    # marker-through-D52 span still matches the P16-narrowed snapshot once that
+    # block is elided by the one shared boundary rule.
+    elided = elide_d1(text)
+    head, sep, _tail = elided.partition("\n### D53 ")
     assert sep
-    start = text.index("This is an existing repository.")
-    span = text[start : text.index("\n### D53 ")]
+    start = elided.index("This is an existing repository.")
+    span = elided[start : elided.index("\n### D53 ")]
     assert (
         hashlib.sha256(span.encode()).hexdigest() == PROTECTED_SPAN_SHA256
     ), "protected requirements history span changed"

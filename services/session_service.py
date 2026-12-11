@@ -1,7 +1,8 @@
 """Pure service for RTH/ETH session band computation.
 
-Computes pre-market 04:00-09:30 ET and post-market 16:00-20:00 ET intervals
-intersected with the loaded data range. DST-aware via ZoneInfo.
+Computes pre-market 04:00-09:30 ET, post-market 16:00-20:00 ET and overnight
+20:00-04:00 ET (next day) intervals intersected with the loaded data range.
+DST-aware via ZoneInfo.
 """
 
 from __future__ import annotations
@@ -44,9 +45,10 @@ def session_bands(bars, timeframe: str) -> List[Dict]:
         timeframe: timeframe string (e.g. "5 mins", "1 day")
 
     Returns:
-        list of dicts {kind: "pre"|"post", start_ts: int, end_ts: int}
-        where pre is 04:00-09:30 ET and post is 16:00-20:00 ET, clipped to
-        [t_min, t_max] of the bars.
+        list of dicts {kind: "pre"|"post"|"overnight", start_ts: int,
+        end_ts: int} where pre is 04:00-09:30 ET, post is 16:00-20:00 ET and
+        overnight is [20:00 ET on D, 04:00 ET on D+1) (attributed to the ET
+        date it starts), each clipped to [t_min, t_max] of the bars.
 
         Returns [] for daily-and-coarser timeframes (S-P8-4) or bars empty.
     """
@@ -85,12 +87,17 @@ def session_bands(bars, timeframe: str) -> List[Dict]:
     end_date = _et_date(t_max).date()
 
     bands: List[Dict] = []
-    cur = start_date
+    # Start one ET day early so the first loaded day's [00:00, 04:00)
+    # overnight tail is emitted. The previous day's pre/post windows all end
+    # by 20:00, before t_min, so they clip to zero length and are dropped.
+    cur = start_date - timedelta(days=1)
     while cur <= end_date:
         pre_start = _ts_at_et(cur, 4, 0)
         pre_end = _ts_at_et(cur, 9, 30)
         post_start = _ts_at_et(cur, 16, 0)
         post_end = _ts_at_et(cur, 20, 0)
+        overnight_start = _ts_at_et(cur, 20, 0)
+        overnight_end = _ts_at_et(cur + timedelta(days=1), 4, 0)
 
         # Pre band intersect [t_min, t_max]
         s = max(pre_start, t_min)
@@ -104,6 +111,12 @@ def session_bands(bars, timeframe: str) -> List[Dict]:
         e = min(post_end, t_max)
         if e > s:
             bands.append({"kind": "post", "start_ts": s, "end_ts": e})
+        # Overnight band [20:00 D, 04:00 D+1) intersect [t_min, t_max]; the
+        # D+1 endpoint comes from the date through _ts_at_et (never seconds).
+        s = max(overnight_start, t_min)
+        e = min(overnight_end, t_max)
+        if e > s:
+            bands.append({"kind": "overnight", "start_ts": s, "end_ts": e})
 
         cur += timedelta(days=1)
 

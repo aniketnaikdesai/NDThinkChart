@@ -123,10 +123,11 @@ def test_p12_t5_t52_bands_collapse_parity():
     bars = [_bar("P12T5BANDS", TIMEFRAME, ts, 100.0 + i)
             for i, ts in enumerate(span_ts)]
 
-    # Bands apply (non-empty, both session kinds present).
+    # Bands apply (non-empty, all three session kinds present; the weekend
+    # overnight windows emit at the service but have no plotted bar).
     bands = session_bands(bars, TIMEFRAME)
     assert bands, f"{TIMEFRAME}: expected session bands, got none"
-    assert {b["kind"] for b in bands} == {"pre", "post"}
+    assert {b["kind"] for b in bands} == {"pre", "post", "overnight"}
     # Daily-and-coarser stays band-free under the same span.
     assert session_bands(bars, "1 day") == []
 
@@ -140,7 +141,9 @@ def test_p12_t5_t52_bands_collapse_parity():
     assert len(cmap_eth.x_values) == len(bars)
 
     # session_regions parity with 15 mins over the same span: identical
-    # kind sequence, non-empty under extended hours, empty without.
+    # kind sequence, non-empty under extended hours, empty without. The
+    # weekend overnight windows hold no plotted bar, so Q-83 drops them and
+    # neither timeframe renders an overnight region.
     bars_15 = [_bar("P12T5BANDS15", "15 mins", ts, 100.0 + i)
                for i, ts in enumerate(span_ts)]
     regions_30 = session_regions(bars, bars, TIMEFRAME, True)
@@ -148,4 +151,6 @@ def test_p12_t5_t52_bands_collapse_parity():
     assert regions_30, "30 mins: expected session regions under ETH"
     assert regions_15, "15 mins: expected session regions under ETH"
     assert [r["kind"] for r in regions_30] == [r["kind"] for r in regions_15]
+    assert "overnight" not in [r["kind"] for r in regions_30]
+    assert "overnight" not in [r["kind"] for r in regions_15]
     assert session_regions(bars, bars, TIMEFRAME, False) == []

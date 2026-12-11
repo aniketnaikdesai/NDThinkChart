@@ -189,3 +189,8 @@
 - **Gap/opportunity:** D95 adds a single-instance guard because two processes sharing the user-space database can duplicate pop-out rows and contend on the write lock. That guard also removes a capability nobody asked about: running a second window (e.g. charts on one monitor, the option ladder on another) against the same TWS session.
 - **Why not in the original ask:** the owner never asked for a second instance; the finding was about corruption risk, and a guard is the minimal correct answer. A supported multi-instance mode is a different product decision with its own data-partitioning work (separate DBs, or a single writer with a reader mode).
 - **Suggested priority:** low (only if the owner actually wants two windows; the guard is removable in one line if a supported design ever exists)
+
+## FS28 — A small session key (pre / post / overnight) beside the chart
+- **Gap/opportunity:** D1 now paints three shaded bands and the owner reads them by colour memory: amber = pre, blue = post, grey = overnight, unshaded = RTH. A one-line key in the chart's existing top-left strip (the volume-visibility control already lives there) removes the guesswork, costs no data path, and would have made this phase's own verification immediate.
+- **Why not in the original ask:** the owner asked for the third band, not for a legend; D1 has never had one, so the two existing bands are learned by colour too. Adding UI the owner did not request would also widen this single-issue phase.
+- **Suggested priority:** low (cheap and purely additive; needs its own small design decision — text key vs. coloured chips, and whether it hides with the chart's other chrome)

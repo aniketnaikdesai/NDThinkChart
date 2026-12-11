@@ -75,7 +75,12 @@ def test_p8_t04_t11_bands_collapse_regions_absent_for_new_timeframes():
     assert not is_daily_or_coarser("5 mins")
     monday_bands = session_bands_for_range(
         _et_ts(2026, 10, 26, 0), _et_ts(2026, 10, 26, 23, 59), "1 hour")
-    assert len(monday_bands) == 2  # pre + post session bands survive
+    # One 00:00-23:59 ET day: the morning tail of the previous night's
+    # overnight band, pre, post, and the evening head of the next night's.
+    assert len(monday_bands) == 4
+    assert [b["kind"] for b in
+            sorted(monday_bands, key=lambda b: b["start_ts"])] == [
+                "overnight", "pre", "post", "overnight"]
     fri = _et_ts(2026, 10, 23, 15)
     mon = _et_ts(2026, 10, 26, 9, 30)
     weekend_map = build_collapse_map(_bars(fri, mon), "1 hour", False)

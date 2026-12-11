@@ -868,3 +868,35 @@ Build: Status: READY_FOR_REVIEW; review: REVIEW_COMPLETE; findings logged: 0.
 - 8e5516f P28 rework: anchor the seam-shape gate at the phase tip so it always runs (ESC-137)
 - b7914c3 P28 rework: AST usage scan for the dead replay, readiness guard on RT errors, seam completion + shape gate (ESC-133/134/135/136)
 - e7ac594 P29: plan approved (persisted writes atomic, alarm crossing rule, outage gate, page-ready ordering)
+## P32 — 2026-12-11
+
+Build: Status: READY_FOR_REVIEW; review: REVIEW_COMPLETE; findings logged: 0.
+
+### Done
+- P32-T1 — session_bands emits the overnight band [20:00 D, 04:00 D+1) clipped per ET day (loop starts start_date-1), with the three-day service case updated and the new P32 service suite (s1-s6) green.
+- P32-T2 — Added the grey overnight key to the Python and JS session tables, named the three kinds at the four prose sites, added the node overnight-region case, updated the four declared cases and appended the r8 mirror plus r9 enumeration/body pins (narrowing the new suite's pre/post filter to ˋ!= "overnight"ˋ so no two-kind literal remains).
+- P32-T3 — P32-02b: appended the renderer evidence r1-r7 to tests/test_p32_overnight_band.py (grey composite and per-bar coverage, touching boundaries, clipped edges, every emission gate, no data path, view/timeframe equality, UTC DST mapping); all 19 cases in the file pass.
+- P32-T4 — P32 fence updated with the gate-file allowlist entry and a graph-superset guard; test_p22_t5_ac1_history_intact re-expressed as D41-D60 byte-identity + D1-span removal attribution + D1 pins, with synthetic git-fixture cases proving both greens and reds.
+- P32-T5 — ESC-157: dropped the unused heading_blocks import from tests/test_p32_d1_span.py; ESC-156: corrected tests/d1_span.py's docstring so it no longer claims a whole-block D1 deletion is caught by the digest gate (heading deletion reddens it; a whole-block deletion is caught by the working-tree D1 presence pin); full task suite green.
+
+### Recent commits (unscoped)
+- 5155a8f docs: record the autoscale-provider gotcha (null excludes a series; the option must hold a function)
+- 587d4fb Q-98: phase delta fences are time-scoped — they guard the phase while it is open, not HEAD forever
+- 658a475 Q-97: the price provider forwards to the library's own autoscale when unpinned (a null return excluded the series)
+- d1ce6b6 Q-96 (D5): a tz apply is display state — no viewport write on replay or live flip
+- a90e74a Q-95 (D3): pointer capture keeps a magnifier drag alive when the release leaves the window
+- 598c9fd Q-94 (D4): an explicit zoom cancels a live magnifier selection at the mutators
+- 52e08a2 Q-93: a new symbol is the explicit symbol_change intent, not the absence of a same_symbol directive (fixes S-P21-5 away-landing)
+- 5ab2ae2 Q-91 (D2): per-op and per-stage isolation in the interaction channel loop (206 node tests)
+- bffebc7 Q-90: adversarial page audit — per-op envelope isolation, pin validation, mid-drag cancels (203 node tests)
+- b2e0385 Q-89: never assign a non-function autoscale provider — one callable provider driven by pin state (fixes repeated TypeError)
+- 4c5feac Q-88: magnifier zooms both axes from a rectangle, Reset clears the pin, Esc cancels the drag only
+- 2793766 Q-87: implement the magnifier — ZOOMING suppresses native pan/zoom and drag selects a span to zoom into
+- 9974473 Q-86: control cluster clickable at real DOM order, instrumented presses, price axis re-arms on symbol change
+- 777b4f8 docs: record the two pipeline-tooling fixes (precheck phase-delta, timeline liveness)
+- 9b2f5dd Q-85: the node gate loads every chart_assets/lwc suite (4 -> 9), 178 tests green
+- 181f810 ESC-154: document the tick-driven forming candle and scope the per-symbol feed claim
+- 96c4a16 P31 close-out: changelog, review log, ten escalations addressed
+- 8729985 P31 rework: fence allowlist widened to the real delta, phase-agnostic gate probes, replay_sig rename (ESC-146..152)
+- 4c417b6 P31 build: tick-driven forming candle — retained closing bucket, supersede republish, tick-line lease, one log rule (D105-D109)
+- 563532f P31: plan approved after four validation rounds (tick-driven forming candle)

@@ -91,13 +91,15 @@ by parallel logic:
   only and composes the D11 inner-right labels itself. Zone /
   horizontal-line settings stay the same Qt dialogs (no HTML dialog).
 * **overlays** (P6-10 / Phase 8, D47.5) — ``set_overlay`` publishes the
-  session bands, the RTH-gap staircase, the VIX sigma lines and the ICT
+  session bands (``pre``, ``post`` and the midnight-crossing ``overnight``),
+  the RTH-gap staircase, the VIX sigma lines and the ICT
   concepts on its own envelope (``overlayOpsEmitted``). Every value comes from
   the **unchanged** services the default engine calls (``session_bands``,
   ``calculate_rth_gaps``, ``calculate_vix_standard_deviation``,
   ``calculate_ict_concepts``) and every position from the same display-x
   authority, so identical inputs render identical visuals on both engines.
-  The reference constants — the session orange/blue at 10 % alpha and z -10,
+  The reference constants — the session orange pre / blue post / grey
+  overnight at 10 % alpha and z -10,
   the gap green/red brushes at 0.55/0.32 with their dotted filled border, the
   VIX right-edge sigma labels and the ICT per-concept alphas/z/widths — are
   asserted against those modules by the parity suite, not restated here. JS
@@ -298,7 +300,8 @@ def _is_futures_symbol(symbol) -> bool:
     """True when the symbol names a futures root (S-P20-5 visual scoping).
 
     Futures roots render the full near-24 h session as-is: no RTH filtering,
-    no D21.4 collapse folding, no D1 pre/post bands — in either toggle mode.
+    no D21.4 collapse folding, no D1 pre/post/overnight bands — in either
+    toggle mode.
 
     Accepts a plain bool (already-resolved futures-ness, passed straight
     through) or a symbol string (resolved against the renderer-local root
@@ -1210,6 +1213,10 @@ def drag_drawing_item(kind: str, item: dict, point_index: int,
 # both engines, and JS receives fractional indices and prices only — it
 # composes glyphs and labels itself.
 #
+# The session table below carries the three band kinds — ``pre`` orange,
+# ``post`` blue and the midnight-crossing ``overnight`` grey — all at the
+# shared 10 % alpha and z -10.
+#
 # The reference constants below are the shipped renderers' own values
 # (``ui/overlays/{session,gap,vix,ict}_overlay.py``); the parity suite asserts
 # equality against those modules rather than trusting this comment.
@@ -1220,8 +1227,9 @@ OVERLAY_CHANNEL = "overlays"
 #: The overlay names this driver publishes.
 OVERLAY_NAMES = ("session", "rth_gaps", "vix_sd", "ict")
 
-#: ``SessionOverlay``: orange pre-market, blue post-market, 10 % alpha, z -10.
-SESSION_COLORS = {"pre": "#f59e0b", "post": "#60a5fa"}
+#: ``SessionOverlay``: orange pre-market, blue post-market, grey overnight,
+#: 10 % alpha, z -10.
+SESSION_COLORS = {"pre": "#f59e0b", "post": "#60a5fa", "overnight": "#a1a1aa"}
 SESSION_POST_COLOR = SESSION_COLORS["post"]
 SESSION_ALPHA = 0.10
 SESSION_Z = -10
@@ -1282,7 +1290,7 @@ def clear_overlay_op(name: str) -> dict:
 
 def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None,
                     ext_hours: bool, symbol=None) -> list:
-    """Session pre/post bands as engine regions (fractional indices).
+    """Session pre/post/overnight bands as engine regions (fractional indices).
 
     Mirrors ``ChartPanel._render_sessions``: nothing without extended hours,
     nothing for daily-and-coarser timeframes (S-P8-4), nothing for an empty
@@ -1292,7 +1300,7 @@ def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None,
     session actually shown and never covers a collapsed gap.
 
     Q-83: only a band that actually shades bars is emitted. ``session_bands``
-    clips its pre/post windows to the load's global ``[t_min, t_max]``, so an
+    clips its pre/post/overnight windows to the load's global ``[t_min, t_max]``, so an
     RTH-only load still yields a window for every calendar day although no bar
     sits in any of them — and there is no extended session to shade. A band is
     kept only when at least one **plotted** bar's ``ts`` lies inside its

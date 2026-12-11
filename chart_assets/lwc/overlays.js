@@ -52,8 +52,9 @@
   var REGION_SHAPES = ["band", "hline", "segment", "point", "region"];
   var LINE_STYLES = ["solid", "dashed", "dotted"];
 
-  /* SessionOverlay: orange pre-market, blue post-market, 10 % alpha, z -10. */
-  var SESSION_COLORS = { pre: "#f59e0b", post: "#60a5fa" };
+  /* SessionOverlay: orange pre-market, blue post-market, grey overnight (the
+   * regular session stays unpainted), 10 % alpha, z -10. */
+  var SESSION_COLORS = { pre: "#f59e0b", post: "#60a5fa", overnight: "#a1a1aa" };
   var SESSION_ALPHA = 0.10;
   var SESSION_Z = -10;
 

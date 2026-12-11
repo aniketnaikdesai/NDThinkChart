@@ -4,10 +4,12 @@ Joint-behaviour gate over P22-T1..T4. Edits no production file.
 
 - P22-T5-AC1 (AC-D64.3, integration): D41-D60 sections with reversals, the
   Existing Repository marker sentence and the Current Tech Stack are
-  unchanged, and no pre-P22 wording is touched. This is the narrowed (never
-  weakened) form of the P20/P21 byte-identity guards: section presence plus
-  a purely-additive requirements diff, so the next phase's analyst additions
-  do not trip the pin.
+  present; the D41-D60 span is byte-identical to HEAD; and every removed old
+  line of the requirements diff maps into HEAD's ``### D1`` block, whose
+  working-tree copy still carries its four session rows, three colours and
+  ``AC-D1.1``-``AC-D1.4``. P32's owner-authorised in-place D1 amendment is
+  admitted without loosening the guard: a D41-D60 reword, an out-of-D1
+  removal, or a blanket D1 deletion still fails (AC-D64.3-D1AMEND).
 - P22-T5-AC2 (AC-D64.2, shared-seam record): DG114 names the CONFIRMED shared
   seam - one live tz apply path closing both D62 and D64 - with axisProbe
   evidence; DG115/DG116 are closed with the dispositions recorded below.
@@ -34,6 +36,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+from d1_span import d1_block as _d1_block
+from d1_span import removed_old_lines as _removed_lines
 
 REPO = Path(__file__).resolve().parent.parent
 REQ = REPO / "docs" / "requirements" / "requirements.md"
@@ -144,11 +149,132 @@ def _scope_breaches(
     return _breaches_from_names(proc.stdout.splitlines(), allowlist)
 
 
-# -- P22-T5-AC1: history intact (AC-D64.3, narrowed, never weakened) --------
+# -- P22-T5-AC1: history intact (AC-D64.3 / AC-D64.3-D1AMEND) --------------
+
+#: The D1 session table's four rows, three colours and criteria. The gate pins
+#: them in the working tree so deleting the whole block cannot pass vacuously.
+D1_SESSION_NAMES = ("Pre", "RTH", "Post", "Overnight")
+D1_COLOURS = ("#f59e0b", "#60a5fa", "#a1a1aa")
+D1_CRITERIA = ("AC-D1.1", "AC-D1.2", "AC-D1.3", "AC-D1.4")
+
+#: The pre-P22 history span: the ``### D41`` heading up to ``## Phase P22``.
+D41_START = r"^### D41\b"
+P22_START = r"^## Phase P22\b"
+
+
+def _span_between(text: str, start_pattern: str, end_pattern: str) -> str | None:
+    """The text from the first ``start_pattern`` heading up to the next ``end_pattern``."""
+    lines = text.splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if re.match(start_pattern, line)),
+        None,
+    )
+    if start is None:
+        return None
+    end = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if i > start and re.match(end_pattern, line)
+        ),
+        None,
+    )
+    if end is None:
+        return None
+    return "\n".join(lines[start:end])
+
+
+
+
+
+
+def _p22_history_breaches(
+    head_text: str,
+    worktree_text: str,
+    removed: list[tuple[int, str]],
+) -> list[str]:
+    """The AC-D64.3-D1AMEND assertion set, returned as named breaches.
+
+    P32's owner-authorised amendment changes D1 in place, so "requirements.md
+    is append-only forever" is no longer the property under test. The original
+    intent — no pre-P22 wording touched — is kept three ways:
+
+    * the D41-D60 span is byte-identical between HEAD and the working tree;
+    * every removed old line of the diff maps into HEAD's ``### D1`` block;
+    * the working-tree D1 block still carries its four session rows, three
+      colours and ``AC-D1.1``-``AC-D1.4`` (a blanket deletion cannot pass
+      because every removed line falls inside the vanished span).
+
+    Pure over its arguments (no globals, no subprocess) so the synthetic
+    fixture test can drive each red independently.
+    """
+    breaches: list[str] = []
+
+    head_span = _span_between(head_text, D41_START, P22_START)
+    tree_span = _span_between(worktree_text, D41_START, P22_START)
+    if head_span is None:
+        breaches.append("HEAD's copy has no `### D41` … `## Phase P22` history span")
+    elif tree_span is None:
+        breaches.append(
+            "the working tree has no `### D41` … `## Phase P22` history span"
+        )
+    elif head_span != tree_span:
+        head_lines = head_span.splitlines()
+        tree_lines = tree_span.splitlines()
+        detail = "the working tree span is a prefix of HEAD's"
+        for index, new_line in enumerate(tree_lines):
+            old_line = head_lines[index] if index < len(head_lines) else "<missing>"
+            if index >= len(head_lines) or new_line != old_line:
+                detail = f"working tree {new_line!r} != HEAD {old_line!r}"
+                break
+        breaches.append(f"the D41-D60 history span was reworded: {detail}")
+
+    head_d1 = _d1_block(head_text)
+    if head_d1 is None:
+        breaches.append("HEAD's copy has no `### D1` session block")
+    else:
+        allowed = range(head_d1["start"], head_d1["end"] + 1)
+        outside = [
+            (number, line) for number, line in removed if number not in allowed
+        ]
+        if outside:
+            summary = "; ".join(
+                f"old line {number}: {line!r}" for number, line in outside[:5]
+            )
+            breaches.append(
+                "removed old line(s) outside HEAD's `### D1` block "
+                f"({head_d1['start']}-{head_d1['end']}): {summary}"
+            )
+
+    tree_d1 = _d1_block(worktree_text)
+    if tree_d1 is None:
+        breaches.append("the working tree's `### D1` session block is missing")
+    else:
+        body = tree_d1["text"]
+        missing_names = [name for name in D1_SESSION_NAMES if name not in body]
+        missing_colours = [colour for colour in D1_COLOURS if colour not in body]
+        missing_criteria = [
+            ident
+            for ident in D1_CRITERIA
+            if not re.search(rf"\*\*{re.escape(ident)}\b", body)
+        ]
+        if missing_names:
+            breaches.append(
+                f"the working tree's D1 block lost session row(s): {missing_names}"
+            )
+        if missing_colours:
+            breaches.append(
+                f"the working tree's D1 block lost colour(s): {missing_colours}"
+            )
+        if missing_criteria:
+            breaches.append(
+                f"the working tree's D1 block lost criteria: {missing_criteria}"
+            )
+    return breaches
 
 
 def test_p22_t5_ac1_history_intact():
-    """D41-D60 + reversals + marker + stack present; no pre-P22 wording touched."""
+    """D41-D60 history intact; the owner-authorised D1-only amendment admitted."""
     assert REQ.is_file(), "docs/requirements/requirements.md missing"
     text = REQ.read_text(encoding="utf-8")
     assert MARKER_SENTENCE in text, "Existing Repository marker sentence gone"
@@ -159,15 +285,127 @@ def test_p22_t5_ac1_history_intact():
                if not re.search(rf"(?m)^#{{2,4}}\s+.*\bD{n}\b", text)]
     assert not missing, f"requirement sections missing: {missing}"
     assert re.search(r"(?i)reversal", text), "reversal record missing"
-    # No pre-P22 wording touched: the requirements diff vs HEAD is purely
-    # additive (analyst D61-D64 additions only - never a deletion or reword).
-    diff = _git("diff", "HEAD", "--", "docs/requirements/requirements.md")
-    removed = [line for line in diff.splitlines()
-               if line.startswith("-") and not line.startswith("---")]
-    assert not removed, (
-        "pre-P22 requirements wording touched (non-additive diff): "
-        f"{removed[:5]}"
+    # P32 amends D1 in place by owner decision, so the blanket
+    # "no removed line" check is replaced by span byte-identity, D1-only
+    # removal attribution, and the D1 block's own pins (AC-D64.3-D1AMEND).
+    rel = "docs/requirements/requirements.md"
+    head_text = _git("show", f"HEAD:{rel}")
+    removed = _removed_lines(_git("diff", "-U0", "HEAD", "--", rel), rel)
+    breaches = _p22_history_breaches(head_text, text, removed)
+    assert not breaches, (
+        "pre-P22 requirements wording touched (AC-D64.3-D1AMEND):\n"
+        + "\n".join(breaches)
     )
+
+
+#: A minimal requirements record for the synthetic git fixtures: a D1 block
+#: with the four session rows, a D2 heading, the D41–D60 span and the P22
+#: heading that closes it.
+FIXTURE_REQUIREMENTS = """\
+# Requirements
+
+This is an existing repository.
+
+**Current Tech Stack:** Python 3.11, Lightweight Charts.
+
+### D1 — No RTH / ETH session shading on chart
+- Sessions: Pre `[04:00, 09:30)`, RTH `[09:30, 16:00)`, Post `[16:00, 20:00)`, Overnight `[20:00, 04:00)`.
+- Colours: Pre `#f59e0b`; Post `#60a5fa`; Overnight `#a1a1aa`.
+- **AC-D1.1** pre-market is orange.
+- **AC-D1.2** no pre/post/overnight bands.
+- **AC-D1.3** no bands on `1 day`.
+- **AC-D1.4** bands pinned to the actual ET instants.
+- Reversal record: the owner's decision is recorded here.
+
+### D2 — Crosshair price label
+- Untouched pre-P22 wording.
+
+### D41 — Remove the footprint panel
+- History wording that D41–D60 lock.
+
+### D60 — The last D60 heading
+- More locked history wording.
+
+## Phase P22 — Toolbar / timezone fixes
+- P22 wording.
+"""
+
+
+def test_p22_t5_ac1_d1_amendment_admitted_history_still_guarded(tmp_path):
+    """Synthetic fixture: a D1 amendment green; a D41 reword and a D1 deletion red."""
+    repo = tmp_path / "scratch"
+    rel = "docs/requirements/requirements.md"
+    path = repo / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(FIXTURE_REQUIREMENTS, encoding="utf-8")
+    identity = [
+        "-c", "user.name=gate",
+        "-c", "user.email=gate@example.invalid",
+        "-c", "commit.gpgsign=false",
+    ]
+
+    def scratch_git(*args):
+        proc = subprocess.run(
+            ["git", *identity, *args],
+            capture_output=True, text=True, cwd=str(repo),
+        )
+        assert proc.returncode == 0, (
+            f"scratch git {' '.join(args)} failed: {proc.stderr.strip()}"
+        )
+        return proc.stdout
+
+    scratch_git("init", "-q")
+    scratch_git("add", "-A")
+    scratch_git("commit", "-q", "-m", "base")
+
+    def breaches(worktree_text: str) -> list[str]:
+        path.write_text(worktree_text, encoding="utf-8")
+        head_text = scratch_git("show", f"HEAD:{rel}")
+        removed = _removed_lines(
+            scratch_git("diff", "-U0", "HEAD", "--", rel), rel
+        )
+        return _p22_history_breaches(head_text, worktree_text, removed)
+
+    base = FIXTURE_REQUIREMENTS
+
+    # Case 1 (the intended green): one line inside D1 is amended. Every
+    # removed old line lies inside HEAD's D1 block, D41–D60 is untouched, and
+    # D1 still carries its rows, colours and criteria.
+    amended = base.replace(
+        "- **AC-D1.1** pre-market is orange.",
+        "- **AC-D1.1** pre-market is orange (amended 2026-12-11).",
+    )
+    assert amended != base
+    assert breaches(amended) == []
+
+    # Case 2 (red both ways): a line inside the D41–D60 span is reworded, so
+    # the span comparison and the removal attribution both name it.
+    reworded = base.replace(
+        "- History wording that D41–D60 lock.",
+        "- History wording that D41–D60 lock, reworded.",
+    )
+    assert reworded != base
+    found = breaches(reworded)
+    assert any("D41-D60 history span was reworded" in item for item in found), found
+    assert any("outside HEAD's `### D1` block" in item for item in found), found
+    assert any(
+        "History wording that D41–D60 lock." in item for item in found
+    ), found
+
+    # Case 3 (not a vacuous pass): the whole D1 block is deleted. Its removed
+    # lines all lie inside the vanished HEAD span, so only the present-tree
+    # D1 pin can catch this — and it does.
+    lines = base.splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if line.startswith("### D1 ")
+    )
+    end = next(
+        i for i, line in enumerate(lines) if i > start and line.startswith("### D2 ")
+    )
+    deleted = "\n".join(lines[:start] + lines[end:]) + "\n"
+    found = breaches(deleted)
+    assert any("`### D1` session block is missing" in item for item in found), found
+    assert not any("outside HEAD's `### D1` block" in item for item in found), found
 
 
 # -- P22-T5-AC2: shared-seam record (AC-D64.2, confirmed - nothing assumed) -
@@ -412,7 +650,7 @@ def test_the_scope_breach_mechanism_still_names_an_unlisted_file(tmp_path):
 
 
 def test_p22_t5_ac3_guards_adjudicated_and_page_core_green():
-    """2 P21-deferred guards re-pinned intact; P22 page formatter core green."""
+    """2 P21-deferred guards re-pointed at the D1 carve-out; page core green."""
     guards = {
         REPO / "tests" / "test_p20_proxy_guard.py": "test_p20_t3_ac2_history_intact",
         REPO / "tests" / "test_d60_follow_offset.py": "test_p21_t3_ac2_history_intact",
@@ -420,10 +658,15 @@ def test_p22_t5_ac3_guards_adjudicated_and_page_core_green():
     for path, node in guards.items():
         assert path.is_file(), f"guard file missing: {path.name}"
         src = path.read_text(encoding="utf-8")
-        # Adjudication is re-pin, never weaken: the byte-identity assertion
-        # (git diff HEAD must be empty) is intact in both guard files.
-        assert '"diff", "HEAD"' in src, f"{node} weakened: diff pin gone"
-        assert 'stdout.strip() == ""' in src, f"{node} weakened: empty-diff pin gone"
+        # Adjudication is re-pointed, never weakened: both guards keep a
+        # non-vacuous carve-out — a -U0 diff against HEAD whose every removed
+        # old line must sit inside HEAD's `### D1` block (the D1 attribution
+        # call). The pre-amendment empty-diff pin is gone by design; the
+        # attribution call replaces it and still reddens on any outside line.
+        assert '"diff", "-U0", "HEAD"' in src, f"{node} weakened: diff pin gone"
+        assert "outside_d1_removals(" in src, (
+            f"{node} weakened: D1 attribution call gone"
+        )
     # Both guards still run (collected, not skipped, not deleted).
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only",

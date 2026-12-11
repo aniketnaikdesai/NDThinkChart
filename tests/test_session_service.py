@@ -18,24 +18,33 @@ def _bar(ts: int) -> Bar:
 def _et_ts(year, month, day, hour, minute=0):
     return int(datetime(year, month, day, hour, minute, tzinfo=EASTERN).timestamp())
 
-def test_session_bands_intraday_returns_pre_post():
+def test_session_bands_intraday_returns_pre_post_overnight():
     # Use 3 session days: pick EST period Jan 2024 to avoid DST
     # Bars cover 3 days inclusive
     t_min = _et_ts(2024, 1, 10, 5, 0)  # inside pre of day 1
     t_max = _et_ts(2024, 1, 12, 19, 0)  # inside post of day 3
     bars = [_bar(t_min), _bar(t_max), _bar(_et_ts(2024, 1, 11, 10, 0))]
     bands = session_bands(bars, "5 mins")
-    # Expect 6 intervals (3 pre + 3 post) clipped to range: first pre clipped to t_min, last post clipped to t_max
+    # Expect 8 intervals (3 pre + 3 post + 2 overnight) clipped to range:
+    # first pre clipped to t_min, last post clipped to t_max, and one
+    # overnight band per covered night (Jan 10 and Jan 11).
     kinds = [b["kind"] for b in bands]
     assert kinds.count("pre") == 3
     assert kinds.count("post") == 3
-    assert len(bands) == 6
-    # no RTH or overnight
-    assert all(k in ("pre", "post") for k in kinds)
+    assert kinds.count("overnight") == 2
+    assert len(bands) == 8
+    # kind sequence in start_ts order
+    assert kinds == ["pre", "post", "overnight", "pre", "post", "overnight", "pre", "post"]
     # verify boundaries
     # day 1 pre should start at t_min (clipped) and end at 09:30 ET Jan10
     assert bands[0]["start_ts"] == t_min
     assert bands[0]["end_ts"] == _et_ts(2024, 1, 10, 9, 30)
+    # Jan 10's overnight window is 20:00 Jan 10 -> 04:00 Jan 11
+    jan10_overnight = [b for b in bands
+                       if b["kind"] == "overnight"
+                       and b["start_ts"] == _et_ts(2024, 1, 10, 20, 0)]
+    assert len(jan10_overnight) == 1
+    assert jan10_overnight[0]["end_ts"] == _et_ts(2024, 1, 11, 4, 0)
     # day 3 post should end at t_max
     assert bands[-1]["start_ts"] == _et_ts(2024, 1, 12, 16, 0)
     assert bands[-1]["end_ts"] == t_max

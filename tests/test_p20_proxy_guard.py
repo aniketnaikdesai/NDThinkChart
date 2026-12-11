@@ -42,6 +42,8 @@ from ibkr.contracts import (
     get_index_contract,
 )
 
+from d1_span import d1_block, outside_d1_removals
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # IND family rows, Plan-stated per the TWS IND spec (AP-P20-1).
@@ -204,7 +206,7 @@ def test_p20_t3_ac1b_chart_load_history_path_is_proxy_free():
 # ── AC2: history-intact gate (AC-D59.6) ───────────────────────────────────
 
 def test_p20_t3_ac2_history_intact():
-    """D41-D58 sections + markers present; no pre-P20 wording touched."""
+    """D41-D58 sections + markers present; only the D1 carve-out may move."""
     req = ROOT / "docs" / "requirements" / "requirements.md"
     assert req.is_file(), "docs/requirements/requirements.md missing"
     text = req.read_text()
@@ -216,13 +218,30 @@ def test_p20_t3_ac2_history_intact():
     assert re.search(r"(?i)reversal", text), "reversal record missing"
     assert "Existing Repository" in text, "Existing Repository marker missing"
     assert "Current Tech Stack" in text, "Current Tech Stack section missing"
-    # No pre-P20 wording touched: the frozen requirements input is
-    # byte-identical to HEAD (P20 adds code + tests, never requirements prose).
-    proc = subprocess.run(
-        ["git", "diff", "HEAD", "--", "docs/requirements/requirements.md"],
+    # No pre-P20 wording touched outside the owner-authorised 2026-12-11 D110
+    # amendment: every old line the working tree removes from HEAD's copy lies
+    # inside HEAD's `### D1 …` session block; a removal anywhere else fails
+    # naming the line and its old line number (AC-D60.6-D1REMOVAL).
+    rel = "docs/requirements/requirements.md"
+    shown = subprocess.run(
+        ["git", "show", f"HEAD:{rel}"],
         capture_output=True, text=True, cwd=str(ROOT),
     )
-    assert proc.returncode == 0, f"git diff failed: {proc.stderr.strip()}"
-    assert proc.stdout.strip() == "", \
-        "docs/requirements/requirements.md differs from HEAD — " \
-        "pre-P20 wording was touched"
+    assert shown.returncode == 0, f"git show failed: {shown.stderr.strip()}"
+    assert d1_block(shown.stdout) is not None, (
+        "HEAD's copy has no `### D1` session block — the D1 carve-out could "
+        "not be attributed"
+    )
+    diff = subprocess.run(
+        ["git", "diff", "-U0", "HEAD", "--", rel],
+        capture_output=True, text=True, cwd=str(ROOT),
+    )
+    assert diff.returncode == 0, f"git diff failed: {diff.stderr.strip()}"
+    outside = outside_d1_removals(shown.stdout, diff.stdout, rel)
+    assert not outside, (
+        "docs/requirements/requirements.md removed line(s) outside HEAD's "
+        "`### D1` block — pre-P20 wording was touched: "
+        + "; ".join(
+            f"old line {number}: {line!r}" for number, line in outside[:5]
+        )
+    )

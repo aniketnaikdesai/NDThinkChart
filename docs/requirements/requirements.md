@@ -1427,29 +1427,44 @@ Defects D1–D3 (Batch 1, built), D4–D8 (Batches 2–4, all confirmed 2026-09-
   *is* an "Ext Hours" toggle (`main_window.py`) controlling whether pre/post data
   is fetched, and `_custom_date_axis` handles the Eastern-time DST offset.
 
-**Decisions (2026-09-19):**
-- Sessions: Pre `04:00–09:30 ET`, RTH `09:30–16:00 ET`, Post `16:00–20:00 ET`,
-  overnight `20:00–04:00 ET` unshaded. US Eastern, DST-aware.
+**Decisions (2026-09-19; amended 2026-12-11 by D110/P32 — the overnight row, the colour row and the timeframe list only):**
+- Sessions (half-open windows): Pre `[04:00, 09:30) ET`, RTH `[09:30, 16:00) ET`, Post `[16:00, 20:00) ET`,
+  **Overnight `[20:00, 04:00) ET` — shaded GREY, added by the owner's 2026-12-10 decision "Shade overnight as a
+  third session" (D110, Phase P32)**. US Eastern, DST-aware. The overnight window wraps midnight and is
+  attributed to the ET calendar day on which it **starts**, so `00:00–04:00` on day D is the tail of day
+  D−1's overnight band.
 - Bands are full-height behind candles. RTH is left at default (no band).
-  Pre = **orange at 10% opacity**; Post = **blue at 10% opacity**.
+  Pre = **orange `#f59e0b` at 10% opacity**; Post = **blue `#60a5fa` at 10% opacity**;
+  **Overnight = neutral grey `#a1a1aa` at 10% opacity** (the tone is an analyst default — A259).
 - Render only when **Ext Hours** is ON and only on intraday timeframes:
-  `1 min, 5 mins, 15 mins, 1 hour, 4 hours`. Not on `1 day`.
-- All symbols use equity ET sessions (accepted default, incl. futures caveat).
+  `1 min, 5 mins, 15 mins, 30 mins, 1 hour, 4 hours` (the `30 mins` row joined with D52). Not on
+  `1 day`, `1 week` or `1 month`.
+- All symbols use equity ET sessions (accepted default, incl. futures caveat); futures roots render
+  **no** bands in either toggle mode (S-P20-5, D81/P20) — unchanged by D110.
 
 **Acceptance Criteria (Given/When/Then):**
-- **AC-D1.1** Given Ext Hours ON and an intraday timeframe, When the chart
-  renders, Then pre-market is orange @10% and post-market is blue @10%, RTH and
-  overnight are unshaded.
-- **AC-D1.2** Given Ext Hours OFF, When the chart renders, Then no pre/post bands.
+- **AC-D1.1 (revised 2026-12-11 by D110 — overnight is no longer unshaded)** Given Ext Hours ON and an
+  intraday timeframe, When the chart renders, Then pre-market is orange @10%, post-market is blue @10%,
+  RTH is unshaded, and the overnight stretch is **grey @10%** as the third session of the table above.
+  (The full overnight criteria are `AC-D110.1`–`AC-D110.9` in Phase P32.)
+- **AC-D1.2** Given Ext Hours OFF, When the chart renders, Then no pre/post/overnight bands.
 - **AC-D1.3** Given timeframe `1 day`, When the chart renders, Then no session bands.
 - **AC-D1.4** Given chart timezone is `UTC`, Then bands stay pinned to the actual
   ET session instants (e.g. 13:30–20:00 UTC during EST), not fixed wall-clock hours.
+- **AC-D1.5 (added 2026-12-11 by D110)** Given a plotted bar inside `[20:00, 04:00) ET`, Then it is
+  covered by exactly one overnight band and by no pre/post band; at an exact boundary bar (`20:00`,
+  `04:00`, `09:30`, `16:00`) the bar belongs to the later window; an overnight window with no plotted
+  bar emits no band. (`AC-D110.1`–`AC-D110.4` hold the detail and the measurables.)
 
 **Edge Cases:**
 - DST transition days (2nd Sun Mar / 1st Sun Nov) keep boundaries at ET local time.
 - A bar at exactly `09:30 ET` counts as RTH; at exactly `16:00 ET` counts as post-market.
 - No bands painted outside the loaded data range.
 - Toggling Ext Hours / changing timeframe or symbol removes stale bands and redraws.
+- **Added 2026-12-11 (D110):** the first loaded ET day's `00:00–04:00` stretch is shaded overnight even
+  though the previous ET day is not loaded; the feed's `19:55→21:00` break holds no bars and is folded by
+  the D21 collapse, so the grey band starts at the `21:00` bar in display-x (DG141/DG143 — not a defect);
+  a weekend, holiday or half-day window with no bars emits no band.
 
 ### D2 — Crosshair price label decimals covered by right-side panels
 - **Area:** Chart panel → price-axis lane / Active Trader / Portfolio dock
@@ -7869,5 +7884,164 @@ These are the four behaviours the owner did not state. Each is resolved to the *
 | R197 — a hold miscount lets a pop-out close cancel the main chart's tick line, or a failed attach over-releases | H | L | `AC-D109.1`/`.2` mirror the D49.2/D68 acquisition-record pattern and assert the reqId is unchanged after a pop-out close |
 | R198 — a pre-outage tick is applied into a post-outage candle on reconnect | M | L | D106 rule 2 (ignore ticks older than the last applied bar span) + the reconnect case in `AC-D106.4`/Journey 91 |
 | R199 — a tick-built `1 week`/`1 month` candle fights `adopt_period_base`/`drop_period_base` and loses its base | M | M | D105 requires ticks to mutate the adopted base, never clear it; only a genuine period rollover replaces it; the partial-marker semantics (`AC-D67.*`) are unchanged |
+
+Status: READY_FOR_PLAN
+
+## Phase P32
+
+**P32 — Overnight session band (D110): the overnight stretch is shaded grey as a third session.** OWNER-DECIDED 2026-12-10; single-issue phase; **no blocking question** (one non-blocking confirmation, Q123); analyst-verified in code 2026-12-11.
+
+> **Attribution.** **Owner decision, 2026-12-10, verbatim: "Shade overnight as a third session."** The owner's
+> instruction fixes the *what*: keep every bar visible and cached, add a **grey** band for overnight
+> `20:00–04:00 ET`, and amend D1's session table rather than filtering any bar. It leaves no product question
+> open; the remaining choices are recorded as defaults (A258–A264) or as one non-blocking confirmation
+> (Q123 — whether the D21 collapse should also learn the overnight session; default: it does not change here).
+>
+> **Live evidence (orchestrator-verified on the live cache, 2026-12-10).** Before the feed change,
+> **2026-12-03/04 = 192 bars/day, 04:00–19:55** (16 h × 12). From **Sun 2026-12-06** the feed returns overnight
+> bars: **2026-12-07/08 = 276 bars/day, 00:00–23:55 with a 19:55→21:00 break** (288 − the twelve 5-minute bars
+> of the break = 276). Overnight 5-minute volume is **90–1k** per bar against **117k–514k** during RTH. Those
+> bars are already plotted and unshaded, which is the defect this phase closes.
+>
+> **Verification ledger (this phase).**
+>
+> | id | finding | status | evidence |
+> |---|---|---|---|
+> | D110 | the band service emits exactly two kinds — `pre` and `post` — and no overnight kind | **VERIFIED (code)** — the module docstring, the per-ET-day loop and the returned dicts name only `pre` (`04:00–09:30`) and `post` (`16:00–20:00`); both are clipped to `[t_min, t_max]` of the loaded bars | `services/session_service.py:31-107` |
+> | D110 | the renderer's emission gates and colours, as they stand | **VERIFIED (code)** — returns `[]` when `not ext_hours`, when `is_daily_or_coarser(timeframe)`, or for a futures root; requires ≥ 1 **plotted** bar inside the half-open window and `0 <= from < to <= n-1`; paints `pre #f59e0b` / `post #60a5fa` at `alpha 0.10`, `z -10`, falling back to post's colour for an unknown kind | `ui/lwc_view.py:1290-1356`, `:1224-1227` |
+> | D110 | every cached bar already plots when Ext Hours is ON — nothing is filtered by a session window | **VERIFIED (code)** — `plotted_index_rows` returns `range(len(bars))` for `ext_hours=True`; the RTH filter applies only when the toggle is OFF | `services/chart_model.py:59-93` |
+> | D110 | D1's record states overnight is unshaded | **VERIFIED (record)** — the decisions bullet and `AC-D1.1` both say "RTH and overnight are unshaded"; the amended table is in `### D1` above and in `### D1 amendment` below | `requirements.md` D1 |
+> | D110 | the trading-time calendar knows only `04:00–20:00` (ETH) and `09:30–16:00` (RTH) | **VERIFIED (code)** — `session_windows` builds one window per ET trading day from those two boundary pairs; the overnight session is unknown to it, so the D21 collapse folds the feed break and any intra-overnight hole | `services/market_calendar.py:195-216` (consequence recorded DG141/DG143, Q123 — not changed here) |
+> | D110 | the live feed returns overnight bars from 2026-12-06 | **VERIFIED (live cache, orchestrator, 2026-12-10)** — the bar-count and volume figures in the attribution block; not reproducible offscreen and not claimed as suite evidence | owner-supplied investigation, live IBKR cache |
+
+### Problem Statement (P32 slice)
+Since Sunday 2026-12-06 the feed returns overnight bars, so an ET day plots 00:00–03:55 and 21:00–23:55 as well as the 04:00–20:00 stretch. D1's session table was written when overnight held no bars and says "overnight `20:00–04:00 ET` unshaded", so those hours render exactly like regular trading hours: the chart now shows a continuous band of unshaded candles from 21:00 through 16:00 the next day, and the one visual cue that told a reader "this is not RTH" is gone for a third of the plotted day. The wrong fix is to hide or drop the bars — they are real trades, they are cached, and the owner has ruled that out. The right fix is to give the overnight session its own band, computed on the same rules as the two that exist (per ET day, from the loaded bars, clipped, one plotted bar minimum, display-only), and to amend D1's table so the record and the renderer describe the same four sessions.
+
+### Goals (P32)
+- The overnight stretch `[20:00, 04:00) ET` is shaded **grey** behind the candles, on every intraday timeframe, whenever Ext Hours is ON and those bars are in view (D110.1).
+- The band set stays one coherent session table: pre amber, RTH unshaded, post blue, overnight grey — adjacent, half-open, never overlapping, never leaving a seam at `20:00`, `04:00`, `09:30` or `16:00` (D110.2).
+- Every emission rule the two existing bands obey is obeyed by the third, unchanged: bar-in-window, on-axis, daily-and-coarser, futures roots, Ext Hours off (D110.3).
+- **No bar is filtered, cached differently, or fetched differently.** The change is display-only and touches no data path (D110.4).
+- D1's record is amended — the table, `AC-D1.1`, `AC-D1.5` — so the authority and the renderer agree (D110.5).
+
+### Non-Goals (P32)
+- No bar filtering: no overnight bar is dropped, hidden, aggregated away or excluded from the cache, and no new "hide overnight" option is added.
+- No change to fetch, backfill, planning, pacing, `TIMEFRAME_CONFIG`, the RTH/ETH bar-cache split, or persistence. In particular `services/market_calendar.py::session_windows` is **not** widened to include `20:00–04:00` (that would move bar positions, the D21 collapse, and every time-anchored overlay) — recorded as Q123.
+- No change to the D21 collapse, the whitespace/gap machinery, the RTH-gap overlay, studies or event markers.
+- No new toggle, legend, badge, tooltip, setting or preference. The grey band is not configurable in this phase.
+- No reopening of `AC-D1.2`–`AC-D1.4` in substance, and no reopening of any other phase's criteria (`AC-D16.*`, `AC-D21.*`, `AC-D48.4`, `AC-D52.4`, `AC-D81.*`/S-P20-5 remain the governing text and are unchanged).
+- No futures behaviour change: futures roots keep zero bands in both modes.
+
+### Constraints (P32)
+- **Display-only, as the bands already are.** The band set may not mutate `Bar.ts`, may not write the database, may not issue a market-data request, and may not alter the plotted index set (`AC-D110.5`).
+- **One engine, one overlay channel.** The band is a `region` shape on the existing overlay channel; no second rendering path, no pyqtgraph, no new bridge op.
+- **The four windows are half-open and the boundaries are ET wall-clock.** `[04:00,09:30)`, `[09:30,16:00)`, `[16:00,20:00)`, `[20:00,04:00)`; membership is decided by the **bar's `ts`** (period start), so the bar at `20:00` is overnight and the bar at `04:00` is pre-market.
+- **One region per covered stretch is enough; two are allowed.** Whether the overnight shading is emitted as one midnight-crossing region per ET day or as two same-day regions (`[20:00,24:00)` and `[00:00,04:00)`) is Plan's choice, provided the rendered result is identical (no seam, no overlap, no doubled alpha) and the region count stays bounded by the loaded ET days.
+- **The existing two bands are frozen.** `pre`/`post` kinds, windows, `#f59e0b`/`#60a5fa`, `10%` alpha and `z -10` do not move; a change to any of them is a regression (`AC-D110.6`).
+- **Offscreen-assertable, with one named live gate (G8).** Every criterion below runs on fixtures; whether the grey reads correctly on the owner's screen is G8 and is never claimed as suite evidence.
+
+### Glossary (P32 additions)
+- **Overnight session** — the ET window `[20:00, 04:00)` of the **next** calendar day, the fourth row of D1's table; today's only unshaded session other than RTH.
+- **Overnight band** — the grey region covering a covered stretch of that window, one per ET day (or two same-day regions, see Constraints).
+- **Covered stretch** — the part of a session window that holds at least one plotted bar; a window with none emits no band.
+- **Feed break** — the `19:55→21:00` interval in which the live feed sends no 5-minute bars; it holds no trades, is folded by the D21 collapse, and is **not** a data hole (DG141).
+
+### D1 amendment (P32 — the authority being changed)
+D1's session table is amended **in place** above (`### D1`). The amended table, which both the record and the renderer implement:
+
+| session | ET window (half-open) | shading | colour / alpha | z | attributed to |
+|---|---|---|---|---|---|
+| pre-market | `[04:00, 09:30)` | band | `#f59e0b` amber @ `0.10` | −10 | the ET day containing the window |
+| RTH | `[09:30, 16:00)` | none (default background) | — | — | — |
+| post-market | `[16:00, 20:00)` | band | `#60a5fa` blue @ `0.10` | −10 | the ET day containing the window |
+| **overnight** | `[20:00, 04:00)` **next ET day** | **band (NEW 2026-12-11)** | `#a1a1aa` neutral grey @ `0.10` | −10 | the ET day on which the window **starts** |
+
+Consequences recorded with the amendment:
+- `AC-D1.1` is **revised**: overnight is no longer unshaded.
+- `AC-D1.2` is **reworded** from "no pre/post bands" to "no pre/post/overnight bands" (same behaviour, complete sentence).
+- `AC-D1.5` is **added** for overnight membership and the empty-window rule; `AC-D110.1`–`AC-D110.4` hold the detail.
+- D1's timeframe list is corrected to today's intraday set (`1 min`, `5 mins`, `15 mins`, `30 mins`, `1 hour`, `4 hours`) — the `30 mins` row joined in D52 and D1's list was never updated; no behaviour changes.
+- **Record note, not a silent edit:** the older history-intact criteria (P25–P31, e.g. `AC-D109.3`) say `AC-D1.1` is "unchanged". That claim is true of those phases' own edits and is **superseded for `AC-D1.1`/`AC-D1.2` by this amendment only**; every other criterion in the ledger is untouched.
+
+### Defect entry (P32)
+
+#### D110 — Overnight bars render as regular hours because the session table never shaded them
+- **Requirement source:** owner decision, 2026-12-10 (verbatim: "Shade overnight as a third session"); D1's existing table is the record being amended.
+- **Reported:** from Sun 2026-12-06 the IBKR feed returns overnight bars for equities, so those hours are plotted and indistinguishable from RTH.
+- **Observed in code (verified 2026-12-11):** `session_bands` emits only `pre` and `post`, clipped to the loaded range (`services/session_service.py:31-107`); the renderer paints exactly those two kinds and gates on ETH/daily/futures/covered/on-axis (`ui/lwc_view.py:1290-1356`); every bar plots when Ext Hours is ON (`services/chart_model.py:59-93`); D1 says "overnight … unshaded"; the trading-time calendar knows only `04:00–20:00` / `09:30–16:00` (`services/market_calendar.py:195-216`).
+- **Expected behaviour:**
+  - **D110.1 — the third band.** For every ET day whose overnight window holds at least one plotted bar, a band of kind `overnight` covers that window (clipped to the loaded range) with a **neutral grey** fill at the **same alpha and z as pre/post**, behind the candles. Grey means grey: the fill's channel spread is ≤ 12/255, and it is distinguishable from the chart background, the pre composite and the post composite (measurables in `AC-D110.1`). The window **wraps midnight** and belongs to the ET day on which it starts, so a Monday plots the tail of Sunday's band (`00:00–03:55`) and the head of Monday's (`21:00–23:55`).
+  - **D110.2 — boundaries and half-open membership.** The four windows tile the ET day: post ends exactly where overnight begins (`20:00`), overnight ends exactly where pre begins (`04:00`), pre ends at the RTH open (`09:30`), post begins at the RTH close (`16:00`). No two bands overlap and no seam of unshaded background opens between them. A bar whose `ts` is exactly `20:00` is overnight; exactly `04:00` is pre; exactly `09:30` is RTH (unshaded); exactly `16:00` is post.
+  - **D110.3 — every existing emission rule is preserved, unchanged.** The band is emitted only when (a) Ext Hours is ON, (b) the timeframe is intraday (`1 min`, `5 mins`, `15 mins`, `30 mins`, `1 hour`, `4 hours` — never `1 day`, `1 week`, `1 month`), (c) the symbol is not a futures root, (d) at least one **plotted** bar falls inside its half-open window, and (e) its mapped span stays on the axis (`0 <= from < to <= n-1`). The load-bearing case is (d)+(e) together: the overnight window contains the feed break, whose mapped width is zero after collapse, and the band must still be emitted for the bars on the far side of it rather than dropped by an `end <= start` test on the raw window.
+  - **D110.4 — every bar stays visible and cached.** The plotted index set with Ext Hours ON is unchanged (`0 … n-1`), no cache key or mode split changes, no fetch/backfill/pacing call is added or altered, and the band computation issues no request and no database write. The band is a view of the bars, never a filter over them.
+  - **D110.5 — the record moves with the renderer.** D1's table, `AC-D1.1` (revised), `AC-D1.2` (reworded) and `AC-D1.5` (added) are amended in this batch; a phase fence pins the amended table, the three-kind contract, the unchanged pre/post constants and the Existing Repository markers.
+
+### Non-regression ledger (P32 — what must NOT change)
+| # | existing behaviour | source | asserted by |
+|---|---|---|---|
+| 1 | bands are **display-only** — no `Bar.ts` mutation, no DB write, no market-data request | D1, `ui/lwc_view.py` | `AC-D110.5` |
+| 2 | computed **per ET calendar day** from the loaded bars | `services/session_service.py:31-107` | `AC-D110.1`, `AC-D110.3` |
+| 3 | **clipped to the loaded range** (`[t_min, t_max]` of the bars) | `services/session_service.py:31-107` | `AC-D110.3` |
+| 4 | emitted only when **at least one plotted bar falls inside its half-open window** | `ui/lwc_view.py:1320-1333` | `AC-D110.3` |
+| 5 | emitted only when its **mapped span stays on the axis** (`0 <= from < to <= n-1`) | `ui/lwc_view.py:1336-1340` | `AC-D110.3` |
+| 6 | **suppressed entirely for daily-and-coarser** timeframes (`1 day`, `1 week`, `1 month`) | `ui/lwc_view.py:1308-1310` | `AC-D110.3` |
+| 7 | **suppressed for futures roots** in both toggle modes (S-P20-5) | `ui/lwc_view.py:1311-1316` | `AC-D110.3` |
+| 8 | **suppressed when extended hours is OFF** | `ui/lwc_view.py:1308` | `AC-D110.3` |
+| 9 | **pre/post keep their existing colours and alpha** (`#f59e0b`, `#60a5fa`, `0.10`, `z -10`) and their windows | `ui/lwc_view.py:1224-1227` | `AC-D110.6` |
+
+### User Journeys (P32)
+
+#### Journey 92 — D110.1/D110.2: one overnight night, end to end
+- **Preconditions:** offscreen; fake client; Ext Hours ON; `5 mins`; loaded bars for ET day D = `04:00–19:55`, the `19:55→21:00` break, `21:00–23:55`, and day D+1 `00:00–03:55` followed by `04:00–…`.
+- **Steps:** 1) Render and read the region list. 2) Locate the post region for D and the overnight region(s) around it. 3) Add one bar exactly at `20:00:00` and re-render. 4) Remove every evening bar (`21:00–23:55`) and re-render. 5) Read the pre region for D+1 and the RTH span.
+- **Postconditions:** D's post band ends at `20:00` and the overnight band begins there; every plotted bar in `[20:00,04:00)` is covered by exactly one overnight region and by no pre/post region; every RTH bar is covered by none; step 3 puts the `20:00` bar inside the overnight band, not the post band; step 4 leaves the morning night shaded and removes only the evening stretch; the grey region carries the same alpha and z as post/pre.
+- **Edge Cases:** the feed break — the mapped start of the grey band sits at the `21:00` bar because the `20:00–21:00` gap is collapsed (no bars, nothing hidden); the first loaded ET day starts at `00:00`, so its tail is shaded with no evening head in range; the last loaded day ends at `23:55`, so its evening head is shaded with no morning tail; a `4 hours` bucket whose `ts` is exactly `20:00` belongs to the overnight band; a bar exactly at `04:00` belongs to pre, not overnight.
+
+#### Journey 93 — D110.3: the gates still hold
+- **Preconditions:** the same fixture, plus a futures root with overnight-looking bars and a day whose overnight window holds no bars at all.
+- **Steps:** 1) Toggle Ext Hours OFF. 2) Switch to `1 day`, then `1 week`, then `1 month`. 3) Load the futures root in both toggle modes. 4) Render the no-overnight-bars day. 5) Load a range whose first bar sits after a window's mapped start (a band that would have to extrapolate left of the axis).
+- **Postconditions:** each step yields zero bands of every kind — no pre, no post, no overnight; the RTH filter (Ext Hours OFF) still hides the overnight bars from the plot exactly as today; daily-and-coarser timeframes are band-free as before; the futures root is band-free in both modes.
+- **Edge Cases:** overnight bars cached while Ext Hours is OFF (they are not plotted at all — no band may appear for data that is not drawn); a half-day or holiday whose overnight window holds no bars; a window whose entire span lies inside a collapsed gap (no plotted bar → no band, and no extrapolation into the next day's candles); a symbol loaded first on `30 mins` (bands apply — D52 parity).
+
+#### Journey 94 — D110.4/D110.6/D110.7: nothing else moves
+- **Preconditions:** a cached set of 276 bars/day; a golden pre/post band list captured from the pre-change service for the same fixture; a drawing whose anchor lies inside the overnight stretch.
+- **Steps:** 1) Compare the plotted index set with the cached bars. 2) Compare the pre and post region lists and colour constants with the golden. 3) Open a same-symbol pop-out on the same timeframe. 4) Re-render and read the drawing's position. 5) Toggle timeframe, then symbol.
+- **Postconditions:** plotted indices equal `0 … n-1`; the pre/post regions and their `#f59e0b`/`#60a5fa`/`0.10`/`z -10` constants are byte-identical to the golden; the pop-out's region list equals the main chart's for the same bars; the drawing sits where it did; the band code issued no market-data request and wrote nothing to the database; toggling removes stale bands and redraws.
+- **Edge Cases:** a pop-out on a different timeframe (its own bands, same ET windows); two same-symbol windows after a reload (no duplicate band, no second band computation path); Ext Hours OFF → ON (bands appear, no stale amber/blue/grey left behind); a `1 min` chart with the forming candle inside the overnight stretch (the forming bar shades with its bucket, no visual split).
+
+### Acceptance Criteria (P32 — offscreen unless named as a gate)
+- **AC-D110.1 (the third band exists, grey, in its window)** Given Ext Hours ON, an intraday timeframe and a loaded range holding plotted bars inside `[20:00,04:00) ET`, When the chart renders, Then a band of kind `overnight` covers each covered stretch; its fill is neutral grey (parsed RGB channel spread ≤ 12/255), its alpha equals the pre/post alpha (`0.10`) and its z equals theirs (`−10`); composited over the chart background `#141822` it differs from the background, from the pre composite and from the post composite by at least 12 total channel units; and for every plotted bar whose `ts` is in `[20:00,04:00)` the number of overnight regions covering its index is exactly 1. (Measurable: region list `(kind, from, to)`; colour parse + composite arithmetic; per-bar coverage count.)
+- **AC-D110.2 (adjacent, half-open, no overlap, no seam)** Given pre, post and overnight bands on the same ET day, Then post's `to` and overnight's `from` are the same value within `0.01`, overnight's `to` and the next day's pre `from` are the same value within `0.01`, and no two bands overlap; When bars exist exactly at `20:00`, `04:00`, `09:30` and `16:00`, Then they are covered by overnight, pre, none and post respectively. (Measurable: boundary equality against `fractional_index_for_ts` for the ET instants, plus the four boundary-bar membership assertions.)
+- **AC-D110.3 (the midnight-crossing and clipped edges)** Given a range whose first bar is `00:00 ET` on day D, Then D's morning tail is shaded with `from` at the first bar's index and `to` at `04:00`; Given a range whose last bar is `23:55` on day D, Then D's evening head is shaded with `to` at that bar's index; Given a range whose bars start after the window's mapped start, Then the band is clipped, never extrapolated to a negative index. (Measurable: `from`/`to` assertions on both edge fixtures.)
+- **AC-D110.4 (every preserved emission rule)** Given each gate in turn — Ext Hours OFF; `1 day`; `1 week`; `1 month`; a futures root in both modes; an overnight window with zero plotted bars; a window whose mapped span leaves the axis — Then the renderer emits **zero** bands of every kind; Given a window holding bars on both sides of the `19:55→21:00` break, Then it emits exactly one overnight region covering those bars. (Measurable: region-list emptiness per case plus the break case's single-region assertion.)
+- **AC-D110.5 (no bar filtered, no data path touched)** Given Ext Hours ON and a cached set containing overnight bars, Then `plotted_index_rows(bars, timeframe, True) == range(len(bars))` and the bar list's `ts` values are unchanged by rendering; a fake client, pacing manager and database write-spy record **no** call during a band render; the load path's request arguments for the same symbol/timeframe/mode are unchanged from the pre-phase behaviour. (Measurable: plotted-index equality, bar equality, spy counts, request-arg comparison on a fake client.)
+- **AC-D110.6 (pre/post frozen; their tests updated, not weakened)** Given the same bars, Then the `pre`/`post` kinds, windows, `#f59e0b`/`#60a5fa`, alpha `0.10` and `z -10` are unchanged and the service's pre/post band list equals the pre-phase golden for that fixture; and every existing assertion that enumerates the band kinds is updated to the three-kind contract in this batch, with no pre/post expectation deleted or loosened. (Measurable: constant equality, golden band-list comparison, and a count of the updated enumerations.)
+- **AC-D110.7 (every view, same bands)** Given a main chart and a same-symbol pop-out in Ext Hours mode with overnight bars, Then the pop-out's region list equals the main chart's for the same bars and timeframe, and a pop-out on another timeframe emits its own bands on the same ET windows. (Measurable: region-list equality across views.)
+- **AC-D110.8 (ET-pinned, DST-aware — `AC-D1.4` extended)** Given a chart view whose timezone is `UTC`, Then a winter (EST) overnight band maps `20:00 ET → 01:00 UTC` and `04:00 ET → 09:00 UTC`, and a summer (EDT) one maps `00:00 UTC`/`08:00 UTC`; on a DST-transition day the boundaries follow ET wall clock and the band is neither split nor dropped. (Measurable: boundary timestamps for one winter and one summer fixture, compared against `ZoneInfo("America/New_York")`, no fixed-offset arithmetic.)
+- **AC-D110.9 (the record and its fence)** Given `requirements.md`, Then the amended `### D1` table, `AC-D1.1` (revised), `AC-D1.2` (reworded), `AC-D1.5`, `AC-D110.1`–`AC-D110.9`, A258–A264, R200–R207 and every pre-existing phase `Status:` marker are present; the marker sentence `This is an existing repository.` and the Current Tech Stack are byte-identical; the only pre-existing criterion bodies changed are `AC-D1.1` and `AC-D1.2`, and no other criterion, assumption or risk is altered; and a phase fence asserts the three-kind contract, the unchanged pre/post constants and the Existing Repository markers. (Measurable: marker grep, heading/criterion presence, a diff-scope check that this phase's edit touches only D1's amendment and the appended phase section, and the fence test.)
+
+### Live gate (owner-run — named, not assumed)
+- **G8 (D110 — the one thing the suite cannot see).** **Run:** the real app against live TWS, Ext Hours ON, `5 mins`, on a symbol whose cache holds overnight bars (e.g. `SPY`/`AAPL`), scrolled across a full ET day. **Observation that settles it:** the overnight stretch reads as a distinct grey band from `20:00` through `04:00` ET and is clearly different from the amber pre band, the blue post band and unshaded RTH; RTH stays unshaded; no bar is missing from the plot; the band survives a timeframe switch and an Ext Hours OFF→ON cycle. If the grey is too faint or too heavy at `0.10` alpha on the owner's display, that is a tone change (A259) — not a re-scope of this phase.
+
+### Assumptions (P32 — A258–A264)
+- **A258 — the overnight window is exactly `[20:00, 04:00) ET`, wrapping midnight, attributed to the ET day it starts.** Taken verbatim from the owner's amended D1 row; `00:00–04:00` on day D is the tail of day D−1's band. No other window is implied, and the app's other notion of session time (`market_calendar`, `04:00–20:00`) is deliberately left alone.
+- **A259 — the grey is `#a1a1aa` at the shipped `0.10` alpha and `z −10`.** The owner said only "grey"; this neutral tone is the analyst's default because it is achromatic, app-consistent (the slate family already used by the crosshair), and measurably distinct from both existing band composites at that alpha. The owner may substitute any neutral grey without changing a criterion beyond the constants assertion in `AC-D110.1`.
+- **A260 — the D21 collapse is unchanged.** The `19:55→21:00` feed break and any intra-overnight hole contain no bars, so they keep folding exactly as they do today; the grey band is drawn over the bars, not over the folded time. Making the collapse overnight-aware is a separate decision (Q123, DG141) and would move bar positions and every time-anchored overlay.
+- **A261 — emission stays bar-gated, so weekends, holidays and half-days need no calendar rule.** A window with no plotted bar emits no band; no new trading-day logic is introduced, and occasional overnight bars on an unusual day shade by the same rule.
+- **A262 — "keep every bar visible and cached" is already true with Ext Hours ON.** `plotted_index_rows` returns every index in that mode; the phase adds no filtering and no fetching. With Ext Hours OFF the RTH display filter still applies unchanged (overnight bars stay cached, unplotted).
+- **A263 — the existing two-kind band assertions are updated in this batch.** Any test that enumerates `{"pre","post"}` (service or renderer level) now enumerates the three kinds; no pre/post expectation is deleted or loosened (`AC-D110.6`).
+- **A264 — futures roots keep zero bands.** Futures trade overnight and the equity session table would mis-shade them, so the S-P20-5 suppression stands in both modes and is a preserved rule (non-regression ledger #7), not a P32 choice.
+
+### Risks / Unknowns (P32)
+| risk | severity (H/M/L) | likelihood (H/M/L) | mitigation |
+|---|---|---|---|
+| R200 — the grey at `0.10` is invisible on the dark theme, or reads as a smudge that dims the candles | M | M | `AC-D110.1`'s composite-contrast floor (≥ 12 total channel units against background, pre and post) plus the owner-run G8; the tone is A259 and changeable without re-scoping |
+| R201 — the `19:55→21:00` feed break makes a naive band start on the `19:55` post bar and shade post-market grey | M | M | `AC-D110.2`'s boundary equality and the per-bar coverage count in `AC-D110.1`; the break fixture is explicit in Journey 92 and `AC-D110.4` |
+| R202 — a two-region-per-day implementation leaves a seam at midnight, overlaps, or doubles the alpha | M | L | half-open windows + the no-overlap/equality assertions (`AC-D110.2`); the Constraints allow either shape only if the rendered result is identical |
+| R203 — the existing two-kind band tests are "fixed" by widening them until anything passes, so a real pre/post regression hides | H | M | `AC-D110.6` requires a golden pre/post band-list comparison and forbids deleting or loosening a pre/post expectation |
+| R204 — adding the band tempts a change to `session_windows`/the collapse so that "overnight is trading time", which moves every bar, drawing, alarm label and gap overlay | H | M | stated as a Non-Goal and A260; `AC-D110.5`'s no-data-path-change spy; the collapse question is corralled into Q123/DG141 |
+| R205 — the third band is added in the renderer but the futures suppression is lost or the service is made symbol-agnostic in a way that shades futures | M | M | non-regression ledger #7 + the futures case in `AC-D110.4`, both toggle modes |
+| R206 — the first loaded ET day's `00:00–04:00` tail is never shaded because a per-day loop starts at the first bar's ET date (exactly today's service shape) | M | M | `AC-D110.3`'s first-bar-`00:00` fixture; the D1 table's start-day attribution (A258) |
+| R207 — the band is mistaken for a data/coverage claim and someone later "backfills" the empty `20:00–21:00` break | M | L | DG141/DG143 record that the break holds no trades; `AC-D110.5` forbids any fetch change; D16's missing-span rules are unchanged |
 
 Status: READY_FOR_PLAN

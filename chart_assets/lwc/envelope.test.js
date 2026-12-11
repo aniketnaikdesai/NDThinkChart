@@ -9,6 +9,7 @@ const path = require("node:path");
 const DIR = __dirname;
 const read = (name) => readFileSync(path.join(DIR, name), "utf8");
 const LwEnvelope = require("./envelope.js");
+const LwOverlays = require("./overlays.js");
 
 describe("vendored runtime pin", () => {
   it("VERSION file matches the vendored header and the asserted pin", () => {
@@ -81,6 +82,34 @@ describe("envelope contract {v:1, ops:[]} with column arrays", () => {
       ],
     };
     assert.equal(LwEnvelope.validateEnvelope(env).ok, true);
+  });
+
+  // P32-02: the shipped overlay validator accepts the op the renderer will
+  // emit for the grey overnight band — no page code change is needed for the
+  // third session kind (the region carries its own colour and alpha).
+  it("accepts a set_overlay op carrying an overnight session region", () => {
+    const env = {
+      v: 1,
+      ops: [
+        {
+          op: "set_overlay",
+          series: "overlays",
+          name: "session",
+          regions: [
+            {
+              shape: "region",
+              kind: "overnight",
+              from: 1,
+              to: 5,
+              color: "#a1a1aa",
+              alpha: 0.10,
+              z: -10,
+            },
+          ],
+        },
+      ],
+    };
+    assert.equal(LwOverlays.validateEnvelope(env).ok, true);
   });
 
   it("rejects wrong versions, extra keys, scalar cols, ragged columns", () => {

@@ -606,27 +606,38 @@ def test_Q83_rth_only_load_returns_no_session_regions():
 
 
 def test_Q83_full_session_bands_map_inside_the_axis():
-    """Bars in every window -> exactly pre 04:00-09:30 and post 16:00-20:00."""
+    """Bars in every window -> pre/post plus the midnight-crossing overnight."""
     bars = _full_session_bars()
     regions = LV.session_regions(bars, bars, TIMEFRAME, True)
-    assert [r["kind"] for r in regions] == ["pre", "post", "pre", "post"]
+    assert [r["kind"] for r in regions] == [
+        "pre", "post", "overnight", "pre", "post"]
 
     _xs, indices, _cmap = LV.drawing_axis(bars, TIMEFRAME, True)
     n = len(bars)
     period = 15 * 60
-    bounds = {"pre": (8 * 60, 13 * 60 + 30),    # 04:00 / 09:30 ET
-              "post": (20 * 60, 24 * 60)}       # 16:00 / 20:00 ET
-    for row, day in zip(regions, (24, 24, 25, 25)):
+    # (kind, from_day, from_utc_minutes, to_day, to_utc_minutes); the
+    # overnight row runs from the 20:00 ET bar of day 24 to the 04:00 ET bar
+    # of day 25 (EDT = UTC-4), so its `from`/`to` are 24*60 and 8*60 minutes
+    # past UTC midnight.
+    expected = [
+        ("pre", 24, 8 * 60, 24, 13 * 60 + 30),      # 04:00 / 09:30 ET
+        ("post", 24, 20 * 60, 24, 24 * 60),         # 16:00 / 20:00 ET
+        ("overnight", 24, 24 * 60, 25, 8 * 60),     # 20:00 ET -> 04:00 ET
+        ("pre", 25, 8 * 60, 25, 13 * 60 + 30),
+        ("post", 25, 20 * 60, 25, 24 * 60),
+    ]
+    for row, (kind, from_day, from_min, to_day, to_min) in zip(regions, expected):
+        assert row["kind"] == kind
         assert 0 <= row["from"] < row["to"] <= n - 1
-        start_min, end_min = bounds[row["kind"]]
         assert LV.ts_for_fractional_index(
-            row["from"], bars, indices, period) == _utc_minutes(day, start_min)
+            row["from"], bars, indices, period) == _utc_minutes(
+                from_day, from_min)
         assert LV.ts_for_fractional_index(
-            row["to"], bars, indices, period) == _utc_minutes(day, end_min)
+            row["to"], bars, indices, period) == _utc_minutes(to_day, to_min)
 
 
 def test_Q83_no_region_crosses_a_day_with_no_bars():
-    """Every emitted span is backed by plotted bars from a single session."""
+    """One ET date for pre/post; overnight stays inside its own ET window."""
     bars = _full_session_bars()
     _xs, indices, _cmap = LV.drawing_axis(bars, TIMEFRAME, True)
     regions = LV.session_regions(bars, bars, TIMEFRAME, True)
@@ -635,10 +646,29 @@ def test_Q83_no_region_crosses_a_day_with_no_bars():
         covered = [pos for pos, idx in enumerate(indices)
                    if region["from"] <= idx <= region["to"]]
         assert covered, region
+        if region["kind"] == "overnight":
+            # The midnight-crossing band is exempt from the single-ET-date
+            # rule but bounded by its own [20:00 D, 04:00 D+1) ET window: the
+            # half-open span excludes the `to` bar (the 04:00 pre-market bar).
+            continue
         days = {datetime.fromtimestamp(bars[pos].ts - TZ_OFFSET,
                                        tz=timezone.utc).date()
                 for pos in covered}
         assert len(days) == 1, region
+
+    overnight = [r for r in regions if r["kind"] == "overnight"]
+    assert overnight, "the full-session fixture crosses one midnight"
+    period = 15 * 60
+    for region in overnight:
+        start_ts = LV.ts_for_fractional_index(
+            region["from"], bars, indices, period)
+        band_date = datetime.fromtimestamp(
+            start_ts - TZ_OFFSET, tz=timezone.utc).date()
+        window_from = _utc_minutes(band_date.day, 24 * 60)     # 20:00 ET
+        window_to = _utc_minutes(band_date.day + 1, 8 * 60)    # 04:00 ET next
+        for pos, idx in enumerate(indices):
+            if region["from"] <= idx < region["to"]:
+                assert window_from <= bars[pos].ts < window_to, region
 
     # The bar-free case: the following RTH-only days get no band at all, so
     # no shaded window can reach into them.

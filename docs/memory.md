@@ -298,3 +298,8 @@
 **Category:** Known Gotcha
 **Finding:** In the vendored Lightweight Charts bundle, `series.applyOptions({autoscaleInfoProvider})` installs a function the library calls as `provider(baseImplementation)`. Returning `null` from it does **not** mean "use the default autoscale" — it means the series contributes no price range and is *excluded* from autoscaling, so the axis sits at the empty-series default while the data is fine. Always forward to `baseImplementation()` when there is nothing custom to report. Worse, `applyOptions({autoscaleInfoProvider: null})` stores the key and the library *calls* it, throwing `autoscaleInfoProvider is not a function` on every autoscale pass — the option must only ever hold a function.
 **Source:** Tasks Q-88 / Q-89 / Q-97 (D-series delta batch).
+
+### 2026-12-10 — owner decision during the session-band investigation
+**Category:** Locked Decision
+**Finding:** The chart's session bands keep every bar visible and add a THIRD band for the overnight session — grey, 20:00–04:00 ET, alongside pre 04:00–09:30 (amber) and post 16:00–20:00 (blue); RTH 09:30–16:00 stays unshaded. Justification: from Sun 2026-12-06 the IBKR feed returns overnight bars for AAPL/SPY (00:00–03:55 and 21:00–23:55, with a 19:55→21:00 break), so an unshaded overnight stretch is indistinguishable from RTH. No bar is filtered out of the cache or the plot.
+**Source:** Owner answer to the band question, 2026-12-10 (session-service investigation).

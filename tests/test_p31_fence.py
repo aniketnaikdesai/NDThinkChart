@@ -42,9 +42,12 @@ The fence pins:
   would redden every later phase (the P29/P30 fence precedent). After the
   close the delta is a fixed record and later authorised deltas are governed
   by their own quick-task specs. ``test_every_graph_declared_tests_path_is_in_
-  the_allowlist`` is **not** gated and keeps guarding under-declaration. It is
-  the machine-checkable half of the delta record; the full listing is also
-  written to the task result;
+  the_allowlist`` is **phase-scoped too** (``meta.phase == "P31"``): the live
+  case skips with a reason on any other phase, while its decision function
+  ``_graph_declared_tests_breaches`` still executes against synthetic
+  P31-shaped graphs in ``tmp_path`` — so an under-declared graph is still
+  caught. It is the machine-checkable half of the delta record; the full
+  listing is also written to the task result;
 * ``docs/codebase-map.md``'s P31 note, read-only (the map is Plan-owned — this
   suite never writes a map line).
 
@@ -871,16 +874,16 @@ def _in_allowlist(path: str) -> bool:
     return path in P31_ALLOWLIST or path.startswith("docs/")
 
 
-def test_every_graph_declared_tests_path_is_in_the_allowlist():
-    """ESC-152: the allowlist is a superset of the graph's tests/ footprint.
+def _graph_declared_tests_breaches(
+    graph_path: Path, allowlist: frozenset[str] = P31_ALLOWLIST
+) -> list[str]:
+    """Sorted ``tests/`` paths a graph declares but ``allowlist`` does not allow.
 
-    The phase delta was under-declared once: five legacy suites were edited
-    while absent from ``P31_ALLOWLIST``. Asserting the graph's own declaration
-    against the allowlist means a phase that declares a file the fence does
-    not allow reddens here, instead of tripping the footprint check later.
+    Pure over its arguments so synthetic P31-shaped graphs exercise the
+    decision while the live case is phase-scoped (``AC-P31-GRAPHSCOPE``).
     """
-    graph = json.loads(_text(TASK_GRAPH))
-    tasks = graph.get("tasks") or ()
+    data = json.loads(Path(graph_path).read_text(encoding="utf-8"))
+    tasks = data.get("tasks") or ()
     if isinstance(tasks, dict):
         tasks = tasks.values()
     declared = {
@@ -890,21 +893,87 @@ def test_every_graph_declared_tests_path_is_in_the_allowlist():
         for path in task.get("touches_files") or ()
         if path.startswith("tests/")
     }
-    missing = sorted(path for path in declared if not _in_allowlist(path))
+    return sorted(path for path in declared if path not in allowlist)
+
+
+def _write_synthetic_p31_graph(
+    path: Path, tests_paths: list[str]
+) -> Path:
+    """A minimal P31-shaped task graph declaring ``tests_paths``."""
+    graph = {
+        "meta": {"phase": "P31", "baseline_commit": "0" * 40},
+        "tasks": [{"id": "P31-SYN-1", "touches_files": list(tests_paths)}],
+    }
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    return path
+
+
+def test_every_graph_declared_tests_path_is_in_the_allowlist():
+    """ESC-152: the allowlist is a superset of the graph's tests/ footprint.
+
+    Phase-scoped to P31 (``AC-P31-GRAPHSCOPE``): on any later phase the live
+    graph declares that phase's paths, which this fence cannot adjudicate, so
+    the case skips with a reason naming the phase. The decision function
+    remains a live assertion in the synthetic-graph cases below.
+
+    The phase delta was under-declared once: five legacy suites were edited
+    while absent from ``P31_ALLOWLIST``. Asserting the graph's own declaration
+    against the allowlist means a phase that declares a file the fence does
+    not allow reddens here, instead of tripping the footprint check later.
+    """
+    graph = json.loads(_text(TASK_GRAPH))
+    phase = str((graph.get("meta") or {}).get("phase") or "")
+    if phase != "P31":
+        pytest.skip(
+            "P31 graph-declared-tests guard is phase-scoped; task graph phase "
+            f"is {phase!r}"
+        )
+    missing = _graph_declared_tests_breaches(TASK_GRAPH)
     assert not missing, (
         f"P31_ALLOWLIST is missing graph-declared tests/ paths: {missing}"
     )
 
 
-def test_the_under_declaration_guard_still_executes():
-    """Q-98: only the delta-record case is phase-gated; this guard always runs.
+def test_the_under_declaration_guard_still_executes(tmp_path):
+    """The decision function executes even when the live case is phase-scoped.
 
-    The closed-phase skip in ``test_the_delta_scope_is_inside_the_p31_
-    allowlist`` must never hide a phase that declares a ``tests/`` path the
-    fence does not allow. Executing the guard body here proves it is still a
-    live assertion, not a skipped one.
+    ``AC-P31-GRAPHSCOPE``: the live graph case skips outside P31, so this
+    synthetic P31-shaped graph drives the same decision function and proves an
+    under-declared phase is still caught.
     """
-    test_every_graph_declared_tests_path_is_in_the_allowlist()
+    graph = _write_synthetic_p31_graph(
+        tmp_path / "graph.json",
+        ["tests/test_not_p31_allowlisted.py"],
+    )
+    assert _graph_declared_tests_breaches(graph) == [
+        "tests/test_not_p31_allowlisted.py"
+    ]
+
+
+def test_the_graph_declared_tests_guard_catches_under_declaration(tmp_path):
+    """P32-T5-07: an allowlisted path plus an undeclared one names the latter."""
+    graph = _write_synthetic_p31_graph(
+        tmp_path / "graph.json",
+        ["tests/test_p31_fence.py", "tests/test_not_p31_allowlisted.py"],
+    )
+    assert _graph_declared_tests_breaches(graph) == [
+        "tests/test_not_p31_allowlisted.py"
+    ]
+
+
+def test_the_graph_declared_tests_guard_passes_an_all_allowlisted_graph(tmp_path):
+    """P32-T5-07: an all-allowlisted synthetic graph names no breach."""
+    graph = _write_synthetic_p31_graph(
+        tmp_path / "graph.json", ["tests/test_p31_fence.py"]
+    )
+    assert _graph_declared_tests_breaches(graph) == []
+
+
+def test_the_graph_guard_docstring_states_the_phase_scope():
+    """P32-T5-06: the module no longer claims the graph guard is ungated."""
+    flat = " ".join((__doc__ or "").split())
+    assert "phase-scoped too" in flat
+    assert "not gated" not in flat
 
 
 def test_the_delta_scope_is_inside_the_p31_allowlist():
