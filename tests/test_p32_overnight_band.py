@@ -62,7 +62,7 @@ def utc_dt(ts):
 # ── s1: a full ET day emits exactly one entry of each kind ──────────────────
 
 
-def test_s1_full_et_day_emits_pre_post_overnight_in_start_order():
+def test_s1_full_et_day_emits_pre_post_overnight_and_the_next_open_span():
     t_min = et_ts(2024, 1, 10, 4, 0)
     t_max = et_ts(2024, 1, 11, 4, 0)
     bars = make_bars(
@@ -73,12 +73,17 @@ def test_s1_full_et_day_emits_pre_post_overnight_in_start_order():
     )
     bands = session_bands(bars, "5 mins")
 
-    assert [b["kind"] for b in bands] == ["pre", "post", "overnight"]
+    # D129: the clip end is ``t_max + one bar period``, so the 04:00 bar on
+    # D+1 shades its own span and adds a second ``pre`` entry.
+    kinds = [b["kind"] for b in bands]
+    assert len(kinds) == 4
+    assert kinds[:3] == ["pre", "post", "overnight"]
+    assert kinds[3] == "pre"
     for band in bands:
         assert set(band) == {"kind", "start_ts", "end_ts"}
         assert band["end_ts"] > band["start_ts"]
 
-    pre, post, overnight = bands
+    pre, post, overnight, next_open = bands
     assert pre == {
         "kind": "pre",
         "start_ts": et_ts(2024, 1, 10, 4, 0),
@@ -93,6 +98,11 @@ def test_s1_full_et_day_emits_pre_post_overnight_in_start_order():
         "kind": "overnight",
         "start_ts": et_ts(2024, 1, 10, 20, 0),
         "end_ts": et_ts(2024, 1, 11, 4, 0),
+    }
+    assert next_open == {
+        "kind": "pre",
+        "start_ts": et_ts(2024, 1, 11, 4, 0),
+        "end_ts": et_ts(2024, 1, 11, 4, 5),
     }
     assert bands == sorted(bands, key=lambda b: b["start_ts"])
 
@@ -162,12 +172,13 @@ def test_s3a_first_bar_midnight_clips_overnight_left_edge_to_t_min():
     assert all(b["end_ts"] <= t_max for b in bands)
 
 
-# ── s3b: a 23:55 last bar clips the evening overnight to t_max ──────────────
+# ── s3b: a 23:55 last bar clips the evening overnight to its own span ──────
 
 
-def test_s3b_last_bar_2355_clips_overnight_right_edge_to_t_max():
+def test_s3b_last_bar_2355_clips_overnight_right_edge_to_the_bar_span():
     t_min = et_ts(2024, 1, 10, 5, 0)
     t_max = et_ts(2024, 1, 11, 23, 55)
+    clip_end = t_max + 300  # D129: one 5-minute bar period past t_max
     bands = session_bands(make_bars(t_min, et_ts(2024, 1, 11, 12, 0), t_max), "5 mins")
 
     evening = [
@@ -176,8 +187,8 @@ def test_s3b_last_bar_2355_clips_overnight_right_edge_to_t_max():
         if b["kind"] == "overnight" and b["start_ts"] == et_ts(2024, 1, 11, 20, 0)
     ]
     assert len(evening) == 1
-    assert evening[0]["end_ts"] == t_max
-    assert all(b["end_ts"] <= t_max for b in bands)
+    assert evening[0]["end_ts"] == clip_end
+    assert all(b["end_ts"] <= clip_end for b in bands)
     assert all(b["start_ts"] >= t_min for b in bands)
 
     # A load that starts after a window's mapped start is clipped, never
@@ -208,7 +219,9 @@ GOLDEN_PRE_POST = [
     {
         "kind": "post",
         "start_ts": et_ts(2024, 1, 11, 16, 0),
-        "end_ts": et_ts(2024, 1, 11, 19, 0),
+        # D129: the load-edge clip ends on the newest bar's own span; the
+        # posted window's 20:00 end stays wider, so this is ``t_max + period``.
+        "end_ts": et_ts(2024, 1, 11, 19, 5),
     },
 ]
 
@@ -226,17 +239,24 @@ def test_s4_pre_post_entries_match_golden_literal():
 # ── s5: daily-and-coarser, empty, and a load ending exactly at 20:00 ────────
 
 
-def test_s5_daily_and_coarser_empty_and_2000_edge_emit_nothing():
+def test_s5_daily_and_coarser_empty_and_the_2000_edge_shades_its_own_span():
     bars = make_bars(et_ts(2024, 1, 10, 4, 0), et_ts(2024, 1, 10, 23, 55))
     for timeframe in ("1 day", "1 week", "1 month"):
         assert session_bands(bars, timeframe) == []
 
     assert session_bands([], "5 mins") == []
 
+    # D129: the 20:00 bar is inside the overnight window and its own span is
+    # now shaded; the half-open window keeps the next window's zero-width clip
+    # empty (the e > s gate below).
     edge = session_bands(
         make_bars(et_ts(2024, 1, 10, 4, 0), et_ts(2024, 1, 10, 20, 0)), "5 mins"
     )
-    assert [b for b in edge if b["kind"] == "overnight"] == []
+    assert [b for b in edge if b["kind"] == "overnight"] == [{
+        "kind": "overnight",
+        "start_ts": et_ts(2024, 1, 10, 20, 0),
+        "end_ts": et_ts(2024, 1, 10, 20, 5),
+    }]
     assert all(b["end_ts"] > b["start_ts"] for b in edge)
 
 
@@ -327,6 +347,33 @@ def test_r9_live_session_constants_are_the_shipped_literals():
     assert LV.SESSION_Z == -10
 
 
+def test_d129_p32_constants_and_pre_post_windows_are_frozen():
+    """AC-D129.4: kinds, windows, colours, alpha and z are byte-identical."""
+    assert len(LV.SESSION_COLORS) == 3
+    assert LV.SESSION_COLORS["pre"] == "#f59e0b"
+    assert LV.SESSION_COLORS["post"] == "#60a5fa"
+    assert LV.SESSION_COLORS["overnight"] == "#a1a1aa"
+    assert LV.SESSION_POST_COLOR == "#60a5fa"
+    assert LV.SESSION_ALPHA == 0.10
+    assert LV.SESSION_Z == -10
+
+    # A window-bounded fixture: every pre/post band ends on its own window
+    # edge, so the P32 golden list is unchanged by the D129 clip amendment.
+    bars = full_session_fixture("5 mins")
+    live = [band for band in session_bands(bars, "5 mins")
+            if band["kind"] != "overnight"]
+    assert live == [
+        {"kind": "pre", "start_ts": et_ts(2024, 1, 10, 4, 0),
+         "end_ts": et_ts(2024, 1, 10, 9, 30)},
+        {"kind": "post", "start_ts": et_ts(2024, 1, 10, 16, 0),
+         "end_ts": et_ts(2024, 1, 10, 20, 0)},
+        {"kind": "pre", "start_ts": et_ts(2024, 1, 11, 4, 0),
+         "end_ts": et_ts(2024, 1, 11, 9, 30)},
+        {"kind": "post", "start_ts": et_ts(2024, 1, 11, 16, 0),
+         "end_ts": et_ts(2024, 1, 11, 20, 0)},
+    ]
+
+
 def test_r8_js_session_colors_mirror_python():
     out = _run_node({})
     assert out["colors"] == LV.SESSION_COLORS
@@ -342,7 +389,17 @@ def test_r9_session_regions_body_and_signature_are_frozen():
     assert "if not ext_hours or not bars or is_daily_or_coarser(timeframe):" in source
     assert "if _is_futures_symbol(symbol):" in source
     assert "if start_ts <= int(bar.ts) < end_ts:" in source
-    assert "if end <= start or start < 0 or end > n - 1:" in source
+    # D129: the end-edge drop is the one declared revision. The clamp is the
+    # subject; both remaining drops stay and the ``end > n - 1`` drop is gone.
+    # The clamp is the newest bar's right edge in logical-index space
+    # (``indices[-1] + 0.5``), not the bar-count ``n - 0.5``: a within-session
+    # hole makes ``indices[-1] > n - 1``, so a bar-count clamp would truncate
+    # or drop the final band.
+    assert "end = min(end, (indices[-1] if indices else n - 1) + 0.5)" in source
+    assert "if end <= start or start < 0:" in source
+    assert "end > n - 1" not in source
+    assert "0 <= from < to <= indices[-1] + 0.5" in source
+    assert "0 <= from < to <= n - 1" not in source
     assert "SESSION_COLORS.get(kind, SESSION_POST_COLOR)" in source
 
 
@@ -392,11 +449,12 @@ def test_r9_four_docstring_sites_name_the_three_kinds():
 # ── renderer half (P32-02): the band service rendered as engine regions ─────
 #
 # Every case below asserts ``session_regions`` through its inputs and the
-# colour table only: its body and its gates are not edited, so the regions are
-# read off the pure function (and the view that wraps it) exactly as shipped.
-# Fixtures are continuous at the timeframe's own step so the fractional
-# indices stay on the row axis; sparse intra-session bars would hold trading
-# time open and exercise the frozen ``to <= n - 1`` guard instead.
+# colour table; its D129 end clamp is the one declared revision (the coverage
+# gate and the two remaining drops are unchanged), so the regions are read off
+# the pure function (and the view that wraps it). Fixtures are continuous at
+# the timeframe's own step so the fractional indices stay on the row axis;
+# sparse intra-session bars hold trading time open (``indices[-1] > n - 1``)
+# and exercise the ``to <= indices[-1] + 0.5`` bound instead.
 
 BREAK_DAY = 10
 CHART_BACKGROUND = "#141822"
@@ -500,10 +558,16 @@ def build_view(bars, timeframe, tz_offset=0.0, symbol="TEST"):
 
 
 def view_overnight_band(view, period):
-    """The single overnight region's ``(start_ts, end_ts)`` via the view axis."""
-    overnight = [region for region in view.overlays["session"]
-                 if region["kind"] == "overnight"]
-    assert len(overnight) == 1, overnight
+    """The first overnight region's ``(start_ts, end_ts)`` via the view axis.
+
+    A full 04:00-20:00 load now also emits the newest bar's own overnight span
+    (D129); the reported band is the day's main one (the earliest by ``from``).
+    """
+    overnight = sorted(
+        (region for region in view.overlays["session"]
+         if region["kind"] == "overnight"),
+        key=lambda region: region["from"])
+    assert overnight, "no overnight region"
     region = overnight[0]
     return (
         LV.ts_for_fractional_index(
@@ -593,15 +657,18 @@ def test_r3_clipped_edges_are_anchored_and_never_extrapolated():
     midnight = bar_span(et_ts(2024, 1, 10, 0, 0),
                         et_ts(2024, 1, 10, 4, 0), 5)
     morning = LV.session_regions(midnight, midnight, "5 mins", True)
-    assert [row["kind"] for row in morning] == ["overnight"]
+    # D129: the 04:00 bar is inside the pre window and shades its own span.
+    assert [row["kind"] for row in morning] == ["overnight", "pre"]
     assert morning[0]["from"] == 0
+    assert morning[1]["from"] == len(midnight) - 1
+    assert morning[1]["to"] == len(midnight) - 0.5
 
     evening_bars = bar_span(et_ts(2024, 1, 10, 4, 0),
                             et_ts(2024, 1, 10, 23, 55), 5)
     evening = LV.session_regions(evening_bars, evening_bars, "5 mins", True)
     heads = [row for row in evening if row["kind"] == "overnight"]
     assert len(heads) == 1
-    assert heads[0]["to"] == len(evening_bars) - 1
+    assert heads[0]["to"] == len(evening_bars) - 0.5
 
     after_start = bar_span(et_ts(2024, 1, 10, 5, 0),
                            et_ts(2024, 1, 10, 9, 30), 5)
@@ -612,7 +679,7 @@ def test_r3_clipped_edges_are_anchored_and_never_extrapolated():
     for fixture in (midnight, evening_bars, after_start):
         for region in LV.session_regions(fixture, fixture, "5 mins", True):
             assert region["from"] >= 0
-            assert region["to"] <= len(fixture) - 1
+            assert region["to"] <= len(fixture) - 0.5
 
 
 # ── r4: every gate yields nothing; the break yields exactly one region ──────
@@ -641,7 +708,26 @@ def test_r4_every_gate_yields_nothing_and_the_break_is_one_region():
     off_axis += bar_span(et_ts(2024, 1, 10, 19, 0),
                          et_ts(2024, 1, 10, 19, 0), 5)
     assert session_bands(off_axis, "5 mins") != []
-    assert LV.session_regions(off_axis, off_axis, "5 mins", True) == []
+    # D129: a sparse axis's newest bar sits at a logical index well past the
+    # bar count (``indices[-1] == 180`` for 3 bars), so the clamp is the
+    # newest bar's right edge in logical-index space. The pre band ends at its
+    # own 09:30 window edge (interpolated on the axis), and the post band that
+    # covers the 19:00 bar ends at that bar's right edge rather than being
+    # truncated by the bar count or extrapolated one index past the axis.
+    sparse = LV.session_regions(off_axis, off_axis, "5 mins", True)
+    _xs, indices, _cmap = LV.drawing_axis(off_axis, "5 mins", True)
+    assert len(sparse) == 2
+    assert sparse[0]["kind"] == "pre"
+    assert sparse[1]["kind"] == "post"
+    pre_end = LV.fractional_index_for_ts(
+        et_ts(2024, 1, 10, 9, 30), off_axis, "5 mins", True)
+    assert sparse[0]["from"] == 0
+    assert sparse[0]["to"] == pre_end
+    assert pre_end < indices[-1] + 0.5
+    assert sparse[1]["from"] == LV.fractional_index_for_ts(
+        et_ts(2024, 1, 10, 16, 0), off_axis, "5 mins", True)
+    assert sparse[1]["to"] == indices[-1] + 0.5
+    assert all(row["to"] <= indices[-1] + 0.5 for row in sparse)
 
     break_bars = [
         make_bar(et_ts(2024, 1, 10, 19, 55)),

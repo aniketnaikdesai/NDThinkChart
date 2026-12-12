@@ -67,6 +67,16 @@ class TestUpdate:
         AlarmStore.set_price(alarm.id, 104.25)
         assert AlarmStore.load("TEST")[0].price == 104.25
 
+    def test_set_price_rejects_non_positive_and_non_finite(self):
+        """D131/S-P33-20: a level that can never fire is refused."""
+        alarm = add(price=100.0)
+        for bad in (-1, 0, -0.5, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                AlarmStore.set_price(alarm.id, bad)
+            assert AlarmStore.load("TEST")[0].price == 100.0
+        AlarmStore.set_price(alarm.id, 0.5)
+        assert AlarmStore.load("TEST")[0].price == 0.5
+
     def test_set_sound(self):
         alarm = add(sound=True)
         AlarmStore.set_sound(alarm.id, False)

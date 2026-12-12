@@ -337,12 +337,19 @@ def test_P28_T6_04_terminal_stream_recovers_on_reconnect(monkeypatch, qapp):
 
 
 # ---------------------------------------------------------------------------
-# P28-T6-05 / AC-P28-03-1 — the recovery is terminal-only
+# P28-T6-05 / AC-P28-03-1 + P33 AC-D116.2 — FAILED recovers on attach
 # ---------------------------------------------------------------------------
 
 
-def test_P28_T6_05_failed_nonterminal_stream_is_reused_not_reset(
+def test_P28_T6_05_failed_stream_recovers_on_attach(
         monkeypatch, qapp):
+    """P33 (AC-D116.2): FAILED is recovered with the EXHAUSTED mechanics.
+
+    Before P33 the recovery predicate was EXHAUSTED only, so a FAILED stream
+    mid-storm was "reused" by an unrelated attach. D116.2 makes FAILED
+    terminal-like: one fresh subscribe with the budget reset, and the attach
+    still adds its holder (`+= 1`, never a reset).
+    """
     win = _make_window(monkeypatch, qapp)
     _load(win)
     session = win._primary_session
@@ -354,11 +361,11 @@ def test_P28_T6_05_failed_nonterminal_stream_is_reused_not_reset(
     session.prepare_load("5 mins")
     win._attach_live_feed("TEST", None)
 
-    assert len(win.rt_manager.client.rt_subscribes) == subscribes
-    assert win._rt_req_id == req_id
-    assert win._stream_health.retry_attempt == 3   # nothing reset
-    assert win._stream_health.state == StreamState.FAILED
-    assert session._rt_holders == holders + 1      # the ordinary bump
+    assert len(win.rt_manager.client.rt_subscribes) == subscribes + 1
+    assert win._rt_req_id is not None and win._rt_req_id != req_id
+    assert win._stream_health.retry_attempt == 0   # the budget is reset
+    assert win._stream_health.state == StreamState.AWAITING_FIRST_BAR
+    assert session._rt_holders == holders         # recovers in place: no new hold
     win.close()
 
 

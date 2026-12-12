@@ -812,6 +812,56 @@ by no suite here.
 **Stale status cells (this note is the authority):** the `services/` and `ui/` combined rows still show
 their P5/P6 status for the files above; P32 changes them in place without moving any path.
 
+**P33 note (2026-12-12) — D111–D132: adversarial-review close-out; no new production module, one new
+table, one new op kind.** Skeleton re-run against the P32 build tree: **319 code files, 23 test-impact rows**.
+**P33 adds no production module, dependency, engine, renderer, wire version, channel list or settings key.**
+It adds one table (`app_meta`, a one-shot marker store) and one interaction-channel op kind (`price_pin`, the
+replay of the page's durable pin — see `docs/architecture.md` § P33 FI-P33-1). Every annotation above carries
+forward; the generator's slash-suffixed root row was repaired back to the slash-free form the map lint
+requires (the standing generator note still applies).
+
+| Row moved by P33 | What the row now means | Status |
+|---|---|---|
+| `data/bar_aggregator.py` | `UnknownTimeframeError` + a validated constructor; `adopt_period_base` is epoch-guarded with a monotonic merge and a same-row no-op; `push` replaces at an equal `ts` (only `ts <` is stale). `TIMEFRAME_SECONDS` is unchanged and canonical | `[changed in P33]` |
+| `ui/ticker_session.py` | the load's adoption epoch and the `refresh_this_load` partial clause; `_adopt_period_base` is a no-op for a repeated row; `ensure_rt_subscribed` increments in **both** branches and recovers `FAILED`; `aggregator_for` raises for an unknown key; `_evaluate_burst_alarms` is `"1 min"`-only and isolated; every settle path unregisters its reqId; the prime retires/cancels once | `[changed in P33]` |
+| `ui/main_window.py` | `_rt_hold_acquired` (the one latch) gates the switch-away release; no re-acquire inside a tenure; every session retries; the condensed reload recovers a terminal stream; the prefetch is headroom-gated; the prime timeout retires + cancels | `[changed in P33]` |
+| `services/backfill_service.py` | `plan_requests` unions spans and derives each plan's `duration` from the remaining span (ladder = the two families the code already issues) | `[changed in P33]` |
+| `ibkr/pacing.py`, `ibkr/subscription_manager.py` | a rolling one-second send ledger replaces the average-credit formula; the batch is bounded by the window's free units; `replay_all` slices per pass with a resumable pending queue and counts retire/cancel sends | `[changed in P33]` |
+| `services/alarm_monitor.py`, `services/volume_baseline.py` | the monitor uses `"1 min"` throughout; `minutes_for_timeframe` raises `UnknownTimeframeError`; samples are filtered on load and on prime | `[changed in P33]` |
+| `data/db.py` | `app_meta` + the one-shot logged `volume_baseline` purge at DB open (marker in the same transaction); `set_watchlist` validates before writing and wraps the replace | `[changed in P33]` |
+| `data/drawing_store.py`, `data/alarm_store.py` | `delete_group` is one transaction; `set_price` refuses a non-positive/non-finite level | `[changed in P33]` |
+| `services/session_service.py` | the clip ceiling is `t_max + bar_period` for all three kinds (D129/A282); windows, gate, sort, colours unchanged | `[changed in P33]` |
+| `ui/lwc_view.py` | `_study_signature` carries the forming bar's values; `reset_interaction` always publishes one `symbol_change` intent; the band end is clamped to the last bar's right edge; `_on_page_alarm_moved` refuses a non-positive level; `memory_bytes` gains `channel_logs`; the pin report/replay | `[changed in P33]` |
+| `ui/lwc_bridge.py` | per-channel supersession (last replace-all batch; the interaction channel keeps the durable keys only), a bounded replay, a channel-log byte accessor, the `pricePinReported` slot | `[changed in P33]` |
+| `chart_assets/lwc/chart.js`, `chart_assets/lwc/studies.js` | the pin is provider state (no `autoScale: false`); the right scale's `scaleMargins` are saved on the first pin and zeroed while it exists (restored on clear); the provider is re-applied on set/clear and exposed to pane-0 study series; `lwPriceProbe()` reports pin + provider return + option reads + pane height (`chart.panes()[0].getHeight()`) + rendered span | `[changed in P33]` |
+| `ui/watchlist_panel.py` | one reused flash timer per `(row, key)` | `[changed in P33]` |
+| `config/instance_lock.py`, `main.py`, `config/paths.py` | the lock creates its parent and tells contention from a filesystem failure; a DB-open failure is one fatal dialog naming the path and the error with a non-zero exit; `paths` no longer mkdirs at import | `[changed in P33]` |
+| `services/market_calendar.py`, `services/chart_model.py`, `services/time_collapse_service.py`, `services/alarm_service.py`, `ibkr/market_data.py`, `data/models.py`, `data/bar_cache.py`, `config/settings.py`, `ui/lwc_host.py`, `ui/popout_window.py` | **not touched** (frozen inputs) — `session_windows` is not widened, the collapse and `plotted_index_rows` are unchanged, `TIMEFRAME_CONFIG`'s durations/bar sizes do not move, `Bar` gains no field, the pacing tunables are not retuned, and the pop-out's `_hold_acquired` is the latch model only | `[existing]` |
+
+**Test rows / selection for P33.** The phase adds **six** suites — tests/test_p33_data_path.py (P33-1),
+tests/test_p33_rt_holds.py (P33-2), tests/test_p33_page.py (P33-3), tests/test_p33_startup.py (P33-4),
+tests/test_p33_persistence.py and tests/test_p33_fence.py (P33-5) — and edits existing ones, each declared in
+`docs/plan.md` § P33 (the planner-duration assertions, the `"1m"` literals, the pacing-batch extent, the
+`_rt_holders` fixtures, the band clip fixtures **and the frozen-body source pin at
+`test_p32_overnight_band.py:345`**, the channel-log/replay assertions, the `symbol_change`
+emissions, the magnifier release's `autoScale` assertion in `chart_assets/lwc/controls.test.js`, the
+AR-P30-6 prose in `test_d104_stale_claims`, and the schema table set). `tests/d1_span.py`
+remains the only D1 boundary definition and is not edited. Selection hints: `data/bar_aggregator.py` →
+`test_bar_aggregator`, `test_p33_data_path`, `test_d67_forming_candle`, `test_d105_d106_tick_candle`;
+`ui/ticker_session.py` → `test_p33_data_path`, `test_p33_rt_holds`, `test_p33_persistence`,
+`test_d25_alarm_monitor`, the `_rt_holders` group listed in P33-2; `services/backfill_service.py` →
+`test_backfill_service`, `test_d77_d82_d83_planner_identity`, `test_p12_planner_probe`,
+`test_d48_planner_probe`, `test_p19_*`; `services/session_service.py` → `test_session_service`,
+`test_p32_overnight_band`, `test_lwc_overlays`; `ui/lwc_view.py` → `test_lwc_studies`, `test_lwc_overlays`,
+`test_lwc_router_mirror`, `test_p11_symbol_memory`, `test_d104_stale_claims`, `test_p33_page`;
+`ui/lwc_bridge.py` → `test_lwc_bridge`, `test_p11_symbol_memory`, `test_p30_fence`; `chart_assets/lwc/*` →
+the `chart_assets/lwc` node suites (including `volume_scale.test.js`, which is **not** edited) plus
+`test_lwc_studies`/`test_lwc_overlays`; `main.py`/`config/*` → `test_port_guard`, the D95 lock cases,
+`test_qt_app_import_invariant`, `test_p33_startup`; `data/db.py`/stores → `test_db_schema`, `test_alarm_store`,
+`test_drawing_store`, `test_p33_persistence`. **G9–G14 are owner-run and not claimed:** no suite here asserts
+the pin landing, the TWS burst, the prime's completeness, the off-axis switch, an error class or the
+live/history volume scale.
+
 <!-- MAP-SKELETON:BEGIN -->
 ## Module index (generated — do not hand-edit inside the skeleton markers)
 
@@ -823,7 +873,7 @@ their P5/P6 status for the files above; P32 changes them in place without moving
 - `packaging/` — __init__.py
 - `services/` — __init__.py, alarm_monitor.py, alarm_service.py, backfill_service.py, chart_model.py, contract_lookup_service.py, drawing_service.py, gap_vix_service.py, ict_service.py, indicator_service.py, market_calendar.py, md_line_guard.py, option_ladder.py, option_spread_engine.py, session_service.py, sound_service.py, symbol_search.py, time_collapse_service.py, volume_baseline.py
 - `spikes/lwc/` — spike_probe.py
-- `tests/` — conftest.py, test_add_symbol_dialog_d22.py, test_alarm_d21.py, test_alarm_service.py, test_alarm_store.py, test_backfill_progress.py, test_backfill_service.py, test_bar_aggregator.py, test_chart_model.py, test_chart_mouse_router.py, test_chart_view_seam.py, test_contract_lookup_d22.py, test_d101_control_cluster.py, test_d102_d103_surface_state.py, test_d104_stale_claims.py, test_d105_d106_tick_candle.py, test_d107_d109_tick_line.py, test_d10_d13_integration.py, test_d21_flash_lifetime.py, test_d23_nonregression.py, test_d24_9_popout_persistence.py, test_d24_alarm_full_chain.py, test_d24_popouts.py, test_d24_smoke_gate.py, test_d25_alarm_monitor.py … (+195 more)
+- `tests/` — conftest.py, d1_span.py, test_add_symbol_dialog_d22.py, test_alarm_d21.py, test_alarm_service.py, test_alarm_store.py, test_backfill_progress.py, test_backfill_service.py, test_bar_aggregator.py, test_chart_model.py, test_chart_mouse_router.py, test_chart_view_seam.py, test_contract_lookup_d22.py, test_d101_control_cluster.py, test_d102_d103_surface_state.py, test_d104_stale_claims.py, test_d105_d106_tick_candle.py, test_d107_d109_tick_line.py, test_d10_d13_integration.py, test_d21_flash_lifetime.py, test_d23_nonregression.py, test_d24_9_popout_persistence.py, test_d24_alarm_full_chain.py, test_d24_popouts.py, test_d24_smoke_gate.py … (+199 more)
 - `ui/` — __init__.py, add_symbol_dialog.py, alarm_dialog.py, alarm_edit_dialog.py, chart_controls.py, chart_mouse_router.py, chart_view.py, dock_layout.py, drawing_groups_dialog.py, drawing_settings_common.py, drawing_tools.py, horizontal_line_settings_dialog.py, lwc_bridge.py, lwc_host.py, lwc_view.py, main_window.py, option_spreads_panel.py, popout_window.py, studies_dialog.py, ticker_session.py, toast.py, visual_conventions.py, watchlist_panel.py, zone_settings_dialog.py
 - `ui/overlays/` — __init__.py
 
@@ -855,5 +905,5 @@ their P5/P6 status for the files above; P32 changes them in place without moving
 
 ## Graph summary (generated)
 
-- graphify-out/graph.json: 10231 nodes, 22363 edges
+- graphify-out/graph.json: 10684 nodes, 23133 edges
 <!-- MAP-SKELETON:END -->

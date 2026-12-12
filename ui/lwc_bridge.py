@@ -35,10 +35,24 @@ Behaviour:
   so a tick storm crosses at most once per window. ``flush()`` is explicit
   (tests drive it); a ``QTimer`` single-shot is armed as well whenever a Qt
   event loop exists, so production never waits on a manual flush.
-* **replay after ``renderProcessTerminated``** — the full op log (every op
-  ever accepted, in order) is re-emitted exactly once per page-ready
-  transition (recovery included); the JS side applies it idempotently, so
-  the re-rendered series has no duplicated or lost bars.
+* **replay after ``renderProcessTerminated``** — the bar log (every accepted op
+  a later replace has not superseded, in order) is re-emitted exactly once per
+  page-ready transition (recovery included), followed by each channel's
+  retained log (:meth:`LwBridge.send_channel`); the JS side applies it
+  idempotently, so the re-rendered series has no duplicated or lost bars.
+* **bounded channel logs** — ``studies``/``overlays``/``alarms``/``drawings``
+  retain only the last replace-all batch per name, and ``interaction`` only
+  the last op per durable key (router mode, active drawing tool, active group,
+  timezone, price pin) while dropping gesture intents (``symbol_change``,
+  ``zoom``, ``reset_view``). A replay is therefore state, not a re-run of
+  history: it cannot re-fit the viewport or re-arm a stale switch
+  (P33/D122, S-P33-12).
+
+  A drawing drag is not an interaction op: ``drag_drawing`` rides the
+  ``drawings`` channel, is retained there per drawing id, and is
+  replay-idempotent because it carries absolute geometry, not a delta, under
+  the page's ``replaceGeometry``. :meth:`LwBridge.channel_log_bytes` reports
+  the retained size for the view's memory ledger.
 * **backpressure counters from day one** — ``counters()`` reports received /
   queued / coalesced / emitted / emissions / replays / queue-depth-max.
 * **whitespace placeholders** — a candle/volume column may hold ``None`` in a
@@ -83,6 +97,7 @@ page call                    payload keys                 bridge signal
 ``zoomRefused()``            trigger                      ``pageZoomRefused``
 ``keyPressed()``             key                          ``pageKeyPressed``
 ``viewportReport()``         range, following             ``pageViewportReport``
+``pricePinReported()``       range (``{min,max}`` or null) ``pagePricePinReported``
 ============================ ============================ =======================
 
 Mirroring convention follows ``ibkr/bridge.py::IBBridge`` (Qt signals on a
@@ -111,6 +126,31 @@ KNOWN_SERIES = frozenset({"candles", "volume"})
 #: (Q-31). Each channel is an independent replace-all log: bars stay on the
 #: pinned ``opsJson`` transport, everything else crosses here.
 CHANNELS = ("studies", "interaction", "alarms", "drawings", "overlays")
+
+#: Interaction op kinds that carry durable page state (D122/S-P33-12): the
+#: channel log keeps the last op per key, so a page-ready replay restores the
+#: current value once instead of growing with every publish.
+_DURABLE_INTERACTION_KEYS = {
+    "set_timezone": "timezone",
+    "set_active_group": "active_group",
+    "price_pin": "price_pin",
+}
+
+#: Interaction op kinds that are gestures, never state — a one-shot zoom or
+#: reset. They cross once and are never replayed.
+#:
+#: Drawing drags are not interaction ops: ``drag_drawing`` rides the
+#: ``drawings`` channel and is bounded per drawing id there. It is safe to
+#: replay because it carries absolute geometry, not a delta — the page's
+#: ``replaceGeometry`` assigns the op's values and is idempotent, and the op
+#: is a no-op when the drawing id is absent.
+_GESTURE_INTERACTION_OPS = frozenset({"zoom", "reset_view"})
+
+#: Channel op kinds that empty their whole channel. A clear supersedes every
+#: op the log held, so a replay applies the empty state rather than resurrect
+#: superseded rows before it.
+_CHANNEL_CLEAR_ALL = frozenset(
+    {"clear_study", "clear_alarms", "clear_drawings"})
 
 _CANDLE_COLS = ("ts", "open", "high", "low", "close")
 _VOLUME_COLS = ("ts", "value")
@@ -382,6 +422,15 @@ class LwBridge(QObject):
     #: post-update only, AP-P11-3). Payload ``{"range": {"from", "to"},
     #: "following"}`` — the freshest report wins at save time (AR-P11-2).
     pageViewportReport = pyqtSignal(dict)
+    #: D122/S-P33-12: the page's magnifier price pin, reported once per set /
+    #: clear. Payload ``{"range": {"min", "max"} | null}``; the view keeps it
+    #: with its symbol and replays it as one ``price_pin`` interaction op on
+    #: the next page-ready transition.
+    pagePricePinReported = pyqtSignal(dict)
+    #: D122/S-P33-12: emitted immediately before a page-ready replay crosses
+    #: the logs, so the owner can re-arm durable state the replay must carry
+    #: (the page's price pin). The replay itself is unchanged.
+    replayStarting = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -613,8 +662,11 @@ class LwBridge(QObject):
     def send_channel(self, channel: str, ops: list) -> None:
         """Accept ``ops`` for one non-bar channel.
 
-        Every op is logged per channel (the replay source, replace-all by
-        contract), queued in order while the page is not ready, and emitted
+        Every batch is retained under S-P33-12's supersession rule — the last
+        replace-all batch per name for ``studies``/``overlays``/``alarms``/
+        ``drawings``, and the last op per durable key for ``interaction`` —
+        so the replay source is bounded by state, not by publish count. Ops
+        are queued in order while the page is not ready and emitted
         immediately once it is. Unknown channels and non-dict ops raise at
         this boundary; a non-finite number raises inside ``json.dumps``
         (``allow_nan=False``) before anything is emitted. Bars keep their
@@ -632,12 +684,89 @@ class LwBridge(QObject):
         # Encode eagerly so a NaN/inf fails here even while queued, not on
         # the replay path later.
         self._encode_channel(channel, batch)
-        self._channel_logs[channel].extend(batch)
+        self._retain_channel_ops(channel, batch)
         self._counters["channel_received"] += len(batch)
         if not self._ready:
             self._channel_queue.append((channel, batch))
             return
         self._emit_channel(channel, batch)
+
+    @staticmethod
+    def _interaction_state_key(op: dict):
+        """The durable-state key ``op`` belongs to, or ``None`` if it is a gesture.
+
+        Durable keys are the current router mode, the active drawing tool,
+        the active group, the timezone and the price pin (S-P33-12). A
+        ``symbol_change`` intent, a one-shot ``zoom`` and a ``reset_view``
+        are gestures: they cross once and never replay. A drawing drag is
+        not an interaction op at all — ``drag_drawing`` is retained on the
+        ``drawings`` channel per drawing id and is replay-idempotent there
+        (absolute geometry under ``replaceGeometry``).
+        """
+        kind = op.get("op")
+        if kind in _GESTURE_INTERACTION_OPS:
+            return None
+        if kind == "router_mode":
+            if op.get("intent") == "symbol_change":
+                return None
+            return ("router_mode", "tool" if "tool" in op else "mode")
+        key = _DURABLE_INTERACTION_KEYS.get(kind)
+        if key is not None:
+            return (key,)
+        # Unknown kinds are retained by kind: a stale page op must never grow
+        # the replay log, and dropping it silently would lose test/replay
+        # evidence.
+        return (kind,)
+
+    @classmethod
+    def _channel_state_key(cls, channel: str, op: dict):
+        """The replace-all key ``op`` supersedes inside ``channel``.
+
+        ``studies`` and ``overlays`` publish one named replace-all batch per
+        study/overlay; ``alarms`` and ``drawings`` keep one whole-channel
+        batch (plus their preview/selection client state, keyed separately).
+        """
+        kind = op.get("op")
+        if channel == "studies":
+            if kind == "clear_study":
+                return None  # handled by _CHANNEL_CLEAR_ALL
+            return ("study", op.get("kind"))
+        if channel == "overlays":
+            return ("overlay", op.get("name"))
+        if channel == "alarms":
+            if kind in ("set_alarms", "clear_alarms"):
+                return ("alarms",)
+            return ("alarm_preview",)
+        if channel == "drawings":
+            if kind in ("set_drawings", "clear_drawings"):
+                return ("drawings",)
+            return (kind, op.get("id"))
+        return (kind,)
+
+    def _retain_channel_ops(self, channel: str, batch: list) -> None:
+        """Retain ``batch`` by superseding each key it replaces (S-P33-12).
+
+        A clear-all op empties the channel first, so nothing it supersedes
+        can be replayed before it. Interaction ops with a ``None`` key are
+        gestures and are simply not logged.
+        """
+        log = self._channel_logs[channel]
+        for op in batch:
+            if channel == "interaction":
+                key = self._interaction_state_key(op)
+                if key is None:
+                    continue
+                log[:] = [entry for entry in log
+                          if self._interaction_state_key(entry) != key]
+                log.append(op)
+                continue
+            if op.get("op") in _CHANNEL_CLEAR_ALL:
+                log[:] = [op]
+                continue
+            key = self._channel_state_key(channel, op)
+            log[:] = [entry for entry in log
+                      if self._channel_state_key(channel, entry) != key]
+            log.append(op)
 
     @staticmethod
     def _encode_channel(channel: str, ops: list) -> str:
@@ -763,6 +892,17 @@ class LwBridge(QObject):
         """
         self.pageViewportReport.emit(self._payload(payload))
 
+    @pyqtSlot(str)
+    def pricePinReported(self, payload: str = "") -> None:
+        """JS slot: the page's magnifier price pin (D122/S-P33-12).
+
+        Payload ``{"range": {"min", "max"} | null}`` — one JSON string, the
+        mirror of every other Q-20 slot. The pin is durable page state Python
+        cannot otherwise know, so the view keeps it with its symbol and
+        replays it once on the next page-ready transition.
+        """
+        self.pagePricePinReported.emit(self._payload(payload))
+
     # ── recovery / replay ──────────────────────────────────────────────
 
     def replay_log(self) -> list:
@@ -787,6 +927,10 @@ class LwBridge(QObject):
         self._queued.clear()
         self._outbox.clear()
         self._live_buf.clear()
+        # D122/S-P33-12: let the owner re-arm durable page state the replay
+        # must carry (the price pin) before the logs cross. It writes through
+        # ``send_channel``, so the op lands in the channel log below.
+        self.replayStarting.emit()
         self.set_ready(True)
         # One replay per transition, counted even when the log is empty so a
         # transition is always observable in ``counters()``.
@@ -821,6 +965,24 @@ class LwBridge(QObject):
             self._counters["channel_replays"] += 1
 
     # ── backpressure counters (instrumented from day one) ───────────────
+
+    def channel_log_bytes(self) -> int:
+        """Bytes of JSON the five channel replay logs currently hold (D122.1).
+
+        The retained logs are the transport's only state that outlives a
+        crossing, so the view's memory ledger counts them instead of
+        under-reporting traffic. A channel log is O(last batch) per channel
+        after S-P33-12's supersession, so this cannot grow with publishes.
+        """
+        total = 0
+        for ops in self._channel_logs.values():
+            for op in ops:
+                try:
+                    total += len(json.dumps(
+                        op, separators=(",", ":"), allow_nan=False))
+                except (TypeError, ValueError):
+                    total += len(str(op))
+        return total
 
     def counters(self) -> dict:
         """Snapshot of the backpressure counters."""

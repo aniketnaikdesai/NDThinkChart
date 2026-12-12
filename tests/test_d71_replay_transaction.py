@@ -70,13 +70,13 @@ class FakeRtManager:
 
 
 class FakePacing:
-    """The union gate, controllable: a batch of >1 is refused until admitted.
+    """The union gate + rolling ledger, controllable.
 
-    Mirrors PacingManager's contract for the one property the replay needs:
-    an empty reservation (``count <= 0``) never waits, and a batch of exactly
-    one admits its single send by design (an open batch of ``n`` admits ``n``
-    calls, AC-D71.5). A batch is either admissible (0.0) or refused for a
-    reported wait.
+    Mirrors PacingManager's D120 contract for the properties the replay
+    needs: an empty reservation (``count <= 0``) never waits and spends no
+    unit; a non-empty one is admitted only while ``admit`` is true and its
+    free units cover it. A slice is chosen from ``generic_free_units`` and
+    the RT slots from ``realtime_available_slots``.
     """
 
     def __init__(self, *, admit: bool, generic_wait: float = 0.0,
@@ -91,8 +91,14 @@ class FakePacing:
         self.rt_counts.append(int(n))
         return self.rt_wait if n > 0 else 0.0
 
+    def realtime_available_slots(self) -> int:
+        return 0 if self.rt_wait > 0 else 10 ** 6
+
+    def generic_free_units(self) -> int:
+        return 10 ** 6 if self.admit else 0
+
     def generic_wait_for_batch(self, n: int) -> float:
-        if n <= 1:
+        if n <= 0:
             return 0.0
         return 0.0 if self.admit else self.generic_wait
 
@@ -348,7 +354,10 @@ def test_P26_T1_AC4_pairs_and_one_rebind_per_entry_with_budgets_open(
     assert [name for name, _new in rebinds] == ["rt", "opt1", "opt2"]
     assert len(rebinds) == 3                  # exactly one rebind per entry
     assert len({new for _old, new in pairs}) == 3
-    assert pacing.batch_counts == [2]         # generic_n excludes the RT entry
+    # D120: the reservation covers the send units, not the entry count: the
+    # two generic reissues (2) plus the three retire/cancel sends (3). The RT
+    # reissue is governed by the realtime budget and spends no generic unit.
+    assert pacing.batch_counts == [5]
 
 
 # ---------------------------------------------------------------------------

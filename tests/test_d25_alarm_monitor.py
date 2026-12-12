@@ -7,7 +7,7 @@ differently to the criteria".
 
 AC→test mapping:
 - AC-D25.1 (headless firing / one RT sub / teardown): the *_d25_1_* tests.
-- AC-D25.2 (no historical requests + 1m-cache seed): *_d25_2_*.
+- AC-D25.2 (no historical requests + 1 min-cache seed): *_d25_2_*.
 - AC-D25.3 (no phantom trigger): *_d25_3_*.
 - AC-D25.4 (re-arm + alarm added while disconnected): *_d25_4_*.
 - AC-D25.5 (regression) is the batch-regression convention (cf.
@@ -28,7 +28,7 @@ from ibkr.client import ConnectionState, DisconnectClass
 
 SYM_MON = "MONA"
 SYM_NOMON = "MONB"
-TF_1M = "1m"
+TF_1M = "1 min"
 BASE_TS = 1_760_000_000
 
 
@@ -120,7 +120,7 @@ def test_d25_1_active_alarms_select_monitored_set():
 
 def test_d25_1_headless_session_monitors(monkeypatch, qapp):
     """AC-D25.1 (Then): exactly one RT subscription exists for X; the
-    headless session has no views and a 1m aggregator."""
+    headless session has no views and a 1 min aggregator."""
     win = _make_window(monkeypatch, qapp)
     try:
         _clear(SYM_MON)
@@ -133,9 +133,9 @@ def test_d25_1_headless_session_monitors(monkeypatch, qapp):
         assert session is not None
         assert session.monitored is True
         assert session.views == []
-        # One RT subscription, 1m aggregator ready.
+        # One RT subscription, 1 min aggregator ready.
         assert session.rt_req_id == 5001
-        assert "1m" in session._aggregators
+        assert TF_1M in session._aggregators
         # Zero historical requests from the headless session — asserted
         # properly in test_d25_2_no_history_and_cache_seed (AC-D25.2).
     finally:
@@ -151,7 +151,7 @@ def test_d25_1_headless_firing_on_push(monkeypatch, qapp):
         _clear(SYM_MON)
         _add_alarm(SYM_MON, 100.5)
 
-        # Seed the 1m cache so prev_price is known.
+        # Seed the 1 min cache so prev_price is known.
         bars = [
             Bar(SYM_MON, TF_1M, BASE_TS - 60, 99.0, 99.5, 98.5, 100.0, 1000.0),
         ]
@@ -164,7 +164,7 @@ def test_d25_1_headless_firing_on_push(monkeypatch, qapp):
         fired = []
         win.toast.show_message = lambda msg: fired.append(msg)
 
-        # Tick across the level (5-sec pushes aggregate to 1m).
+        # Tick across the level (5-sec pushes aggregate to 1 min).
         req_id = session.rt_req_id
         for i, price in enumerate([100.0, 101.0]):
             win._on_realtime_bar(
@@ -248,14 +248,14 @@ def test_d25_1_delete_alarm_tears_down_headless_session(monkeypatch, qapp):
 
 
 # ---------------------------------------------------------------------------
-# AC-D25.2 — no historical requests + 1m-cache seed
+# AC-D25.2 — no historical requests + 1 min-cache seed
 # ---------------------------------------------------------------------------
 
 
 def test_d25_2_no_history_and_cache_seed(monkeypatch, qapp):
     """AC-D25.2: headless monitoring issues ZERO historical-data requests
     (asserted on the session's request registry) and seeds prev_price
-    from the 1m cache."""
+    from the 1 min cache."""
     win = _make_window(monkeypatch, qapp)
     hist_calls: list[tuple] = []
 
@@ -266,7 +266,7 @@ def test_d25_2_no_history_and_cache_seed(monkeypatch, qapp):
     win.md_manager.req_historical_data = _rec_hist
     try:
         _clear(SYM_MON)
-        # Present 1m cache → prev_price must seed from it.
+        # Present 1 min cache → prev_price must seed from it.
         BarCache.save_bars([
             Bar(SYM_MON, TF_1M, BASE_TS - 60, 99.0, 99.5, 98.5, 100.0, 1000.0),
         ])
@@ -283,10 +283,10 @@ def test_d25_2_no_history_and_cache_seed(monkeypatch, qapp):
         assert session._history_req_ids == set(), (
             "the session's history-request registry must stay empty"
         )
-        # Seed came from the 1m cache (not from history/first tick).
+        # Seed came from the 1 min cache (not from history/first tick).
         assert session.last_chart_price == pytest.approx(100.0)
-        # 1m aggregator + one RT subscription (the cache path's companions).
-        assert "1m" in session._aggregators
+        # 1 min aggregator + one RT subscription (the cache path's companions).
+        assert TF_1M in session._aggregators
         assert session.rt_req_id == 5001
     finally:
         _clear(SYM_MON)

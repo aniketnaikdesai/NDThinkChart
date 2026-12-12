@@ -111,10 +111,14 @@ class DrawingStore:
 
     @staticmethod
     def delete_group(group_id: int) -> None:
-        cursor = db.conn.cursor()
-        cursor.execute("UPDATE drawings SET group_id=NULL WHERE group_id=?", (group_id,))
-        cursor.execute("DELETE FROM drawing_groups WHERE id=?", (group_id,))
-        db.conn.commit()
+        # D130/S-P33-19: both statements are one transaction, so a failure on
+        # the second rolls the first back instead of leaving the shared
+        # connection mid-transaction for the next commit() to finish.
+        with db.conn:
+            db.conn.execute(
+                "UPDATE drawings SET group_id=NULL WHERE group_id=?", (group_id,))
+            db.conn.execute(
+                "DELETE FROM drawing_groups WHERE id=?", (group_id,))
 
     # ── Drawings ───────────────────────────────────────────────────────────────
 

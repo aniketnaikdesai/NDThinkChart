@@ -29,6 +29,15 @@ TIMEFRAME_SECONDS: Dict[str, int] = {
 }
 
 
+class UnknownTimeframeError(ValueError):
+    """Raised for a timeframe key outside :data:`TIMEFRAME_SECONDS`.
+
+    P33/D115.2: an aggregator (and the per-minute baseline divisor) must
+    never silently fall back to a 300-second period or a 1.0 divisor for a
+    key it does not know. The caller gets a named, catchable error instead.
+    """
+
+
 @dataclass
 class _AggState:
     """Accumulator for one open candle."""
@@ -144,9 +153,14 @@ class BarAggregator:
         on_bar_update: Optional[Callable[[Bar, bool], None]] = None,
         bar_span_seconds: int = 5,
     ):
+        if timeframe not in TIMEFRAME_SECONDS:
+            raise UnknownTimeframeError(
+                f"unknown timeframe {timeframe!r}; "
+                f"expected one of {sorted(TIMEFRAME_SECONDS)}"
+            )
         self.symbol = symbol
         self.timeframe = timeframe
-        self._period_seconds = TIMEFRAME_SECONDS.get(timeframe, 300)
+        self._period_seconds = TIMEFRAME_SECONDS[timeframe]
         self._on_bar_update = on_bar_update
         # P31 (D106/S-P31-1): the realtime bar span the tick ordering rule
         # compares against (``RT_BAR_SECONDS`` in production). One source —
@@ -173,6 +187,17 @@ class BarAggregator:
         # rendered period row) rather than from live/prime pushes. Only such
         # a state may be dropped by ``drop_period_base``.
         self._state_from_base: bool = False
+        # P33 (D111/S-P33-1): adoption is an epoch fact. The epoch is the
+        # caller's load generation; ``_base_row`` is the six values (period
+        # start + OHLCV) of the row last adopted in ``_base_epoch``. A
+        # repeated row performs no mutation; a different current-period row
+        # over live state merges monotonically. ``refresh_this_load`` is set
+        # by such a merge — a base alone is not a completeness claim
+        # (D111.3). ``_last_pushed_ts`` is never touched here.
+        self._adoption_epoch: int = 0
+        self._base_epoch: int = -1
+        self._base_row: Optional[tuple] = None
+        self.refresh_this_load: bool = False
 
     def period_start(self, ts: int) -> int:
         """Start of the candle period containing ``ts`` (D27.9 priming)."""
@@ -195,33 +220,93 @@ class BarAggregator:
         """True when the open candle was adopted from a rendered period row."""
         return self._state is not None and self._state_from_base
 
-    def adopt_period_base(self, bar) -> None:
-        """Seed the open candle from one rendered calendar-period row.
+    def adopt_period_base(self, bar, *, epoch: int = 0,
+                          merge: bool = False) -> None:
+        """Adopt one rendered calendar-period row under the load's epoch.
 
         S-P25-1: the ``1 week`` / ``1 month`` forming candle is IBKR's own
         aggregation of the open period — the row the chart already renders.
-        Adoption **replaces** the state (it never adds to it, so a base can
-        never double-count bars the row already covers), records
-        ``first_ts = period_start`` (a base covers the head by construction)
-        and deliberately leaves ``_last_pushed_ts`` untouched: a base's data
-        is older than the next live tick and arrival is oldest-first, so the
-        duplicate-bar guard still rejects a redelivered bar (already counted
-        by the base or by the state it replaced) while a genuinely newer
-        tick merges.
+
+        P33 (D111/S-P33-1) makes adoption an **epoch** fact:
+
+        * The same six values adopted in the same ``epoch`` is a no-op — a
+          chunk END that re-reads the row it already admitted never mutates
+          the forming candle (and never regresses a live merge).
+        * An empty state, or the **untouched** base of this epoch, is seeded
+          (replaced) by the row.
+        * A *different* current-period row over any other state merges
+          monotonically: ``open`` from the row, ``high = max``, ``low =
+          min``, ``close`` the row's own, ``volume = max`` — no field moves
+          backwards — and sets ``refresh_this_load``.
+
+        ``first_ts = period_start`` on every path (a period row covers the
+        head by construction). ``_last_pushed_ts`` is deliberately untouched:
+        a base's data is older than the next live tick and arrival is
+        oldest-first, so the duplicate-bar guard still rejects a redelivered
+        bar while a genuinely newer tick merges.
+
+        ``merge`` is the caller's hint that the row is a re-read row; it
+        cannot override the seed rule — an empty state or an untouched base
+        of this epoch is always seeded, and any other state merges.
         """
         ps = _bucket_start(int(bar.ts), self._period_seconds, self.timeframe)
-        self._state = _AggState(
-            symbol=self.symbol,
-            timeframe=self.timeframe,
-            period_start=ps,
-            open=float(bar.open),
-            high=float(bar.high),
-            low=float(bar.low),
-            close=float(bar.close),
-            volume=float(bar.volume),
-            first_ts=ps,
+        row = (
+            ps,
+            float(bar.open),
+            float(bar.high),
+            float(bar.low),
+            float(bar.close),
+            float(bar.volume),
         )
-        self._state_from_base = True
+        if self._base_epoch == epoch and self._base_row == row:
+            # The row this epoch already adopted: no mutation, no callback.
+            return
+        untouched_base = (
+            self._state is not None
+            and self._state_from_base
+            and self._base_epoch == epoch
+            and self._base_row is not None
+            and (
+                self._state.period_start,
+                self._state.open,
+                self._state.high,
+                self._state.low,
+                self._state.close,
+                self._state.volume,
+            ) == self._base_row
+        )
+        if self._state is None or untouched_base:
+            self._state = _AggState(
+                symbol=self.symbol,
+                timeframe=self.timeframe,
+                period_start=ps,
+                open=row[1],
+                high=row[2],
+                low=row[3],
+                close=row[4],
+                volume=row[5],
+                first_ts=ps,
+            )
+            self._state_from_base = True
+        else:
+            # A different current-period row over live/merged state: merge
+            # monotonically. The row's own close is the newest observation;
+            # open comes from the row (the period's own aggregation always
+            # outranks a 5-second bar); high/low/volume never move backwards.
+            state = self._state
+            state.open = row[1]
+            state.high = max(state.high, row[2])
+            state.low = min(state.low, row[3])
+            state.close = row[4]
+            state.volume = max(state.volume, row[5])
+            state.period_start = ps
+            state.first_ts = ps
+            state.open_from_tick = False
+            self._state_from_base = True
+            self.refresh_this_load = True
+        self._adoption_epoch = int(epoch)
+        self._base_epoch = int(epoch)
+        self._base_row = row
         # P31: a rendered period row is not a stream — there is no closed
         # bucket to complete. Only adopt/drop and a bar for the open bucket
         # null the retained slot; a rollover keeps it.
@@ -232,8 +317,13 @@ class BarAggregator:
 
         Only a state adopted from a rendered row is dropped; a candle built
         by live/prime pushes is left alone. ``_last_pushed_ts`` is untouched
-        (the replay guard outlives any adoption).
+        (the replay guard outlives any adoption). P33: the remembered row and
+        the refresh flag die with the base, so a genuinely fresh row can be
+        adopted (and a stale one never re-applies over fresher wave rows).
         """
+        self._base_row = None
+        self._base_epoch = -1
+        self.refresh_this_load = False
         if self._state is not None and self._state_from_base:
             self._state = None
             self._state_from_base = False
@@ -242,8 +332,13 @@ class BarAggregator:
     def push(self, ts: int, o: float, h: float, l: float, c: float, vol: float):
         """Feed one 5-second bar from IBKR into the aggregator.
 
-        Deduplication guard: if the same timestamp has already been pushed
-        (e.g. after a reconnect replay), the bar is skipped.
+        Deduplication guard (P33/D121/S-P33-7): only a bar **older** than the
+        last applied bar (``ts < _last_pushed_ts``) is stale. A bar at the
+        **same** ``ts`` is the priming boundary's completion of the still-open
+        bucket: it *replaces* that bucket's OHLCV (volume replaced, never
+        summed — the primed row already covers the span) and emits with
+        ``is_new=False``. ``_last_pushed_ts`` is left unchanged, so a
+        redelivery of the same completed bar is idempotent.
 
         P31 (D106/S-P31-1): the bucket a bar belongs to is classified three
         ways, not two. ``ps == state.period_start`` merges into the open
@@ -258,13 +353,29 @@ class BarAggregator:
         is ignored: there is no row to correct. The open candle is never
         rolled backwards.
         """
-        if self._last_pushed_ts is not None and ts <= self._last_pushed_ts:
-            return  # skip duplicate / stale bar from replay
+        if self._last_pushed_ts is not None and ts < self._last_pushed_ts:
+            return  # skip a stale bar from replay
         ps = _bucket_start(ts, self._period_seconds, self.timeframe)
         is_new = False
         emit_state: Optional[_AggState]
 
-        if self._state is None:
+        if (self._last_pushed_ts is not None
+                and ts == self._last_pushed_ts
+                and self._state is not None
+                and self._state.period_start == ps):
+            # The priming boundary: a completed bar at the primed/forming
+            # row's own ts replaces its OHLCV (volume replaced, not summed).
+            state = self._state
+            state.open = o
+            state.high = h
+            state.low = l
+            state.close = c
+            state.volume = vol
+            state.open_from_tick = False
+            self._state_from_base = False
+            self._closing = None
+            emit_state = state
+        elif self._state is None:
             is_new = True
             self._state = _AggState(
                 symbol=self.symbol,

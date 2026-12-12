@@ -900,3 +900,50 @@ Build: Status: READY_FOR_REVIEW; review: REVIEW_COMPLETE; findings logged: 0.
 - 8729985 P31 rework: fence allowlist widened to the real delta, phase-agnostic gate probes, replay_sig rename (ESC-146..152)
 - 4c417b6 P31 build: tick-driven forming candle — retained closing bucket, supersede republish, tick-line lease, one log rule (D105-D109)
 - 563532f P31: plan approved after four validation rounds (tick-driven forming candle)
+## P33 — 2026-12-12
+
+Build: Status: READY_FOR_REVIEW; review: REVIEW_COMPLETE; findings logged: 0.
+
+### Done
+- P33-T1 — D111 makes adoption an epoch fact (same-row END is a no-op, different row merges monotonically, refresh_this_load drives the partial marker) and D121 makes push replace the open bucket at an equal ts; new P33 data-path suite and D67 replay re-baseline
+- P33-T2 — Headless monitor now uses canonical "1 min" keys; BarAggregator, aggregator_for and minutes_for_timeframe raise UnknownTimeframeError instead of the 300 s/1.0 fallbacks; baseline samples are per-minute; four legacy suites re-baselined.
+- P33-T4 — D118: plan_requests now unions overlapping/touching spans, then derives each chunk's duration from the remaining span (N S whole minutes under an hour, N D/N Y above; one bar period floor, configured duration ceiling), keeping identity dedup and newest-first order; declared planner suites re-baselined and P33-T4-01..05 added.
+- P33-T5 — D120: generic pacing is a rolling one-second send ledger; replay_all commits one admitted slice per pass, resumes the remainder from _replay_pending via the existing deferral, and books retire/cancel sends inside the same reservation.
+- P33-T6 — Verified the D119 prefetch headroom gate and the D128 reqId-unregister / one capability-guarded cancel on prime timeout and supersede; the task's four-suite test command is green (70 passed). P33-T6-03's named P17/P26 suites do not exist under those names: the run lifecycle suites (d78/d27) do exercise the prime timeout/error settle paths, but not the wave watchdog or the AC-D16.4 shortfall (those live in suites outside this task's test command).
+- P33-T3 — data/db.py gained app_meta and a marker-guarded, single-transaction volume_baseline purge logged once with count+reason; a second open is silent and inert, test_db_schema's table set includes app_meta, and P33-T3-01/02 assert the purge's idempotence and reachability
+- P33-T7 — D113: ˋ_study_signatureˋ now includes the last plotted bar's OHLCV, so an intra-bar tick recomputes the study's last point while an unchanged update still emits zero study ops; four new P33-T7 cases pin AC-D113.1-.4.
+- P33-T8 — P33-08: one per-tenure RT-hold latch in MainWindow, increment-never-assign refcount with FAILED recovery in TickerSession, bounded retry for every session, and coalesced-reload terminal recovery — all 13 declared suites plus the touches-only test_p31_fence pass
+- P33-T9 — D129 rework: session_regions clamps the band end to the newest bar's right edge in logical-index space (indices[-1] + 0.5) instead of the bar-count n - 0.5, with the docstring/comment corrected; the D129 renderer cases now drive the load's real axis and a mid-session-hole case proves the final band is neither truncated nor dropped.
+- P33-T11 — ESC-159 (description-only): dropped the dead 'drag' member from _GESTURE_INTERACTION_OPS and documented drag_drawing as a per-drawing-id, replaceGeometry-idempotent drawings-channel op; no wire change, full P33-T11 suite passes.
+- P33-T12 — D124 pin is provider state with autoscale armed and pane margins saved as a copy, zeroed while pinned and restored on clear (Reset/symbol change/Q-90 cancels); the provider's price range now uses the library's {minValue,maxValue} shape (the rendered-axis case proved the old {min,max} collapsed the scale); studies.js installs the provider on pane-0 series; real-page lwPriceProbe asserts the rendered span within one tick plus autoScale/margins/provider/paneHeight; node magnifier fake records margins and covers the second-pin no-overwrite.
+- P33-T10 — D114: reset_interaction publishes exactly one symbol_change intent on every real switch from any router mode (set_symbol gates it on the existing previous/new_key predicate), so an IDLE switch re-arms the page; same-symbol reloads publish none and a mid-gesture switch stays one op.
+- P33-T14 — D125/D127: instance_lock.acquire creates the lock parent and classifies QLockFile.error() into contention (pid/host + DB_PATH advice) vs a filesystem message naming the lock path and error (no instance claim, no DB_PATH); main() guards DB import/startup_notices/MainWindow with one critical dialog naming the resolved DB path and exception, non-zero exit, no window, finally still unlocks, with the lock acquire kept outside the try; config.paths' import-time mkdir replaced by a deferred ensure_user_data_dir() called inside the guarded block.
+- P33-T13 — WatchlistPanel._flash reuses one QTimer per (row, key) instead of leaking a new child timer per tick, with D123 regression cases added.
+- P33-T15 — Gated TickerSession._evaluate_burst_alarms to BASELINE_TIMEFRAME = "1 min" so exactly one aggregator per session records/evaluates baseline samples; added the D126 cases in tests/test_p33_persistence.py, with the declared d39/d98/d25 suites already using 1 min fixtures.
+- P33-T16 — D130: set_watchlist validates before any statement and runs DELETE+inserts in one ˋwith self.conn:ˋ; DrawingStore.delete_group wraps both statements. D131: the page drag handler and AlarmStore.set_price refuse price <= 0 / non-finite, with the dialog clamp and evaluation rule untouched. (AC-D131.4's dialog case required reading ui/alarm_edit_dialog.py, which the pack did not list.)
+- P33-T17 — Filtered non-numeric/non-finite baseline samples on load and prime and isolated burst evaluation so a baseline failure can never skip a bar's price advance or bar_updated emission; added the three D132 cases.
+- P33-T18 — Phase P33 fence (tests/test_p33_fence.py, 14 cases): all 22 register ids carry severity/mechanism/expected behaviour/an AC; audit ids alias-only; no production placeOrder/cancelOrder/reqGlobalCancel; marker line and Current Tech Stack byte-identical to baseline 2762d0b; D1-D110 unchanged beyond D129's four named amendment lines (amendment + FI-P32-1 supersession asserted); companion sections and every phase Status marker present; graph-declared delta allowlist time-scoped by phase_is_closed; all 11 non-regression ledger rows pinned row by row (none unnamed); map P33 note present, pending_doc_sync absent; G9-G14 named and claimed by no case (AST scan). Note: the inlined plan's ledger rows 5/6 cite AC-D129.3/AC-D117.2 differently from the shipped requirements rows (AC-D129.5 / AC-D117.2+AC-D116.3); the fence pins the shipped record. Pack omission noted: requirements.md/plan.md/architecture.md were not in read_files but the fence must read them; read only, no edits.
+- P33-T19 — Added tests/d1_span.py's amendable-region helper (D1 + every ## Phase P<n>, n >= 32), rewired the three requirements-history gates to it, phase-scoped the P32 allowlist guard with a synthetic-graph mechanism test, and re-baselined the D118 duration and D122 timezone-replay suites.
+- P33-T20 — Verified the prior attempt's edits (final verification only): both stale replay-drop clauses are corrected in ui/lwc_bridge.py's module docstring and tests/test_lwc_bridge.py's P33-T11 comment — the dropped list is exactly symbol_change/zoom/reset_view, while drag_drawing is documented as riding the drawings channel, retained per drawing id, and replay-idempotent under replaceGeometry; guard needle assembled by concatenation, no debug artefacts, docs/plan.md untouched, 3/3 P33-T20 tests pass and the declared suite is green.
+
+### Recent commits (unscoped)
+- 2762d0b P32: grey overnight session band [20:00,04:00) with the pre-D1 gates re-expressed on one D1-boundary helper
+- 5155a8f docs: record the autoscale-provider gotcha (null excludes a series; the option must hold a function)
+- 587d4fb Q-98: phase delta fences are time-scoped — they guard the phase while it is open, not HEAD forever
+- 658a475 Q-97: the price provider forwards to the library's own autoscale when unpinned (a null return excluded the series)
+- d1ce6b6 Q-96 (D5): a tz apply is display state — no viewport write on replay or live flip
+- a90e74a Q-95 (D3): pointer capture keeps a magnifier drag alive when the release leaves the window
+- 598c9fd Q-94 (D4): an explicit zoom cancels a live magnifier selection at the mutators
+- 52e08a2 Q-93: a new symbol is the explicit symbol_change intent, not the absence of a same_symbol directive (fixes S-P21-5 away-landing)
+- 5ab2ae2 Q-91 (D2): per-op and per-stage isolation in the interaction channel loop (206 node tests)
+- bffebc7 Q-90: adversarial page audit — per-op envelope isolation, pin validation, mid-drag cancels (203 node tests)
+- b2e0385 Q-89: never assign a non-function autoscale provider — one callable provider driven by pin state (fixes repeated TypeError)
+- 4c5feac Q-88: magnifier zooms both axes from a rectangle, Reset clears the pin, Esc cancels the drag only
+- 2793766 Q-87: implement the magnifier — ZOOMING suppresses native pan/zoom and drag selects a span to zoom into
+- 9974473 Q-86: control cluster clickable at real DOM order, instrumented presses, price axis re-arms on symbol change
+- 777b4f8 docs: record the two pipeline-tooling fixes (precheck phase-delta, timeline liveness)
+- 9b2f5dd Q-85: the node gate loads every chart_assets/lwc suite (4 -> 9), 178 tests green
+- 181f810 ESC-154: document the tick-driven forming candle and scope the per-symbol feed claim
+- 96c4a16 P31 close-out: changelog, review log, ten escalations addressed
+- 8729985 P31 rework: fence allowlist widened to the real delta, phase-agnostic gate probes, replay_sig rename (ESC-146..152)
+- 4c417b6 P31 build: tick-driven forming candle — retained closing bucket, supersede republish, tick-line lease, one log rule (D105-D109)

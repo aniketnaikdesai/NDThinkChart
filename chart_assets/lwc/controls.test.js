@@ -84,6 +84,14 @@ function boot() {
     range: null,
     calls: [],
     lastRows: [],
+    /* S-P33-13 (D124): the real `options()` answer is the LIVE internal
+     * object. Expose the same `scaleMargins` reference and mutate it in
+     * `applyOptions`, so saving the reference instead of a copy fails the
+     * clear/restore assertions. */
+    scaleMargins: { top: 0.2, bottom: 0.1 },
+    options() {
+      return { autoScale: this.autoScale, scaleMargins: this.scaleMargins };
+    },
     setRows(rows) {
       this.lastRows = (rows || []).filter((row) => row &&
         (typeof row.close === "number" || typeof row.high === "number" ||
@@ -109,9 +117,13 @@ function boot() {
         this.autoScale = true;
         this.recompute();
       } else if (options && options.autoScale === false) {
-        /* Q-90: the real scale honours `autoScale: false` (the magnifier pin
-         * turns autoscale off). Model it so the sequence can be asserted. */
+        /* A user's manual price zoom still freezes the scale. The magnifier
+         * pin no longer does this (P33/D124 keeps autoscale armed). */
         this.autoScale = false;
+      }
+      if (options && options.scaleMargins) {
+        this.scaleMargins.top = Number(options.scaleMargins.top);
+        this.scaleMargins.bottom = Number(options.scaleMargins.bottom);
       }
     },
   };
@@ -652,16 +664,16 @@ test("(i) a drag in ZOOMING narrows both axes and keeps the mode on", () => {
 
   const provider = page.lwHandles().candles._autoscaleProvider;
   assert.equal(typeof provider, "function", "the price axis is pinned");
-  assert.deepEqual(provider().priceRange, { min: 103, max: 104 },
+  assert.deepEqual(provider().priceRange, { minValue: 103, maxValue: 104 },
     "the price range comes from the band's two y values");
 
   const rows = page.lwSnapshot().candles;
   const low = Math.min(...rows.map((row) => row.low));
   const high = Math.max(...rows.map((row) => row.high));
   const pinned = provider().priceRange;
-  assert.ok(pinned.min >= low && pinned.max <= high,
+  assert.ok(pinned.minValue >= low && pinned.maxValue <= high,
     "the pinned band sits inside the loaded prices");
-  assert.ok(pinned.max - pinned.min < high - low,
+  assert.ok(pinned.maxValue - pinned.minValue < high - low,
     "the pin narrows the default autoscaled price range");
 
   assert.equal(page.lwZoomProbe().band, null, "the band clears on release");
@@ -823,7 +835,7 @@ test("(j) a drag starting outside the plot does nothing", () => {
     "no pin: the provider falls back to normal autoscale");
 });
 
-test("(j) Reset clears the price pin and restores autoscale", () => {
+test("(j) Reset restores the saved margins after a second pin", () => {
   const { page, els, rightScale } = boot();
   seedBars(page, 60);
   enterZoom(page);
@@ -833,9 +845,24 @@ test("(j) Reset clears the price pin and restores autoscale", () => {
   els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
   assert.equal(typeof page.lwHandles().candles._autoscaleProvider, "function",
     "the drag pinned the price axis");
+  // S-P33-13: the pin keeps autoscale armed and zeroes the pane margins.
+  assert.equal(rightScale.autoScale, true, "the pin keeps autoscale armed");
+  assert.deepEqual(rightScale.scaleMargins, { top: 0, bottom: 0 },
+    "the pane margins are zeroed while pinned");
+  assert.ok(rightScale.calls.some((options) => options &&
+    options.autoScale === true &&
+    options.scaleMargins && options.scaleMargins.top === 0 &&
+    options.scaleMargins.bottom === 0),
+  "the release applies autoscale + zeroed margins");
 
-  // The user's price view holds the pin (autoscale off) until Reset.
-  rightScale.autoScale = false;
+  // A second pin without a clear must not overwrite the saved pair: the live
+  // margins are already {0, 0}, so saving them again would lose 0.2/0.1.
+  els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
+  els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
+  els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
+  assert.deepEqual(rightScale.scaleMargins, { top: 0, bottom: 0 },
+    "a second pin leaves the margins zeroed");
+
   rightScale.calls.length = 0;
   els["control-reset"].click();
 
@@ -846,7 +873,13 @@ test("(j) Reset clears the price pin and restores autoscale", () => {
     "the provider now returns null — normal autoscale");
   assert.ok(rightScale.calls.some((options) => options &&
     options.autoScale === true), "Reset re-arms price autoscale");
+  assert.ok(rightScale.calls.some((options) => options &&
+    options.scaleMargins && options.scaleMargins.top === 0.2 &&
+    options.scaleMargins.bottom === 0.1),
+  "Reset restores the pair saved on the first pin");
   assert.equal(rightScale.autoScale, true);
+  assert.deepEqual(rightScale.scaleMargins, { top: 0.2, bottom: 0.1 },
+    "the saved pair survived the second pin");
 });
 
 // Q-89 regression: the library CALLS whatever `autoscaleInfoProvider` holds on
@@ -878,7 +911,7 @@ test("(j) every price series keeps a callable provider through pin and Reset", (
     assert.equal(typeof handle._autoscaleProvider, "function",
       "a pin never swaps the option for a non-function");
     assert.deepEqual(handle._autoscaleProvider().priceRange,
-      { min: 103, max: 104 },
+      { minValue: 103, maxValue: 104 },
       "the autoscale pass receives the pinned band");
   }
 
@@ -928,7 +961,7 @@ test("(j) the provider forwards to the library's base implementation when unpinn
     assert.equal(typeof handle._autoscaleProvider, "function",
       "a pin never swaps the option for a non-function");
     const answer = handle._autoscaleProvider(base);
-    assert.deepEqual(answer.priceRange, { min: 103, max: 104 },
+    assert.deepEqual(answer.priceRange, { minValue: 103, maxValue: 104 },
       "pinned: the pin shadows the library's base implementation");
     assert.notDeepEqual(answer, sentinel,
       "pinned: the sentinel is never returned");
@@ -1039,10 +1072,10 @@ test("(B) the installed provider is callable and copes with junk pins", () => {
     "a NaN pin is normal autoscale");
 
   const pinned = probe({ min: 103, max: 104 });
-  assert.deepEqual(pinned.range, { priceRange: { min: 103, max: 104 } });
+  assert.deepEqual(pinned.range, { priceRange: { minValue: 103, maxValue: 104 } });
   for (const handle of priceSeries()) {
     assert.deepEqual(handle._autoscaleProvider(),
-      { priceRange: { min: 103, max: 104 } },
+      { priceRange: { minValue: 103, maxValue: 104 } },
       "the installed provider reads the valid pin");
   }
 
@@ -1068,8 +1101,11 @@ test("(C) a reversed drag is a valid rectangle", () => {
   assert.deepEqual(calls.range, [{ from: 10, to: 20 }],
     "the time span is sorted and applied once");
   assert.deepEqual(page.lwHandles().candles._autoscaleProvider().priceRange,
-    { min: 103, max: 104 }, "the price span is sorted too");
-  assert.equal(rightScale.autoScale, false, "the price scale is pinned");
+    { minValue: 103, maxValue: 104 }, "the price span is sorted too");
+  assert.equal(rightScale.autoScale, true,
+    "the pin keeps autoscale armed (P33/D124)");
+  assert.deepEqual(rightScale.scaleMargins, { top: 0, bottom: 0 },
+    "the pane margins are zeroed while pinned");
 });
 
 // (C) A second pointerup after a valid release is inert.
@@ -1167,8 +1203,10 @@ test("(C) a symbol change while ZOOMING clears the pin and selection", () => {
   els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
   els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
   assert.deepEqual(page.lwHandles().candles._autoscaleProvider().priceRange,
-    { min: 103, max: 104 }, "the first zoom pinned the scale");
-  assert.equal(rightScale.autoScale, false);
+    { minValue: 103, maxValue: 104 }, "the first zoom pinned the scale");
+  assert.equal(rightScale.autoScale, true,
+    "the pin keeps autoscale armed");
+  assert.deepEqual(rightScale.scaleMargins, { top: 0, bottom: 0 });
 
   // A second drag is in flight when the symbol change lands.
   els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
@@ -1232,8 +1270,8 @@ test("(C) a new-symbol replace mid-drag drops the selection and pin", () => {
 });
 
 // (D) The whole price-scale sequence: load autoscales and covers the data,
-// the magnifier disables autoscale, Reset re-arms it, a symbol change re-arms
-// it again.
+// the magnifier pins with autoscale armed and zeroed margins, Reset restores
+// the saved margins, a symbol change restores them again.
 test("(D) the price-scale sequence through load, zoom, Reset and symbol change", () => {
   const { page, els, rightScale } = boot();
   seedBars(page, 60);
@@ -1250,12 +1288,17 @@ test("(D) the price-scale sequence through load, zoom, Reset and symbol change",
   els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
   els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
   els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
-  assert.equal(rightScale.autoScale, false, "a magnifier zoom disables autoscale");
+  assert.equal(rightScale.autoScale, true,
+    "a magnifier zoom keeps autoscale armed");
+  assert.deepEqual(rightScale.scaleMargins, { top: 0, bottom: 0 },
+    "the magnifier zeroes the pane margins");
   assert.deepEqual(page.lwHandles().candles._autoscaleProvider().priceRange,
-    { min: 103, max: 104 });
+    { minValue: 103, maxValue: 104 });
 
   els["control-reset"].click();
   assert.equal(rightScale.autoScale, true, "Reset re-arms autoscale");
+  assert.deepEqual(rightScale.scaleMargins, { top: 0.2, bottom: 0.1 },
+    "Reset restores the saved margins");
   assert.equal(page.lwHandles().candles._autoscaleProvider(), null,
     "Reset drops the pin");
   assert.ok(rightScale.range &&
@@ -1266,7 +1309,10 @@ test("(D) the price-scale sequence through load, zoom, Reset and symbol change",
   els.chart.fire("pointerdown", { clientX: 100, clientY: 100 });
   els.chart.fire("pointermove", { clientX: 200, clientY: 200 });
   els.chart.fire("pointerup", { clientX: 200, clientY: 200 });
-  assert.equal(rightScale.autoScale, false, "the second zoom pins again");
+  assert.equal(rightScale.autoScale, true,
+    "the second zoom pins again with autoscale armed");
+  assert.deepEqual(rightScale.scaleMargins, { top: 0, bottom: 0 },
+    "the second zoom zeroes the margins again");
 
   page.lwApplyChannel("interaction", {
     v: 1,

@@ -20,6 +20,8 @@ EXPECTED_TABLES = {
     "drawing_groups",
     "drawings",
     "studies",
+    # P33 / D115.4: the one-shot marker store (the volume_baseline purge).
+    "app_meta",
 }
 
 #: The three tables D65 dropped; a fresh DB must never create them again.
@@ -30,7 +32,7 @@ _DB_SOURCE = Path(__file__).resolve().parent.parent / "data" / "db.py"
 
 
 def test_fresh_db_creates_full_table_set(tmp_path, monkeypatch):
-    """T26-T01 / P23-T12-AC5: a fresh DB() creates all seven expected tables."""
+    """T26-T01 / P23-T12-AC5: a fresh DB() creates all eight expected tables."""
     db_file = tmp_path / "fresh_schema_test.sqlite3"
     # Route the DB at a throwaway path so nothing touches the shared test DB.
     monkeypatch.setattr(paths, "_DB_FILENAME", str(db_file))

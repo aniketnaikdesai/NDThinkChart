@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections import deque
 from datetime import datetime
@@ -48,7 +49,7 @@ try:
 except ImportError:  # pragma: no cover
     from backports.zoneinfo import ZoneInfo  # type: ignore
 
-from data.bar_aggregator import TIMEFRAME_SECONDS
+from data.bar_aggregator import TIMEFRAME_SECONDS, UnknownTimeframeError
 
 _LOG = logging.getLogger(__name__)
 
@@ -121,8 +122,31 @@ def minutes_for_timeframe(timeframe: str) -> float:
         return MONTH_SESSION_MINUTES
     secs = TIMEFRAME_SECONDS.get(timeframe)
     if not secs:
-        return 1.0
+        # P33/D115.2: never divide by the old silent 1.0 fallback — an
+        # unknown key is a programming error, not a one-minute bar.
+        raise UnknownTimeframeError(f"unknown timeframe {timeframe!r}")
     return secs / 60.0
+
+
+def _finite_samples(raw) -> list[float]:
+    """Keep only finite numeric samples (P33/D132.1, D132.3).
+
+    A corrupt ``samples`` row — ``["x", null, 5, NaN, Infinity]`` — must
+    yield a usable baseline instead of raising inside the bar path, and the
+    same per-element rule guards a primed bar's volume. ``bool`` is excluded
+    although it subclasses ``int``; each survivor is normalised through
+    ``float`` exactly once.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[float] = []
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        as_float = float(value)
+        if math.isfinite(as_float):
+            out.append(as_float)
+    return out
 
 
 # ── Service ──────────────────────────────────────────────────────────────
@@ -264,8 +288,13 @@ class VolumeBaselineService:
         touched: set[int] = set()
         # Oldest-first so the newest 30 survive the cap.
         for bar in bars:
+            # P33/D132.3: the same finite-numeric rule as the load path, so
+            # a corrupt recorded volume is skipped rather than raising here.
+            values = _finite_samples([getattr(bar, "volume", None)])
+            if not values:
+                continue
             tf = getattr(bar, "timeframe", "1 min")
-            per_min = bar.volume / minutes_for_timeframe(tf)
+            per_min = values[0] / minutes_for_timeframe(tf)
             bucket = bucket_for_ts(bar.ts)
             key = (resolved_key, bucket)
             dq = self._samples.setdefault(key, deque(maxlen=N_BASELINE_BARS))
@@ -310,14 +339,18 @@ class VolumeBaselineService:
         )
         for bucket, samples_json in cur.fetchall():
             try:
-                samples = json.loads(samples_json or "[]")
+                raw_samples = json.loads(samples_json or "[]")
             except (ValueError, TypeError):
-                samples = []
+                raw_samples = []
+            # P33/D132.1: a corrupt row is repaired, not raised on. Only
+            # finite numeric samples may enter the deque or the rolling
+            # fallback.
+            samples = _finite_samples(raw_samples)
             dq: deque[float] = deque(maxlen=N_BASELINE_BARS)
             for v in samples[-N_BASELINE_BARS:]:
-                dq.append(float(v))
+                dq.append(v)
                 self._rolling.setdefault(
-                    resolved_key, deque(maxlen=N_BASELINE_BARS)).append(float(v))
+                    resolved_key, deque(maxlen=N_BASELINE_BARS)).append(v)
             self._samples[(resolved_key, int(bucket))] = dq
 
     def _persist_bucket(

@@ -32,7 +32,11 @@ from typing import Callable
 from PyQt6.QtCore import QObject, pyqtSignal as Signal, QTimer
 
 from config import settings
-from data.bar_aggregator import BarAggregator, TIMEFRAME_SECONDS
+from data.bar_aggregator import (
+    BarAggregator,
+    TIMEFRAME_SECONDS,
+    UnknownTimeframeError,
+)
 from data.bar_cache import BarCache
 from data.alarm_store import AlarmStore
 from data.models import Bar
@@ -91,6 +95,14 @@ def _prime_backstop_ms(retry_ms: int) -> int:
 # is based on the period row the chart already renders (weeks anchor to
 # Monday 00:00 ET, months to the calendar boundary — S-P8-2).
 _PERIOD_BASE_TIMEFRAMES = frozenset({"1 week", "1 month"})
+
+# D126 (P33): one designated baseline timeframe per session. Burst baselines
+# are recorded and evaluated from exactly this aggregator, so a wall-clock
+# minute is counted once even while views at other timeframes are open, a
+# coarser bar never contributes its own sample, and opening/closing a pop-out
+# at another timeframe cannot move the persisted median/MAD. ``record`` still
+# normalises by the bar's own timeframe (unchanged D115.3 arithmetic).
+BASELINE_TIMEFRAME = "1 min"
 
 _LOG = logging.getLogger(__name__)
 
@@ -218,6 +230,13 @@ class TickerSession(QObject):
         # ── Data plane (3b-1) ──────────────────────────────────────────
         self._aggregators: dict[str, BarAggregator] = {}
         self._bars: dict[str, list[Bar]] = {}
+        # P33 (D111/S-P33-1): the load's adoption epoch and the
+        # ``(epoch, row)`` last adopted per calendar timeframe. A chunk END
+        # that re-reads the row already adopted in this epoch calls nothing
+        # (no regression of a live-merged forming candle); a different
+        # current-period row merges monotonically in the aggregator.
+        self._adoption_epoch: int = 0
+        self._adopted_base: dict[str, tuple[int, tuple]] = {}
         # S-P25-1/S-P25-3: the wall clock that decides "is this row the
         # current period?" and stamps the forming bar's partial flag. Default
         # ``time.time``; MainWindow wires it at session creation to its
@@ -497,14 +516,23 @@ class TickerSession(QObject):
         PacingExceeded — the caller defers and retries (the view stays
         registered; the retry re-enters here without re-syncing).
 
-        S-P28-15/AC-D90.3: a terminal (EXHAUSTED) stream is recovered by the
-        user's attach — drop the dead line and issue one fresh subscribe with
-        the budget reset before the ordinary refcount bump. The predicate is
-        the terminal state, not ``retry_budget_spent``: a FAILED stream
-        mid-storm is not silently recovered by an unrelated attach.
+        S-P28-15/AC-D90.3/P33 (D116.2): a terminal (EXHAUSTED) **or FAILED**
+        stream is recovered by the user's attach — drop the dead line and
+        issue one fresh subscribe with the budget reset before the ordinary
+        refcount bump. The predicate is the stream state, not
+        ``retry_budget_spent``: a mid-storm FAILED stream is recovered by the
+        next holder attach with the same mechanics as EXHAUSTED.
+
+        P33 (D112.2/S-P33-9): the holder count increments by exactly one in
+        **both** branches (``+= 1``, never ``= 1``) — a fresh subscribe while
+        another holder already exists adds the new holder, it does not reset
+        the count.
         """
         if self._rt_req_id is not None:
-            if self.stream_health.state == StreamState.EXHAUSTED:
+            if self.stream_health.state in (
+                StreamState.EXHAUSTED,
+                StreamState.FAILED,
+            ):
                 # One fresh subscribe, reset budget: the same two mechanics
                 # ``resubscribe_rt`` uses, with the reset this path needs. A
                 # backoff retry never resets (Fix-B), and a PacingExceeded
@@ -517,7 +545,7 @@ class TickerSession(QObject):
             self._sync_tick_line()
             return self._rt_req_id
         self._subscribe_rt()
-        self._rt_holders = 1
+        self._rt_holders += 1
         self._sync_tick_line()
         return self._rt_req_id
 
@@ -547,6 +575,31 @@ class TickerSession(QObject):
             )
         view.set_alarms(self._alarms)
 
+    def _retire_prime_request(self) -> None:
+        """Retire an outstanding priming request exactly once (D128/S-P33-8).
+
+        Every supersede path (a new load, teardown, a transport drop) and the
+        prime-timeout backstop funnel here before the id is cleared: the
+        reqId's routing entry is dropped and exactly one capability-guarded
+        ``cancel_historical_data`` is issued. The guard tolerates a client
+        that has no cancel method (the pinned ibapi surface is not assumed).
+        """
+        req_id = self._prime_req_id
+        if req_id is None:
+            return
+        self._host._unregister_req_id(req_id)
+        cancel = getattr(self._host.md_manager, "cancel_historical_data", None)
+        if cancel is not None:
+            try:
+                cancel(req_id)
+            except Exception as exc:
+                # Q-43: a dying transport still never blocks the retire.
+                _LOG.debug(
+                    "Prime cancel best-effort failed for %s reqId=%s: %s: %s",
+                    self.symbol, req_id, type(exc).__name__, exc,
+                )
+        self._prime_req_id = None
+
     def _clear_prime_state(self) -> None:
         """Drop every aggregator-priming marker for this session.
 
@@ -560,7 +613,10 @@ class TickerSession(QObject):
         ``_prime_retry_pending`` and its args are gone.
         P7-W2 (S-P7-4): a held prime reservation is dropped with the rest of
         the priming state — the session yields the shared interval gate.
+        P33/D128 (S-P33-8): an outstanding issued prime is retired (routing +
+        one guarded cancel) before the id is cleared.
         """
+        self._retire_prime_request()
         self._prime_timer.stop()
         self._prime_req_id = None
         self._prime_period_start = None
@@ -591,6 +647,10 @@ class TickerSession(QObject):
     # ── Bars / aggregators (data plane) ────────────────────────────────
 
     def aggregator_for(self, timeframe: str) -> BarAggregator:
+        # P33/D115.2: an unknown key raises the named error — never a silent
+        # 300-second aggregator.
+        if timeframe not in TIMEFRAME_SECONDS:
+            raise UnknownTimeframeError(f"unknown timeframe {timeframe!r}")
         agg = self._aggregators.get(timeframe)
         if agg is None:
             agg = BarAggregator(
@@ -632,6 +692,14 @@ class TickerSession(QObject):
         bucket equals the current period under ``_wall_now``; any other last
         row drops a base-derived state so a stale base can never be re-applied
         over fresher wave rows.
+
+        P33 (D111/S-P33-1): adoption is an **epoch** fact. ``prepare_load``
+        opens a load's epoch; the row adopted in it is remembered. A chunk
+        END whose last row equals the remembered row calls **nothing** — the
+        live-merged forming candle is never regressed and repeated ENDs are
+        idempotent (D111.1/.4). A *different* current-period row is handed to
+        the aggregator as a monotonic merge (D111.2), which also marks the
+        current-period row refreshed for this load (D111.3).
         """
         if timeframe not in _PERIOD_BASE_TIMEFRAMES:
             return
@@ -640,17 +708,37 @@ class TickerSession(QObject):
             return
         if not bars:
             agg.drop_period_base()
+            self._adopted_base.pop(timeframe, None)
             return
         last = bars[-1]
         try:
             row_period = agg.period_start(int(last.ts))
             current_period = agg.period_start(int(self._wall_now()))
+            row = (
+                int(last.ts),
+                float(last.open),
+                float(last.high),
+                float(last.low),
+                float(last.close),
+                float(last.volume),
+            )
         except (TypeError, ValueError):
             return
-        if row_period == current_period:
-            agg.adopt_period_base(last)
-        else:
+        if row_period != current_period:
             agg.drop_period_base()
+            self._adopted_base.pop(timeframe, None)
+            return
+        remembered = self._adopted_base.get(timeframe)
+        if (remembered is not None
+                and remembered[0] == self._adoption_epoch
+                and remembered[1] == row):
+            # The re-read row is the one this load already adopted: no
+            # mutation, no adoption call at all (AC-D111.1/.4).
+            return
+        merge = (remembered is not None
+                 and remembered[0] == self._adoption_epoch)
+        agg.adopt_period_base(last, epoch=self._adoption_epoch, merge=merge)
+        self._adopted_base[timeframe] = (self._adoption_epoch, row)
 
     def _append_bar(self, timeframe: str, bar: Bar, is_new_candle: bool) -> None:
         """Fold an aggregated bar into the series: a ``ts``-keyed upsert.
@@ -975,7 +1063,12 @@ class TickerSession(QObject):
             self._wave_extended_hours,
         )
         bar.partial = bool(
-            first_open is not None and agg.covering_since > first_open
+            (first_open is not None and agg.covering_since > first_open)
+            # P33 (D111.3/S-P33-1): a base alone is not a completeness claim.
+            # Until this load's wave re-reads the current-period row (a merge
+            # sets ``refresh_this_load``), the forming candle carries the
+            # marker even though the base's first_ts sits at the period start.
+            or (agg.has_period_base and not agg.refresh_this_load)
         )
 
     def _on_aggregated_bar(self, bar: Bar, is_new_candle: bool) -> None:
@@ -1009,7 +1102,18 @@ class TickerSession(QObject):
                 monitor.on_alarm_changed()
         # D39: volume-burst evaluation on the same per-push path.
         if not self.monitoring_paused:
-            self._evaluate_burst_alarms(bar, is_new_candle)
+            # P33/D132.2: a baseline failure (corrupt row, priming, stats)
+            # must never skip this bar's price advance or fan-out. Isolate
+            # it exactly like the trigger-persistence path above.
+            try:
+                self._evaluate_burst_alarms(bar, is_new_candle)
+            except Exception as exc:
+                _LOG.warning(
+                    "Volume burst evaluation failed for %s "
+                    "timeframe=%s ts=%s: %s: %s",
+                    self.symbol, bar.timeframe, bar.ts,
+                    type(exc).__name__, exc,
+                )
         self._last_chart_price = bar.close
         self.bar_updated.emit(bar, is_new_candle)
 
@@ -1119,7 +1223,14 @@ class TickerSession(QObject):
         accumulating) but only *completed* bars are recorded into the
         baseline: when a new candle starts, the previous bar for that
         timeframe is complete.
+
+        D126 (P33): only the designated ``BASELINE_TIMEFRAME`` aggregator may
+        record or evaluate. Every other open timeframe is a no-op here, so
+        one wall-clock minute is one sample however many views are open and
+        a pop-out at another timeframe cannot move the persisted baseline.
         """
+        if bar.timeframe != BASELINE_TIMEFRAME:
+            return
         burst_alarms = [
             a for a in self._alarms
             if a.kind == "volume_burst" and a.active and not a.triggered
@@ -1226,7 +1337,13 @@ class TickerSession(QObject):
 
         Fresh aggregator for the timeframe, no live bar observed yet
         (D27.1), and alarms reloaded from the store.
+
+        P33 (D111/S-P33-1): a load also opens a new adoption epoch — the
+        old epoch's remembered rows can no longer suppress or seed an
+        adoption on the fresh aggregator.
         """
+        self._adoption_epoch += 1
+        self._adopted_base.pop(timeframe, None)
         self.reset_aggregator(timeframe)
         self._rt_seen = False
         # Q-12: a reload supersedes the previous load's priming state — its
@@ -1243,6 +1360,10 @@ class TickerSession(QObject):
 
     def reset_aggregator(self, timeframe: str) -> BarAggregator:
         """Create a fresh aggregator for the timeframe, replacing any."""
+        # P33 (D111): a fresh aggregator holds no adopted row, so the
+        # remembered adoption for this timeframe must not suppress the next
+        # set_bars replacement.
+        self._adopted_base.pop(timeframe, None)
         agg = BarAggregator(
             symbol=self.symbol,
             timeframe=timeframe,
@@ -1491,6 +1612,9 @@ class TickerSession(QObject):
         # Post-issue rule (P7-W2): the cancelled issue keeps its pacing slot
         # — refund nothing.
         # 2. Drop the old reqId and its per-chunk state.
+        # P33/D128 (S-P33-8): the cancel settles the old reqId — its routing
+        # entry returns to baseline before the re-issue registers a new one.
+        self._host._unregister_req_id(req_id)
         self._history_req_ids.discard(req_id)
         self._req_to_plan.pop(req_id, None)
         self._history_req_last_activity.pop(req_id, None)
@@ -1853,6 +1977,9 @@ class TickerSession(QObject):
         a wave member persists + renders its chunk, and the last member
         triggers host finalization."""
         if self._prime_req_id is not None and req_id == self._prime_req_id:
+            # P33/D128 (S-P33-8): the prime settled normally — its routing
+            # entry returns to baseline before the id is cleared.
+            self._host._unregister_req_id(req_id)
             self._prime_req_id = None
             self._prime_period_start = None
             self._prime_timer.stop()
@@ -1860,6 +1987,9 @@ class TickerSession(QObject):
             return
         if not self._history_event_accepted(req_id):
             return
+        # P33/D128 (S-P33-8): a wave member's END is a settle — unregister its
+        # routing entry so the table returns to its pre-wave size.
+        self._host._unregister_req_id(req_id)
         self._history_req_ids.discard(req_id)
         self._req_to_plan.pop(req_id, None)
         # P17-T1: the reqId left the wave — drop its silence stamp.
@@ -1890,6 +2020,9 @@ class TickerSession(QObject):
                 "Aggregator priming request %s failed [%s]: %s",
                 req_id, code, msg,
             )
+            # P33/D128 (S-P33-8): the prime's error is a settle — its routing
+            # entry returns to baseline before the id is cleared.
+            self._host._unregister_req_id(req_id)
             self._prime_req_id = None
             self._prime_period_start = None
             self._prime_timer.stop()
@@ -1922,6 +2055,9 @@ class TickerSession(QObject):
                 # twice in the in-memory wave record.
                 self._surrender_chunk_bars(req_id)
                 plan = self._req_to_plan.pop(req_id, None)
+                # P33/D128 (S-P33-8): the failed issue settles — its routing
+                # entry is gone before the retry registers a new reqId.
+                self._host._unregister_req_id(req_id)
                 self._history_req_ids.discard(req_id)
                 # P17-T1: the reqId left the wave — drop its silence stamp.
                 self._history_req_last_activity.pop(req_id, None)
@@ -1955,6 +2091,9 @@ class TickerSession(QObject):
             # with the verbatim AC-D16.4 shortfall (no dead realtime reqIds).
             if code == 200:
                 self._contract_rejected_200 = True
+            # P33/D128 (S-P33-8): a failed wave member is a settle — its
+            # routing entry returns to baseline.
+            self._host._unregister_req_id(req_id)
             self._history_req_ids.discard(req_id)
             self._req_to_plan.pop(req_id, None)
             # P17-T1: the reqId left the wave — drop its silence stamp.

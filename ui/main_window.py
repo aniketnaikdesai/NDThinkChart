@@ -1040,6 +1040,14 @@ class MainWindow(QMainWindow):
         self._superseded_history_windows: list[set[int]] = []
         self._superseded_history_reqs: set[int] = set()
         self._primary_session: TickerSession | None = None
+        # P33 (D112/D117/S-P33-9): the ONE acquisition latch for the main
+        # chart's realtime hold. Set only where ``ensure_rt_subscribed()``
+        # returned (the subscribe succeeded); cleared only where that hold is
+        # released. It is the pop-out's ``_hold_acquired`` model applied to
+        # the window: the switch/close release consults it, so a load that
+        # exited on a no-hold path never releases another owner's line, and a
+        # same-tenure reload neither re-attaches nor adds a hold.
+        self._rt_hold_acquired: bool = False
         # D24: open pop-out windows (capped at MAX_POPOUTS).
         self._popouts: list = []
         # D25: headless alarm monitor (wired to the session registry).
@@ -1219,6 +1227,9 @@ class MainWindow(QMainWindow):
             return
         if self._primary_session is session:
             self._primary_session = None
+            # P33 (D112/D117): a torn-down primary session can no longer back
+            # a held line; drop the latch with it so the next attach acquires.
+            self._rt_hold_acquired = False
         # P14-T1 (S-P14-1): teardown cancels the session's wave — a live
         # indicator for that wave dies with it, exactly once. A session with
         # no wave never touches the indicator. Reads only pre-existing
@@ -1632,6 +1643,12 @@ class MainWindow(QMainWindow):
         except Exception:
             _LOG.warning("maybe_prefetch: cache read failed for %s [%s]",
                          symbol, timeframe)
+            return False
+        # P33/D119 (S-P33-5): a cache already at the retention floor has no
+        # headroom — a prefetch could only fetch what the finalise immediately
+        # prunes, so nothing is planned and the next settle re-arms nothing.
+        # The gate sits ahead of the planner consult below by design.
+        if len(cached or []) >= floor_bar_budget(timeframe, extended_hours):
             return False
         cached_ts: list[int] = []
         for bar in cached or []:
@@ -2932,11 +2949,14 @@ class MainWindow(QMainWindow):
             return
         session.stream_health.mark_failed(code, message)
         _LOG.warning("Realtime stream failed [%s]: %s", code, message)
-        # Badge + retry scheduling are primary-chart concerns; a background
-        # session just records the FAILED health for its views.
-        if session is self._primary_session:
-            if session.stream_health.retry_budget_spent:
-                session.stream_health.mark_exhausted()
+        primary = session is self._primary_session
+        # P33 (D116.1/S-P33-10): the bounded retry is scheduled for EVERY
+        # session — a background stream that fails once must not go
+        # silent-dead (a headless monitor would evaluate nothing). Only the
+        # badge and the "retrying…"/terminal status lines are primary-only.
+        if session.stream_health.retry_budget_spent:
+            session.stream_health.mark_exhausted()
+            if primary:
                 self._update_stream_badge()
                 self.status_bar.showMessage(
                     f"{session.symbol} — realtime stream stopped after "
@@ -2944,31 +2964,68 @@ class MainWindow(QMainWindow):
                     "for a reconnect.",
                     15000,
                 )
-                return
+            return
+        if primary:
             self._update_stream_badge()
             self.status_bar.showMessage(
                 f"Realtime stream failed [{code}]: {message} — retrying…",
                 15000,
             )
-            self._schedule_rt_retry()
-        else:
-            self.status_bar.showMessage(
-                f"{session.symbol} realtime stream failed [{code}]: {message}",
-                15000,
-            )
+        self._schedule_rt_retry(session)
 
-    def _schedule_rt_retry(self) -> None:
-        """D27.4/S-P28-12: schedule a backoff retry of the failed RT sub.
+    def _schedule_rt_retry(self, session: TickerSession | None = None) -> None:
+        """D27.4/S-P28-12/P33 (D116.1): schedule a backoff retry of the failed
+        RT sub.
 
         A scheduled retry is never moved: restarting an active single-shot
         timer would starve it (an error storm arriving faster than the delay
         means the retry never fires), and counting the attempt again would
         inflate the budget. The pending timer already owns that one attempt.
+
+        The primary session's retry rides the window-level timer exactly as
+        before. A background (pop-out-only / headless-monitored) session gets
+        its own bounded single-shot target, so every session retries without
+        touching the primary's deadline.
         """
-        if self._rt_retry_timer.isActive():
+        if session is None:
+            session = self._primary_session
+        if session is None:
             return
-        delay_s = self._stream_health.next_retry_delay_s()
-        self._rt_retry_timer.start(int(delay_s * 1000))
+        if session is self._primary_session:
+            if self._rt_retry_timer.isActive():
+                return
+            delay_s = session.stream_health.next_retry_delay_s()
+            self._rt_retry_timer.start(int(delay_s * 1000))
+            return
+        delay_s = session.stream_health.next_retry_delay_s()
+        QTimer.singleShot(
+            int(delay_s * 1000),
+            lambda s=session: self._retry_session_rt(s),
+        )
+
+    def _retry_session_rt(self, session: TickerSession) -> None:
+        """P33 (D116.1): the bounded retry for a non-primary session.
+
+        Same shape as ``_retry_rt_subscribe`` (state- and transport-gated, one
+        fresh subscribe, never a budget reset), but it never speaks: the badge
+        and the retrying…/terminal lines stay primary-only.
+        """
+        if self._sessions.get(session.symbol.upper()) is not session:
+            return
+        health = session.stream_health
+        if health.state != StreamState.FAILED:
+            return
+        if not self._transport_ready():
+            return
+        try:
+            session.resubscribe_rt()
+        except PacingExceeded as e:
+            QTimer.singleShot(
+                int(e.wait_seconds * 1000),
+                lambda s=session: self._retry_session_rt(s),
+            )
+        except IBKRNotReady:
+            return
 
     def _rearm_rt_recheck(self) -> None:
         """Re-arm the retry callback without spending a retry attempt.
@@ -3446,14 +3503,41 @@ class MainWindow(QMainWindow):
             # up with its elapsed baseline unreset (no cancel, no new stamp;
             # the refresh below is a pure read of the running baseline).
             self._refresh_backfill_indicator(new_session)
+            # P33 (D116.3/S-P33-10): a terminal stream with no live line is
+            # recovered by the coalesced reload through the ordinary attach
+            # path — still cancelling nothing, re-planning nothing and issuing
+            # no wave request. (With the latch set, the attach path recovers
+            # in place without adding a hold; with it unset it takes the
+            # ordinary first hold.)
+            if (
+                new_session._rt_req_id is None
+                and new_session.stream_health.state in (
+                    StreamState.FAILED,
+                    StreamState.EXHAUSTED,
+                )
+            ):
+                self._attach_live_feed(
+                    symbol,
+                    new_session._wave_contract
+                    or get_contract_for_symbol(symbol),
+                )
             return
         if old_session is not None and old_session is not new_session:
-            old_session.release_rt()
+            # P33 (D112.1/D112.3/S-P33-9): the switch-away release is licensed
+            # by the latch. A load that exited on a no-hold path (contract
+            # rejected, transport not ready, PacingExceeded) never acquired
+            # this window's hold, so it must not release another owner's —
+            # e.g. a pop-out's line on a deferred main attach.
+            if self._rt_hold_acquired:
+                self._rt_hold_acquired = False
+                old_session.release_rt()
             old_session.detach_view(self.chart_panel)
         # D27.9: a previous load's priming is stale now — its late responses
         # are ignored (reqId no longer matches) and the timer is disarmed.
         # D28.2: priming lives on the session.
-        new_session._prime_req_id = None
+        # P33/D128 (S-P33-8): the supersede path retires the request — routing
+        # unregistered and one guarded cancel issued before the id is cleared.
+        new_session._retire_prime_request()
         new_session._prime_symbol = ""
         new_session._prime_timer.stop()
 
@@ -3642,6 +3726,23 @@ class MainWindow(QMainWindow):
         if not self._transport_ready():
             session._rt_attach_pending = True
             return
+        # P33 (D112.5/D117.1/S-P33-9): one hold per session tenure. Once this
+        # window's attach returned, a reload of the same tenure neither
+        # re-attaches nor adds a hold. A terminal (FAILED/EXHAUSTED) stream is
+        # the one exception — the reload recovers it in place (D116.2/.3)
+        # without acquiring a second hold. The derived tick line is still
+        # re-assessed (D107's lease follows the hold, not a new subscribe).
+        if getattr(self, "_rt_hold_acquired", False):
+            primary = getattr(self, "_primary_session", None)
+            if primary is None or primary is session:
+                if session.stream_health.state in (
+                    StreamState.FAILED,
+                    StreamState.EXHAUSTED,
+                ):
+                    self._recover_rt_in_place(symbol, contract)
+                else:
+                    session._sync_tick_line()
+                return
         try:
             session.ensure_rt_subscribed()
         except PacingExceeded as e:
@@ -3654,10 +3755,41 @@ class MainWindow(QMainWindow):
                 lambda: self._retry_attach_live_feed(symbol, contract),
             )
             return
+        # P33 (D112.1/S-P33-9): the latch is set ONLY on the path where
+        # ``ensure_rt_subscribed()`` returned — never on a no-hold exit.
+        self._rt_hold_acquired = True
         # S-P28-1: the owed attach has been paid.
         session._rt_attach_pending = False
         # D27.4: new subscription -> awaiting first bar; disarm any retry
         # timer left over from a previous load/failure.
+        self._rt_retry_timer.stop()
+        self._update_stream_badge()
+
+    def _recover_rt_in_place(self, symbol: str, contract) -> None:
+        """P33 (D116.2/.3): recover a terminal stream without a new hold.
+
+        The window already owns the tenure's one hold, so this is the
+        ``ensure_rt_subscribed`` recovery mechanics minus the refcount bump:
+        drop the dead line and issue one fresh subscribe with the budget
+        reset. Used by a same-tenure reload (the coalesced branch calls the
+        attach path; a plain reload reaches ``_attach_live_feed`` the same
+        way).
+        """
+        session = self.get_or_create_session(symbol)
+        try:
+            session._unsubscribe_rt()
+            session._subscribe_rt(reset_backoff=True)
+        except PacingExceeded as e:
+            self.status_bar.showMessage(
+                f"Realtime pacing-limited, retrying in {e.wait_seconds:.0f}s…",
+                15000,
+            )
+            QTimer.singleShot(
+                int(e.wait_seconds * 1000),
+                lambda: self._retry_attach_live_feed(symbol, contract),
+            )
+            return
+        session._rt_attach_pending = False
         self._rt_retry_timer.stop()
         self._update_stream_badge()
 
@@ -4256,7 +4388,10 @@ class MainWindow(QMainWindow):
 
     def _on_session_prime_timeout(self, session: TickerSession) -> None:
         # Backstop: priming never answered — fail open to the live feed.
-        session._prime_req_id = None
+        # P33/D128 (S-P33-8): retire the request first — routing entry
+        # unregistered and exactly one capability-guarded cancel issued
+        # before the id is cleared.
+        session._retire_prime_request()
         session._prime_timer.stop()
         self._on_session_prime_complete(session)
 
@@ -5543,6 +5678,7 @@ class MainWindow(QMainWindow):
             session._history_generation += 1
             session.teardown()
         self._primary_session = None
+        self._rt_hold_acquired = False
         # P14-W2 (S-P14-2): teardown cancels every wave — the indicator for
         # any of them clears exactly once here.
         self.clear_backfill_indicator()

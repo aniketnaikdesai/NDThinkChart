@@ -201,6 +201,10 @@ def test_p2_t29_t31_remove_clear_and_uninterrupted_flash(tmp_path, qapp):
         panel.add_symbol("AAPL", object())
         panel._flash(0, "last", GREEN)
         assert _bg(panel, 0, "last") == GREEN.name()
+        # D123: a repeated flash restarts the same timer object.
+        first_timer = panel._flash_timers[(0, "last")]
+        panel._flash(0, "last", GREEN)
+        assert panel._flash_timers[(0, "last")] is first_timer
         _spin(qapp, 600)
         assert _bg(panel, 0, "last") == DEFAULT_BG
     finally:

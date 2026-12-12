@@ -23,7 +23,7 @@ from data.models import Alarm, Bar
 SYM = "P9T1A"
 SYM_BURST = "P9T1B"
 SYM_RETRY = "P9T1C"
-TF = "1m"
+TF = "1 min"
 BASE_TS = 1_760_000_000
 
 

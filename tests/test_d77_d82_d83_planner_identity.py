@@ -17,8 +17,8 @@ another:
   ET) daily bar is present.
 
 The suite is pure: no Qt, no DB, no clock — every timestamp is injected, and the
-expected chunk arithmetic is written here (the pre-change rule) rather than
-imported from the module under test.
+expected chunk arithmetic (including the D118 span-derived duration ladder) is
+written here rather than imported from the module under test.
 """
 
 from __future__ import annotations
@@ -101,10 +101,40 @@ def _pre_change_anchors(spans, chunk_seconds: int) -> list[int]:
     return anchors
 
 
-def _coverage(plans, chunk_seconds: int) -> list[tuple[int, int]]:
+def _coverage(plans) -> list[tuple[int, int]]:
     """Each plan's requested interval ``[anchor - duration, anchor]``."""
-    return [(_parse_end(p.endDateTime) - chunk_seconds, _parse_end(p.endDateTime))
-            for p in plans]
+    return [
+        (_parse_end(p.endDateTime) - _duration_seconds(p.duration),
+         _parse_end(p.endDateTime))
+        for p in plans
+    ]
+
+
+def _duration_seconds(duration: str) -> int:
+    """Parse an IBKR duration string exactly as the planner emits it."""
+    magnitude, unit = duration.split()
+    factor = {"S": 1, "D": 86_400, "Y": 365 * 86_400}[unit]
+    return int(magnitude) * factor
+
+
+def _ladder_duration(
+    remaining_seconds: int, period_seconds: int, ceiling_duration: str
+) -> str:
+    """The smallest legal duration covering ``remaining_seconds`` (D118).
+
+    Written here from the contract, never imported from the module under test.
+    """
+    ceiling_seconds = _duration_seconds(ceiling_duration)
+    required = max(remaining_seconds, period_seconds, 1)
+    if required >= ceiling_seconds:
+        return ceiling_duration
+    if required < 3600:
+        minutes = -(-required // 60)
+        return f"{minutes * 60} S"
+    days = -(-required // 86_400)
+    if days <= 365:
+        return f"{days} D"
+    return f"{-(-days // 365)} Y"
 
 
 def _merge(intervals):
@@ -217,11 +247,25 @@ def test_p27_t1_01_one_plan_per_identity() -> None:
     pre = _pre_change_anchors(spans, chunk)
     duplicate_count = len(pre) - len(set(pre))
     assert duplicate_count > 0, f"fixture must duplicate an identity: {pre}"
-    assert len(plans) == len(pre) - duplicate_count
-    assert set(ids) == {
-        (_fmt(anchor), _DURATION["5 mins"], _BAR_SIZE["5 mins"])
-        for anchor in set(pre)
-    }
+
+    # The union merges the two coinciding spans into one interval; the chunk
+    # count still matches the pre-change de-duplicated anchor count because a
+    # merged span is chunked at the configured ceiling, newest first.
+    merged_start = min(s.start_ts for s in spans)
+    merged_end = max(s.end_ts for s in spans)
+    expected_durations: list[str] = []
+    remaining = merged_end - merged_start
+    while remaining > 0:
+        duration = _ladder_duration(
+            remaining, _PERIOD["5 mins"], _DURATION["5 mins"]
+        )
+        expected_durations.append(duration)
+        remaining -= _duration_seconds(duration)
+    assert len(plans) == len(pre) - duplicate_count == len(expected_durations)
+    assert [p.duration for p in plans] == expected_durations
+    assert all(p.bar_size == _BAR_SIZE["5 mins"] for p in plans)
+    # Every planned anchor is one the pre-change planner also produced.
+    assert {_parse_end(p.endDateTime) for p in plans} == set(pre)
     # The shared newest anchor is charged once, not once per span.
     shared = max(pre)
     assert sum(1 for p in plans if _parse_end(p.endDateTime) == shared) == 1
@@ -267,12 +311,23 @@ def test_p27_t1_02_overlap_keeps_floor_coverage() -> None:
 
     # The floor span's earlier part is still fetched (the newest-first chunks
     # reach back past the floor start, not just past the presence start).
-    intervals = _coverage(plans, chunk)
+    intervals = _coverage(plans)
     assert min(start for start, _ in intervals) <= floor_start
     assert _union_covers(intervals, MissingSpan(floor_start, end))
 
-    # Coverage is unchanged by the change and contains every input span.
-    assert set(_identities(plans)) == {(_fmt(a), "30 D", "5 mins") for a in expected}
+    # Coverage is unchanged by the change and contains every input span. The
+    # merged interval is chunked at the ceiling, then the span-derived
+    # remainder (40 D -> 30 D + 10 D).
+    ids = _identities(plans)
+    assert len(ids) == len(set(ids))
+    assert {_parse_end(p.endDateTime) for p in plans} == expected
+    expected_durations: list[str] = []
+    remaining = end - floor_start
+    while remaining > 0:
+        duration = _ladder_duration(remaining, _PERIOD["5 mins"], _DURATION["5 mins"])
+        expected_durations.append(duration)
+        remaining -= _duration_seconds(duration)
+    assert [p.duration for p in plans] == expected_durations
     for span in spans:
         assert _union_covers(intervals, span), f"span not covered: {span}"
 
@@ -281,7 +336,7 @@ def test_p27_t1_02_overlap_keeps_floor_coverage() -> None:
 # P27-T1-03 (AC-D77.1) — the identity key is all three fields
 # ---------------------------------------------------------------------------
 def test_p27_t1_03_identity_key_is_three_fields() -> None:
-    """Same anchor, different duration/bar size -> two requests, not one."""
+    """Same anchor, different span-derived duration/bar size -> two requests."""
     end = _et_ts(2026, 7, 1)
     spans = [MissingSpan(end - 3600, end)]
 
@@ -290,13 +345,23 @@ def test_p27_t1_03_identity_key_is_three_fields() -> None:
     assert len(five) == 1 and len(hour) == 1
 
     assert five[0].endDateTime == hour[0].endDateTime == _fmt(end)
-    assert five[0].duration == "30 D" and hour[0].duration == "60 D"
+    # One hour of hole buys the smallest legal duration for each timeframe's
+    # period/ceiling; both land on 1 D, and the bar size still separates them.
+    assert five[0].duration == _ladder_duration(3600, 300, "30 D")
+    assert hour[0].duration == _ladder_duration(3600, 3600, "60 D")
+    assert five[0].duration == hour[0].duration == "1 D"
     assert five[0].bar_size == "5 mins" and hour[0].bar_size == "1 hour"
 
     combined = _identities(five) + _identities(hour)
     assert len(combined) == 2
-    assert len(set(combined)) == 2, "an anchor/duration difference must survive"
+    assert len(set(combined)) == 2, "the bar size difference must survive"
     assert _PERIOD["1 hour"] != _PERIOD["5 mins"]
+
+    # The duration field is span-derived per timeframe: the same 40-day span
+    # buys 30 D + 10 D on the 30 D ceiling and a single 40 D on the 60 D one.
+    wide = [MissingSpan(end - 40 * 86_400, end)]
+    assert [p.duration for p in plan_requests(wide, "5 mins")] == ["30 D", "10 D"]
+    assert [p.duration for p in plan_requests(wide, "1 hour")] == ["40 D"]
 
 
 # ---------------------------------------------------------------------------
@@ -451,7 +516,6 @@ def test_p27_t1_08_journey_edges() -> None:
     end_day = date(2026, 10, 16)
     assert is_trading_day(end_day)
     now_ts = _et_ts(end_day.year, end_day.month, end_day.day, 16, 0)
-    chunk = _CHUNK_SECONDS["5 mins"]
 
     # (1) Partial floor: the cache covers only the most recent five sessions,
     # so the depth floor's span starts earlier — and must still be fetched.
@@ -467,7 +531,7 @@ def test_p27_t1_08_journey_edges() -> None:
     plans = plan_requests(spans, "5 mins")
     ids = _identities(plans)
     assert ids and len(ids) == len(set(ids))
-    intervals = _coverage(plans, chunk)
+    intervals = _coverage(plans)
     assert min(start for start, _ in intervals) <= floor_span.start_ts
     assert _union_covers(intervals, floor_span)
 

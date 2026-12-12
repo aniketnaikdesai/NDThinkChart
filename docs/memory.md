@@ -303,3 +303,8 @@
 **Category:** Locked Decision
 **Finding:** The chart's session bands keep every bar visible and add a THIRD band for the overnight session — grey, 20:00–04:00 ET, alongside pre 04:00–09:30 (amber) and post 16:00–20:00 (blue); RTH 09:30–16:00 stays unshaded. Justification: from Sun 2026-12-06 the IBKR feed returns overnight bars for AAPL/SPY (00:00–03:55 and 21:00–23:55, with a 19:55→21:00 break), so an unshaded overnight stretch is indistinguishable from RTH. No bar is filtered out of the cache or the plot.
 **Source:** Owner answer to the band question, 2026-12-10 (session-service investigation).
+
+### 2026-12-12 — discovered during Build (P33-T11, second occurrence)
+**Category:** Known Gotcha
+**Finding:** Resetting a `blocked` task is not durable while its superseded result file is still in `docs/build/results/`: `advance` consolidates any result for a non-terminal task, so the stale `blocked` flips the task back on the next planning pass — and because each wave depends on the previous one, that single task silently strands every later wave (`WAVE: COMPLETE` with tasks still `not_started`, terminal status `NEEDS_CODE_REVIEW`). Archive the result out of `docs/build/results/` (preserve it under `_archive/`) **before** the status reset. Seen first with P32-T4, again with P33-T11.
+**Source:** P33-T11 build-loop recovery, 2026-12-12.

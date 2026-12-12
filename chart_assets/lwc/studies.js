@@ -226,7 +226,26 @@
     } else if (typeof chart.addLineSeries === "function") {
       handle = chart.addLineSeries(optionsFor(style));
     }
-    if (handle) seriesByKind[kind] = handle;
+    if (handle) {
+      seriesByKind[kind] = handle;
+      /* S-P33-13 (D124): a pane-0 (price) study series carries the same
+       * autoscale provider as the candles, so a study's own range can never
+       * widen a magnifier pin. The oscillator pane (pane 1) is untouched.
+       * `lwInstallPriceProvider` may be absent in the node harness — the
+       * provider is optional there and the series still renders. */
+      if (paneIndex === 0) {
+        var install = null;
+        try {
+          install = (typeof window !== "undefined" &&
+                     typeof window.lwInstallPriceProvider === "function")
+            ? window.lwInstallPriceProvider
+            : null;
+        } catch (err) { install = null; }
+        if (install) {
+          try { install(handle); } catch (err) { /* provider optional */ }
+        }
+      }
+    }
     return handle;
   }
 

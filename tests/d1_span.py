@@ -1,11 +1,13 @@
-"""The single owner of the ``### D1 …`` block boundary (P32-T5 / AC-D1-HELPER-ONE).
+"""The single owner of the ``### D1 …`` block boundary and the amendable region.
 
-Five history gates and two earlier fence sites need the same two answers:
+Five history gates and two earlier fence sites need the same answers:
 
 * where a markdown heading's body starts and ends (derived from the heading
-  levels themselves, never from hardcoded line numbers), and
+  levels themselves, never from hardcoded line numbers),
 * which of the headings is the ``### D1 …`` session decision block — never the
-  P32 record's ``### D1 amendment …`` section.
+  P32 record's ``### D1 amendment …`` section, and
+* which lines a later phase may amend in place: the D1 block plus every
+  ``## Phase P<n> …`` section with ``n >= AMENDABLE_PHASE_FLOOR`` (32).
 
 Keeping one definition here means the gates cannot drift apart: a change to
 the boundary rule lands in one place and every consumer sees it. Consumers
@@ -111,17 +113,48 @@ def removed_old_lines(diff_text: str, rel: str) -> list[tuple[int, str]]:
     return removed
 
 
-def outside_d1_removals(
-    head_text: str, diff_text: str, rel: str
-) -> list[tuple[int, str]]:
-    """Removals in ``rel`` whose old line number is outside HEAD's D1 block.
+#: The first ``## Phase P<n>`` section that is part of the amendable region.
+#: P32's record is the first phase written under the amendable-region rule;
+#: every later phase inherits it, so no literal phase-number list is consulted.
+AMENDABLE_PHASE_FLOOR = 32
 
-    With no D1 block in ``head_text`` every removal is reported — an
-    unattributable diff can never pass.
+_PHASE_HEADING = re.compile(r"^Phase P(\d+)\b")
+
+
+def amendable_line_numbers(head_text: str) -> set[int] | None:
+    """1-based line numbers of ``head_text``'s amendable region.
+
+    The region is HEAD's ``### D1 …`` session block plus every
+    ``## Phase P<n> …`` section whose ``n`` is at least
+    ``AMENDABLE_PHASE_FLOOR`` (32) — the phase records a later phase may amend
+    in place. ``None`` when ``head_text`` has no D1 block: an unattributable
+    diff can never pass.
     """
-    removed = removed_old_lines(diff_text, rel)
     block = d1_block(head_text)
     if block is None:
+        return None
+    allowed = set(range(block["start"], block["end"] + 1))
+    for candidate in heading_blocks(head_text):
+        match = _PHASE_HEADING.match(candidate["title"])
+        if match is None:
+            continue
+        if int(match.group(1)) >= AMENDABLE_PHASE_FLOOR:
+            allowed.update(range(candidate["start"], candidate["end"] + 1))
+    return allowed
+
+
+def outside_amendable_removals(
+    head_text: str, diff_text: str, rel: str
+) -> list[tuple[int, str]]:
+    """Removals in ``rel`` whose old line number is outside HEAD's amendable region.
+
+    The region is HEAD's ``### D1 …`` block plus every ``## Phase P<n>``
+    section with ``n >= AMENDABLE_PHASE_FLOOR``. With no D1 block in
+    ``head_text`` every removal is reported — an unattributable diff can never
+    pass.
+    """
+    removed = removed_old_lines(diff_text, rel)
+    allowed = amendable_line_numbers(head_text)
+    if allowed is None:
         return removed
-    allowed = range(block["start"], block["end"] + 1)
     return [(number, line) for number, line in removed if number not in allowed]

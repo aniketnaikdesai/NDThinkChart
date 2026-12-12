@@ -5,11 +5,13 @@ Joint-behaviour gate over P22-T1..T4. Edits no production file.
 - P22-T5-AC1 (AC-D64.3, integration): D41-D60 sections with reversals, the
   Existing Repository marker sentence and the Current Tech Stack are
   present; the D41-D60 span is byte-identical to HEAD; and every removed old
-  line of the requirements diff maps into HEAD's ``### D1`` block, whose
-  working-tree copy still carries its four session rows, three colours and
-  ``AC-D1.1``-``AC-D1.4``. P32's owner-authorised in-place D1 amendment is
-  admitted without loosening the guard: a D41-D60 reword, an out-of-D1
-  removal, or a blanket D1 deletion still fails (AC-D64.3-D1AMEND).
+  line of the requirements diff maps into HEAD's amendable region — the
+  ``### D1`` block plus every ``## Phase P<n>`` section with ``n >= 32`` —
+  whose working-tree D1 copy still carries its four session rows, three
+  colours and ``AC-D1.1``-``AC-D1.4``. The owner-authorised in-place
+  amendments are admitted without loosening the guard: a D41-D60 reword, an
+  out-of-region removal, or a blanket D1 deletion still fails
+  (AC-D64.3-D1AMEND).
 - P22-T5-AC2 (AC-D64.2, shared-seam record): DG114 names the CONFIRMED shared
   seam - one live tz apply path closing both D62 and D64 - with axisProbe
   evidence; DG115/DG116 are closed with the dispositions recorded below.
@@ -37,6 +39,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from d1_span import AMENDABLE_PHASE_FLOOR as _AMENDABLE_FLOOR
+from d1_span import amendable_line_numbers as _amendable_lines
 from d1_span import d1_block as _d1_block
 from d1_span import removed_old_lines as _removed_lines
 
@@ -200,7 +206,10 @@ def _p22_history_breaches(
     intent — no pre-P22 wording touched — is kept three ways:
 
     * the D41-D60 span is byte-identical between HEAD and the working tree;
-    * every removed old line of the diff maps into HEAD's ``### D1`` block;
+    * every removed old line of the diff maps into HEAD's amendable region —
+      the ``### D1`` block plus every ``## Phase P<n>`` section with
+      ``n >= 32`` (the phase records a later phase may amend in place, so a
+      P32/P33 removal is admitted without a per-phase carve-out);
     * the working-tree D1 block still carries its four session rows, three
       colours and ``AC-D1.1``-``AC-D1.4`` (a blanket deletion cannot pass
       because every removed line falls inside the vanished span).
@@ -229,11 +238,10 @@ def _p22_history_breaches(
                 break
         breaches.append(f"the D41-D60 history span was reworded: {detail}")
 
-    head_d1 = _d1_block(head_text)
-    if head_d1 is None:
+    allowed = _amendable_lines(head_text)
+    if allowed is None:
         breaches.append("HEAD's copy has no `### D1` session block")
     else:
-        allowed = range(head_d1["start"], head_d1["end"] + 1)
         outside = [
             (number, line) for number, line in removed if number not in allowed
         ]
@@ -242,8 +250,9 @@ def _p22_history_breaches(
                 f"old line {number}: {line!r}" for number, line in outside[:5]
             )
             breaches.append(
-                "removed old line(s) outside HEAD's `### D1` block "
-                f"({head_d1['start']}-{head_d1['end']}): {summary}"
+                "removed old line(s) outside the amendable region (HEAD's "
+                f"`### D1` block plus `## Phase P<n>` sections with "
+                f"n >= {_AMENDABLE_FLOOR}): " + summary
             )
 
     tree_d1 = _d1_block(worktree_text)
@@ -328,6 +337,18 @@ This is an existing repository.
 
 ## Phase P22 — Toolbar / timezone fixes
 - P22 wording.
+
+## Phase P31 — a closed phase
+- P31 wording locked in its section.
+
+## Phase P32 — overnight band
+- P32 wording locked in its section.
+
+## Phase P33 — adversarial close-out
+- P33 wording locked in its section.
+
+## Phase P99 — a future phase
+- P99 wording locked in its section.
 """
 
 
@@ -387,7 +408,7 @@ def test_p22_t5_ac1_d1_amendment_admitted_history_still_guarded(tmp_path):
     assert reworded != base
     found = breaches(reworded)
     assert any("D41-D60 history span was reworded" in item for item in found), found
-    assert any("outside HEAD's `### D1` block" in item for item in found), found
+    assert any("outside the amendable region" in item for item in found), found
     assert any(
         "History wording that D41–D60 lock." in item for item in found
     ), found
@@ -405,7 +426,64 @@ def test_p22_t5_ac1_d1_amendment_admitted_history_still_guarded(tmp_path):
     deleted = "\n".join(lines[:start] + lines[end:]) + "\n"
     found = breaches(deleted)
     assert any("`### D1` session block is missing" in item for item in found), found
-    assert not any("outside HEAD's `### D1` block" in item for item in found), found
+    assert not any("outside the amendable region" in item for item in found), found
+
+
+def _fixture_line(text: str, needle: str) -> int:
+    """The 1-based line number of the first line containing ``needle``."""
+    for number, line in enumerate(text.splitlines(), 1):
+        if needle in line:
+            return number
+    raise AssertionError(f"no line contains {needle!r}")
+
+
+@pytest.mark.parametrize(
+    "needle",
+    [
+        "- P32 wording locked in its section.",
+        "- P33 wording locked in its section.",
+        "- P99 wording locked in its section.",
+    ],
+)
+def test_a_phase_section_removal_is_admitted_by_the_amendable_region(needle):
+    """A removal inside `## Phase P32`/`P33`/`P99` produces no breach.
+
+    The region floor is a constant (32), not a list: the future P99 section is
+    admitted with no edit to the helper.
+    """
+    removed = [(_fixture_line(FIXTURE_REQUIREMENTS, needle), needle)]
+    assert _p22_history_breaches(
+        FIXTURE_REQUIREMENTS, FIXTURE_REQUIREMENTS, removed
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "needle",
+    [
+        "- History wording that D41–D60 lock.",
+        "- Untouched pre-P22 wording.",
+    ],
+)
+def test_a_removal_outside_the_amendable_region_is_still_named(needle):
+    """A D41 or D2 removal is reported with its old line number and text."""
+    removed = [(_fixture_line(FIXTURE_REQUIREMENTS, needle), needle)]
+    found = _p22_history_breaches(
+        FIXTURE_REQUIREMENTS, FIXTURE_REQUIREMENTS, removed
+    )
+    assert any("outside the amendable region" in item for item in found), found
+    assert any(needle in item for item in found), found
+
+
+def test_a_reworded_d41_line_is_still_a_breach():
+    """A reword is a removal plus an addition; the removal is named."""
+    old = "- History wording that D41–D60 lock."
+    new = "- History wording that D41–D60 lock, reworded."
+    reworded = FIXTURE_REQUIREMENTS.replace(old, new)
+    removed = [(_fixture_line(FIXTURE_REQUIREMENTS, old), old)]
+    found = _p22_history_breaches(FIXTURE_REQUIREMENTS, reworded, removed)
+    assert any("D41-D60 history span was reworded" in item for item in found), found
+    assert any("outside the amendable region" in item for item in found), found
+    assert any(old in item for item in found), found
 
 
 # -- P22-T5-AC2: shared-seam record (AC-D64.2, confirmed - nothing assumed) -
@@ -660,12 +738,12 @@ def test_p22_t5_ac3_guards_adjudicated_and_page_core_green():
         src = path.read_text(encoding="utf-8")
         # Adjudication is re-pointed, never weakened: both guards keep a
         # non-vacuous carve-out — a -U0 diff against HEAD whose every removed
-        # old line must sit inside HEAD's `### D1` block (the D1 attribution
+        # old line must sit inside HEAD's amendable region (the attribution
         # call). The pre-amendment empty-diff pin is gone by design; the
         # attribution call replaces it and still reddens on any outside line.
         assert '"diff", "-U0", "HEAD"' in src, f"{node} weakened: diff pin gone"
-        assert "outside_d1_removals(" in src, (
-            f"{node} weakened: D1 attribution call gone"
+        assert "outside_amendable_removals(" in src, (
+            f"{node} weakened: amendable-region attribution call gone"
         )
     # Both guards still run (collected, not skipped, not deleted).
     proc = subprocess.run(

@@ -1308,9 +1308,15 @@ def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None,
     ``[04:00, 09:30)`` (the 09:30 RTH open bar is not a pre-market bar), so a
     bar exactly on the window's end never makes an otherwise empty band count.
     Its mapped span must also stay on the axis
-    (``0 <= from < to <= n - 1``, ``n`` = plotted bar count): the fractional
-    index extrapolates the edge slope, so an unguarded window in empty time
+    (``0 <= from < to <= indices[-1] + 0.5``, where ``indices[-1]`` is the
+    newest plotted bar's logical index — its own right edge is
+    ``indices[-1] + 0.5`` in logical-index space, which equals ``n - 0.5``
+    (``n`` = plotted bar count) only on a compact axis): the fractional index
+    extrapolates the edge slope, so an unguarded window in empty time
     reaches into the following day's candles instead of shading its own.
+    A band whose end lands past the newest bar's centre is clamped to that
+    right edge instead of being dropped (D129 — the service's clip now ends
+    on the newest bar's own span).
     A band failing either guard draws nothing (the reference
     ``SessionOverlay`` skips degenerate spans too).
     """
@@ -1347,7 +1353,18 @@ def session_regions(bars: Sequence, plotted: Sequence, timeframe: str | None,
         start = _drawing_frac(xs, indices, start_ts, cmap)
         end = _drawing_frac(xs, indices, end_ts, cmap)
         # Q-83 (2): never extrapolate a band off the axis or into a neighbour.
-        if end <= start or start < 0 or end > n - 1:
+        # D129: the amended service band may end on the newest bar's own span,
+        # which maps past the last bar's centre; clamp to that bar's right edge
+        # in logical-index space (``indices[-1] + 0.5``) instead of dropping
+        # the band. The bar-count form ``n - 0.5`` is that edge only on a
+        # compact axis: ``logical_indices_from_display`` advances by
+        # ``round(dx / period)``, so a within-session hole (AC-D21.4.4
+        # whitespace) puts the newest bar at ``indices[-1] > n - 1`` and a
+        # bar-count clamp would truncate or drop the final band. Both drops
+        # below are retained: a negative start still draws nothing, and a band
+        # wholly past the axis clamps and then fails ``end <= start``.
+        end = min(end, (indices[-1] if indices else n - 1) + 0.5)
+        if end <= start or start < 0:
             continue
         regions.append({
             "shape": "region", "kind": kind, "from": start, "to": end,
@@ -2081,6 +2098,13 @@ class LwcChartView(QWidget):
             self._on_page_control_pressed)
         self._bridge.pageViewportReport.connect(
             self._on_page_viewport_report)
+        # D122/S-P33-12: the page's price pin is durable state Python cannot
+        # otherwise know; it is kept with its symbol and replayed once on a
+        # page-ready transition (before the channel logs cross).
+        self._bridge.pagePricePinReported.connect(self._on_page_price_pin)
+        self._bridge.replayStarting.connect(self._replay_page_pin)
+        #: The page's magnifier pin (``{"symbol", "range"}``) or ``None``.
+        self._page_pin: dict | None = None
         self._plotted: list = []
         self._logical: list = []
         self._cmap = None
@@ -2435,7 +2459,11 @@ class LwcChartView(QWidget):
         # belongs to this symbol, so there is nothing to save or restore.
         previous = str(self._symbol or "")
         new_key = str(symbol or "").upper()
-        if (previous and previous.upper() != new_key
+        # D114/S-P33-11: the real-switch decision stays here — a same-symbol
+        # reload (or an empty symbol) is not a switch and publishes no
+        # ``symbol_change`` intent.
+        symbol_changed = bool(new_key) and previous.upper() != new_key
+        if (previous and symbol_changed
                 and self._pending_viewport is not None):
             self._viewport_memory[previous.upper()] = {
                 "range": dict(self._pending_viewport["range"]),
@@ -2443,7 +2471,10 @@ class LwcChartView(QWidget):
             }
         self._symbol = symbol
         # TR-17: a symbol change mid-gesture resets the interaction state.
-        self.reset_interaction()
+        # Only a real switch: a same-symbol reload keeps the router and emits
+        # no ``symbol_change`` intent (AC-D114.3).
+        if symbol_changed:
+            self.reset_interaction()
         # A different symbol is a different study series: never serve the
         # previous symbol's cached arrays.
         self._study_cache.invalidate()
@@ -2457,10 +2488,18 @@ class LwcChartView(QWidget):
         # follow-state leg stands, so the memory saved above still encodes
         # the fresh frame). A symbol with no memory starts with no pending
         # report, so no stale range leaks across symbols.
-        if not new_key or previous.upper() == new_key:
+        if not symbol_changed:
             return
         self._pending_viewport = None
         self._pending_fresh_frame = True
+        # D122/S-P33-12: a pin belongs to the symbol it was reported for, so a
+        # real switch drops it and replaces the retained replay op with an
+        # explicit null — the new ticker's replay can never re-pin the old
+        # range. (The page's own symbol path already clears its pin.)
+        if self._page_pin is not None:
+            self._page_pin = None
+            self._bridge.send_channel(
+                "interaction", [{"op": "price_pin", "range": None}])
 
     @property
     def viewport_memory(self) -> dict:
@@ -2498,6 +2537,52 @@ class LwcChartView(QWidget):
         if oldest_ts is not None:
             self.viewport_settled.emit(int(oldest_ts),
                                        bool(data.get("following", False)))
+
+    def _on_page_price_pin(self, payload: dict) -> None:
+        """The page's magnifier price pin → durable state for replay (D122).
+
+        The pin is page-only JS state, so Python must be told it to replay it
+        across a reload. It is validated like every other page payload and
+        remembered with the symbol it belongs to: a replay for a different
+        symbol must never re-pin the new ticker's axis (a symbol change drops
+        the page's own pin too). ``range: null`` clears the stored pin.
+        """
+        data = payload if isinstance(payload, dict) else {}
+        raw = data.get("range")
+        if raw is None:
+            self._page_pin = None
+            return
+        if not isinstance(raw, dict):
+            return
+        low = _optional_float(raw.get("min"))
+        high = _optional_float(raw.get("max"))
+        if low is None or high is None:
+            return
+        if not (math.isfinite(low) and math.isfinite(high)) or high <= low:
+            return
+        self._page_pin = {"symbol": str(self._symbol or "").upper(),
+                          "range": {"min": low, "max": high}}
+
+    def _replay_page_pin(self) -> None:
+        """Replay the page's pin once, for the current symbol (D122).
+
+        Called by the bridge immediately before a page-ready replay crosses
+        the logs. The op is durable interaction state, so the bridge's log
+        keeps exactly one copy and the replay applies it once; a pin that
+        belongs to another symbol is not replayed (the page boots unpinned).
+        """
+        pin = self._page_pin
+        if pin is None:
+            return
+        if pin.get("symbol") != str(self._symbol or "").upper():
+            return
+        # The bridge log is the replay source; sending here (while the page is
+        # not yet ready) leaves the op in the log and lets the replay carry
+        # it. This is not a new user action, so the view's own interaction
+        # log does not grow with reloads.
+        self._bridge.send_channel(
+            "interaction",
+            [{"op": "price_pin", "range": dict(pin["range"])}])
 
     def oldest_visible_ts(self) -> int | None:
         """Oldest visible bar ts from the stored settled report (S-P19-2).
@@ -2962,10 +3047,20 @@ class LwcChartView(QWidget):
         return all_vals.get(f"{key}{suffix}")
 
     def _study_signature(self) -> tuple:
-        """Bars + configuration fingerprint for the render guard."""
+        """Bars + configuration fingerprint for the render guard.
+
+        D113: the last plotted bar's OHLCV rides in the fingerprint, so an
+        intra-bar tick that moves the forming bar (same ``ts``, same bar
+        count, same study configuration) still changes the signature and the
+        study's last point is recomputed. An update that moves nothing keeps
+        the tuple equal, so the guard emits no traffic.
+        """
+        last = self._plotted[-1] if self._plotted else None
         return (
             len(self._plotted),
-            self._plotted[-1].ts if self._plotted else None,
+            last.ts if last is not None else None,
+            (last.open, last.high, last.low, last.close, last.volume)
+            if last is not None else None,
             tuple(sorted((str(study.get("type")),
                           repr(study.get("params", {})))
                          for study in self._studies if study.get("enabled"))),
@@ -3063,18 +3158,21 @@ class LwcChartView(QWidget):
     def reset_interaction(self) -> str:
         """TR-17: reset the router (discard any draft) on a symbol change.
 
-        Emits one ``router_mode`` op when a gesture was in progress, so the
-        page drops its magnifier/draft state with the Python router. A
-        symbol change out of ``DRAWING`` also cleared the drawing tool as a
-        side effect, so the overlay's ``mode_changed(cursor)`` fires and the
+        Always publishes exactly one ``router_mode`` op carrying
+        ``intent: "symbol_change"`` for a real switch — independent of the
+        router mode — so the page re-arms its one-shot new-symbol state even
+        when the switch starts from ``IDLE`` (D114/S-P33-11). ``set_symbol``
+        decides whether a call is a real switch (its ``previous``/``new_key``
+        comparison), so a same-symbol reload publishes nothing. A symbol
+        change out of ``DRAWING`` also cleared the drawing tool as a side
+        effect, so the overlay's ``mode_changed(cursor)`` fires and the
         toolbar combo resets (ESC-017).
         """
         before = self._router.active_mode
         mode = reset_router_for_symbol_change(self._router)
-        if before != RouterMode.IDLE:
-            self._publish_interaction_op(
-                {"op": "router_mode", "mode": mode.name,
-                 "intent": "symbol_change", "refused": False})
+        self._publish_interaction_op(
+            {"op": "router_mode", "mode": mode.name,
+             "intent": "symbol_change", "refused": False})
         if before == RouterMode.DRAWING:
             self.drawing_controller.mode_changed.emit(TOOL_CURSOR)
         return mode.name
@@ -3200,11 +3298,19 @@ class LwcChartView(QWidget):
         self.alarm_controller.create_requested.emit(float(price))
 
     def _on_page_alarm_moved(self, payload: dict) -> None:
-        """An alarm line dragged in the page → ``moved(id, price)``."""
+        """An alarm line dragged in the page → ``moved(id, price)``.
+
+        D131/S-P33-20: a level at or below zero, or non-finite, can never
+        fire under the evaluation rule, so the move is refused here — no
+        signal, no write — and the page re-renders the line at its stored
+        level. The alarm-edit dialog's clamp is unchanged.
+        """
         data = payload if isinstance(payload, dict) else {}
         alarm_id = _optional_int(data.get("id"))
         price = _optional_float(data.get("price"))
         if alarm_id is None or price is None:
+            return
+        if price <= 0 or not math.isfinite(price):
             return
         self.alarm_controller.moved.emit(int(alarm_id), float(price))
 
@@ -3630,13 +3736,14 @@ class LwcChartView(QWidget):
 
         A pop-out owns a private copy of the series (``_bars`` /
         ``_plotted``), its logical index column, its study value arrays, its
-        drawing wire items and the bridge replay log (the transport replays it
-        after a renderer restart) — the one traffic-growing structure among
-        these buckets. The five per-channel replay logs are not counted here
-        (AR-P30-6); ``release_resources`` clears them on close. Reporting the
-        buckets separately keeps a leak attributable instead of collapsing
-        into one opaque number; the pop-out ledger aggregates ``total_bytes``
-        per window.
+        drawing wire items and the bridge replay logs (the transport replays
+        them after a renderer restart) — the traffic-growing structures among
+        these buckets. Both transport logs are counted: the bar ``log`` and
+        the five channel ``channel_logs`` (D122.1 revises AR-P30-6 — the
+        channel logs are now reported, and ``release_resources`` still empties
+        them on close). Reporting the buckets separately keeps a leak
+        attributable instead of collapsing into one opaque number; the
+        pop-out ledger aggregates ``total_bytes`` per window.
         """
         buckets = {
             "bars": len(self._bars) * self.BAR_BYTES,
@@ -3646,10 +3753,12 @@ class LwcChartView(QWidget):
                                  self._study_overlays.values()) * 8),
             "drawing_items": len(self._drawing_items) * self.OP_BYTES,
             "op_log": 0,
+            "channel_logs": 0,
         }
         counters: dict = {}
         try:
             buckets["op_log"] = len(self._bridge.replay_log()) * self.OP_BYTES
+            buckets["channel_logs"] = self._bridge.channel_log_bytes()
             counters = dict(self._bridge.counters())
         except Exception:
             # A closed (C++-deleted) view still reports its Python buckets.
@@ -3673,8 +3782,9 @@ class LwcChartView(QWidget):
         the host is scheduled for deletion. Idempotent — a second call is a
         no-op.
 
-        ``memory_bytes`` still accounts the bar log only; the channel logs are
-        reported empty after this call, not before it (AR-P30-6).
+        ``memory_bytes`` now accounts both transport logs — the bar log and
+        the retained channel logs (D122.1 revises AR-P30-6); after this call
+        both read empty rather than the channel bucket disappearing.
         """
         self._bars = []
         self._plotted = []

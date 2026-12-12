@@ -23,7 +23,7 @@ from services.alarm_monitor import AlarmMonitor
 
 SYM_A = "D40A"
 SYM_B = "D40B"
-TF_1M = "1m"
+TF_1M = "1 min"
 BASE_TS = 1_760_000_000
 PAUSED_TEXT = "Monitoring paused — TWS disconnected"
 
@@ -282,7 +282,7 @@ def test_d40_2_resume_session_recreated_mid_pause_no_phantom(
         assert SYM_B in win._sessions
 
         _go_live(win)
-        # Seed a STALE cached 1m bar (close 99.0, below the alarm): with the
+        # Seed a STALE cached 1 min bar (close 99.0, below the alarm): with the
         # old resume order, the recreated session's _start_monitoring takes
         # the normal path and seeds last_chart_price=99.0 from this cache
         # row — the post-resume bar then phantom-fires. The fixed order

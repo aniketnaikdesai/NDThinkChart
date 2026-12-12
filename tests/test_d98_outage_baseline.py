@@ -12,7 +12,7 @@ reports the window.
 The record is gated twice so a failed launch never counts as an outage:
 ``begin_outage()`` returns immediately when no session exists (a pre-
 handshake ``connectionClosed()`` on an "app started before TWS" launch
-records nothing — the first ``nextValidId`` keeps D25.2's 1m-cache seed),
+records nothing — the first ``nextValidId`` keeps D25.2's 1 min-cache seed),
 and ``resume_all()`` re-seeds only when a drop was recorded. The pause
 **flags** stay TWS-gone-only; ``_outage_active`` is set only by
 ``begin_outage()`` and cleared only by ``resume_all()``.
@@ -39,7 +39,7 @@ from ibkr.client import ConnectionState, DisconnectClass, IBApiClient
 
 SYM_A = "D98A"
 SYM_NOMON = "D98B"
-TF_1M = "1m"
+TF_1M = "1 min"
 BASE_TS = 1_760_000_000
 PAUSED_TEXT = "Monitoring paused — TWS disconnected"
 _REPO = Path(__file__).resolve().parent.parent
@@ -522,7 +522,7 @@ def test_p29_t3_08_pre_handshake_close_is_not_an_outage(
 ):
     """AC-P29-03-COLDSTART: a pre-handshake ``connectionClosed()`` records
     nothing, and the first ``nextValidId(1)`` keeps the reconcile-seeded
-    1m close (D25.2's cache seed survives startup).
+    1 min close (D25.2's cache seed survives startup).
     """
     win = _make_window(monkeypatch, qapp)
     try:
@@ -540,7 +540,7 @@ def test_p29_t3_08_pre_handshake_close_is_not_an_outage(
         assert win.alarm_monitor._outage_active is False
         assert win.alarm_monitor._outage_start == {}
 
-        # The first successful handshake reconciles from the 1m cache.
+        # The first successful handshake reconciles from the 1 min cache.
         win._replay_subscriptions = lambda: None
         win.ib_client.nextValidId(1)
         qapp.processEvents()

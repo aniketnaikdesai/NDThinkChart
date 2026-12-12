@@ -37,7 +37,10 @@ else:
     # Linux: ~/.local/share/NDThinkChart/
     _USER_APP_SUPPORT_DIR = Path.home() / ".local" / "share" / "NDThinkChart"
 
-_USER_APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+# D127.2: the directory is NOT created at import time. An import-time mkdir
+# turns an unwritable app-support directory into a traceback before any UI
+# exists; ``ensure_user_data_dir()`` is called from main()'s guarded startup
+# block instead, so the failure reaches the fatal dialog.
 
 # Database filename: allow environment override, default to "charting_app.sqlite3"
 _DEFAULT_DB_FILENAME = "charting_app.sqlite3"
@@ -97,6 +100,18 @@ def get_user_data_path(filename: str | None = None) -> Path:
     if filename is None:
         return _USER_APP_SUPPORT_DIR
     return _USER_APP_SUPPORT_DIR / filename
+
+
+def ensure_user_data_dir() -> Path:
+    """Create the user-space application data directory, on demand.
+
+    Deferred from import so that a directory that cannot be created is a
+    startup failure reported through the fatal dialog (D127.2) rather than an
+    exception raised while every importer of ``config.paths`` is still being
+    loaded. ``main()`` calls this at the top of its guarded block.
+    """
+    _USER_APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+    return _USER_APP_SUPPORT_DIR
 
 
 def get_db_path() -> Path:

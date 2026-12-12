@@ -609,8 +609,10 @@ def test_Q83_full_session_bands_map_inside_the_axis():
     """Bars in every window -> pre/post plus the midnight-crossing overnight."""
     bars = _full_session_bars()
     regions = LV.session_regions(bars, bars, TIMEFRAME, True)
+    # D129: the last day's 20:00 bar shades its own overnight span, clamped to
+    # the newest bar's right edge, so the final overnight entry is added.
     assert [r["kind"] for r in regions] == [
-        "pre", "post", "overnight", "pre", "post"]
+        "pre", "post", "overnight", "pre", "post", "overnight"]
 
     _xs, indices, _cmap = LV.drawing_axis(bars, TIMEFRAME, True)
     n = len(bars)
@@ -628,12 +630,18 @@ def test_Q83_full_session_bands_map_inside_the_axis():
     ]
     for row, (kind, from_day, from_min, to_day, to_min) in zip(regions, expected):
         assert row["kind"] == kind
-        assert 0 <= row["from"] < row["to"] <= n - 1
+        assert 0 <= row["from"] < row["to"] <= n - 0.5
         assert LV.ts_for_fractional_index(
             row["from"], bars, indices, period) == _utc_minutes(
                 from_day, from_min)
         assert LV.ts_for_fractional_index(
             row["to"], bars, indices, period) == _utc_minutes(to_day, to_min)
+
+    # The newest bar's own span: from its centre to its right edge.
+    newest = regions[-1]
+    assert newest["kind"] == "overnight"
+    assert newest["from"] == indices[-1]
+    assert newest["to"] == n - 0.5
 
 
 def test_Q83_no_region_crosses_a_day_with_no_bars():

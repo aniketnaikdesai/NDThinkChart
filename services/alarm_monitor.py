@@ -5,10 +5,10 @@ alarms but no open view. A headless session is an ordinary TickerSession with
 ``views == 0`` and ``monitored == True``:
 
 - one ``reqRealTimeBars`` (5-sec) subscription, refcounted like any session,
-- a ``BarAggregator("1m")`` fed by the 5-sec pushes,
+- a ``BarAggregator("1 min")`` fed by the 5-sec pushes,
 - alarm evaluation on every aggregated 1-min bar (DEC-2: event-driven, not
   polled),
-- ``prev_price`` seeded from ``BarCache.get_bars(symbol, "1m")`` last close;
+- ``prev_price`` seeded from ``BarCache.get_bars(symbol, "1 min")`` last close;
   if no cache, the first tick seeds with NO evaluation (no phantom trigger
   when starting beyond the level — depends on D27.1),
 - ZERO historical requests.
@@ -61,7 +61,7 @@ class AlarmMonitor:
         """Ensure exactly the symbols with active alarms are monitored.
 
         - Symbols with active alarms and no session → create a monitored
-          headless session (1m aggregator, RT subscribe, no history).
+          headless session (1 min aggregator, RT subscribe, no history).
         - Symbols with no active alarms whose session is headless+monitored
           → release the monitor (teardown if orphaned).
         - Sessions with views are never touched (their views drive them).
@@ -185,7 +185,7 @@ class AlarmMonitor:
         launch no session exists before the first handshake, so a failed
         or pre-handshake attempt on an "app started before TWS" launch
         arms nothing, and the first successful handshake keeps its
-        1m-cache seed (AR-P29-9).
+        1 min-cache seed (AR-P29-9).
         """
         if not self._host._sessions:
             return
@@ -243,7 +243,7 @@ class AlarmMonitor:
             if resuming_from_outage:
                 # AC-D25.3/AC-D98.1: first tick seeds, no evaluation —
                 # only when the session survived an outage, so a first
-                # connect keeps D25.2's 1m-cache seed.
+                # connect keeps D25.2's 1 min-cache seed.
                 session.last_chart_price = None
             # D40: finish subscribes that were staged while TWS was gone
             # (reconcile skips these sessions as already monitored).
@@ -292,7 +292,7 @@ class AlarmMonitor:
     # ── Headless session lifecycle ──────────────────────────────────
 
     def _start_monitoring(self, session) -> None:
-        """Begin headless monitoring: 1m aggregator, seeded price, RT sub."""
+        """Begin headless monitoring: 1 min aggregator, seeded price, RT sub."""
         session.monitored = True
         if self._paused:
             # D40: an alarm created while TWS is gone (or any monitor
@@ -304,7 +304,7 @@ class AlarmMonitor:
             self._outage_start.setdefault(session.symbol, time.time())
             session.monitoring_paused = True
             session.last_chart_price = None
-            session.aggregator_for("1m")
+            session.aggregator_for("1 min")
             session.reload_alarms()
             session._monitor_subscribe_pending = True
             _LOG.info(
@@ -313,23 +313,23 @@ class AlarmMonitor:
                 session.symbol,
             )
             return
-        # Seed prev_price from the 1m cache; else first-tick seed (no eval).
-        cached = BarCache.get_bars(session.symbol, "1m")
+        # Seed prev_price from the 1 min cache; else first-tick seed (no eval).
+        cached = BarCache.get_bars(session.symbol, "1 min")
         if cached:
             session.last_chart_price = cached[-1].close
             _LOG.info(
-                "AlarmMonitor: %s seeded at %.4f from 1m cache",
+                "AlarmMonitor: %s seeded at %.4f from 1 min cache",
                 session.symbol,
                 cached[-1].close,
             )
         else:
             session.last_chart_price = None
             _LOG.info(
-                "AlarmMonitor: %s no 1m cache; first tick seeds (no eval)",
+                "AlarmMonitor: %s no 1 min cache; first tick seeds (no eval)",
                 session.symbol,
             )
-        # The 1m aggregator is created on demand by the RT path.
-        session.aggregator_for("1m")
+        # The 1 min aggregator is created on demand by the RT path.
+        session.aggregator_for("1 min")
         # Alarms are already on the session (prepare_load/reload_alarms);
         # ensure they're fresh.
         session.reload_alarms()
@@ -376,7 +376,7 @@ class AlarmMonitor:
                 int(e.wait_seconds * 1000),
                 lambda: self._retry_monitor_subscribe(session),
             )
-        _LOG.info("AlarmMonitor: monitoring %s (headless 1m)", session.symbol)
+        _LOG.info("AlarmMonitor: monitoring %s (headless 1 min)", session.symbol)
 
     def _stop_monitoring(self, session) -> None:
         """Release a headless monitor; teardown if fully orphaned."""

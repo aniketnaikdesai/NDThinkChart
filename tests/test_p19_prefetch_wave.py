@@ -202,12 +202,13 @@ def _setup(monkeypatch, qapp, symbol: str, now_ts: int, tf: str = TF):
 
 def _drive_new_calls(win, stub, expected: list[Bar],
                      calls: list[dict], tf: str = TF) -> set[int]:
-    """Deliver ``expected`` bars through each call's window, then end it."""
-    chunk_seconds = _duration_seconds(TIMEFRAME_CONFIG[tf]["duration"])
+    """Deliver ``expected`` bars through each call's own duration window."""
     delivered: set[int] = set()
     for call in calls:
         if call.get("bar_size") == "5 secs":
             continue
+        duration = call.get("duration") or TIMEFRAME_CONFIG[tf]["duration"]
+        chunk_seconds = _duration_seconds(duration)
         rid = call["reqId"]
         anchor = _parse_end(call["endDateTime"])
         lo, hi = anchor - chunk_seconds, anchor
@@ -298,7 +299,10 @@ def test_t01_single_step_issue_and_in_flight_cap(monkeypatch, qapp):
         assert len(stub.calls) == 1
         call = stub.calls[0]
         assert call["timeframe"] == TF
-        assert call["duration"] == TIMEFRAME_CONFIG[TF]["duration"]
+        # D118: the issued duration is span-derived, never the configured
+        # ceiling. This fixture's hole is one trading day, so `1 D` covers it.
+        assert call["duration"] == "1 D"
+        assert call["duration"] != TIMEFRAME_CONFIG[TF]["duration"]
         assert session._wave_plan_queue == []
         (rid,) = tuple(session._history_req_ids)
         assert rid == call["reqId"]
@@ -324,6 +328,12 @@ def test_t01_single_step_issue_and_in_flight_cap(monkeypatch, qapp):
         plans = plan_requests(spans, TF)
         assert len(plans) == 1
         assert session._req_to_plan[rid] == plans[0]
+        # The issued request is the planner's own span-derived step and its
+        # duration covers the hole's span.
+        assert plans[0].duration == call["duration"]
+        assert _duration_seconds(call["duration"]) >= (
+            plans[0].span_end_ts - plans[0].span_start_ts
+        )
 
         # Drive the chunk: completes, indicator idles, marker stays clear.
         expected = _expected_bars("P19WA", hole)
@@ -510,7 +520,7 @@ def test_t02_mid_wave_trigger_coalesces_then_chains(monkeypatch, qapp):
         first_anchor = _parse_end(stub.calls[0]["endDateTime"])
         first_window = {b.ts for b in expected
                         if first_anchor - _duration_seconds(
-                                TIMEFRAME_CONFIG[CHAIN_TF]["duration"]
+                                stub.calls[0]["duration"]
                         ) < b.ts <= first_anchor}
         assert first_window  # the issued step is real coverage
         scrolled = min(first_window)  # the scrolled-to new oldest edge

@@ -8,9 +8,10 @@ vacuous:
   heading, and a reword inside D1 does not move the elided-span digest;
 * a reword inside D2 does move it, and a deleted D1 heading elides nothing, so
   the digest differs from the pin instead of passing vacuously;
-* a ``-U0`` removal inside HEAD's D1 span is attributed and ignored, one in D2
-  is reported with its old line number, and with no D1 block every removal is
-  reported;
+* a ``-U0`` removal inside HEAD's amendable region — the D1 block or any
+  ``## Phase P<n>`` section with ``n >= 32`` — is attributed and ignored, one
+  in D2 or D41 is reported with its old line number, and with no D1 block
+  every removal is reported;
 * the three pin-comment blocks name the 2026-12-10 D110 decision and the
   elision rule while keeping the P28/P30 pin-trail tokens, and the repin gate
   anchors the ``elide_d1`` call (a fence that loses it reddens the gate);
@@ -25,10 +26,14 @@ import hashlib
 import re
 from pathlib import Path
 
+import pytest
+
 from d1_span import (
+    AMENDABLE_PHASE_FLOOR,
+    amendable_line_numbers,
     d1_block,
     elide_d1,
-    outside_d1_removals,
+    outside_amendable_removals,
     removed_old_lines,
 )
 
@@ -41,8 +46,9 @@ P15 = TESTS / "test_p15_surfacing.py"
 REL = "docs/requirements/requirements.md"
 MARKER = "This is an existing repository."
 
-#: Synthetic requirements text carrying ``### D1``, ``### D2`` and ``### D53``.
-#: Line 1-based: D1 heading 4, body 5-7, D2 heading 8, D53 heading 11.
+#: Synthetic requirements text carrying ``### D1``, ``### D2``, ``### D41``,
+#: ``### D53`` and the ``## Phase P31/P32/P33/P99`` sections. Line 1-based:
+#: D1 heading 4, body 5-7, D2 heading 8, D41 heading 11, D53 heading 14.
 SYNTHETIC = (
     "# Requirements\n"
     "This is an existing repository. NDThinkChart is a test fixture.\n"
@@ -54,9 +60,32 @@ SYNTHETIC = (
     "### D2 — Crosshair\n"
     "- decimals\n"
     "\n"
+    "### D41 — History\n"
+    "- D41 history locked\n"
+    "\n"
     "### D53 — Guard\n"
     "- protected\n"
+    "\n"
+    "## Phase P31 — a closed phase\n"
+    "- P31 line\n"
+    "\n"
+    "## Phase P32 — overnight band\n"
+    "- P32 amendable line\n"
+    "\n"
+    "## Phase P33 — adversarial close-out\n"
+    "- P33 amendable line\n"
+    "\n"
+    "## Phase P99 — a future phase\n"
+    "- P99 future line\n"
 )
+
+
+def _line_of(text: str, needle: str) -> int:
+    """The 1-based line number of the first line containing ``needle``."""
+    for number, line in enumerate(text.splitlines(), 1):
+        if needle in line:
+            return number
+    raise AssertionError(f"no line contains {needle!r}")
 
 
 def _span_digest(text: str) -> str:
@@ -214,25 +243,61 @@ def test_the_three_sites_carry_one_identical_recorded_digest():
     )
 
 
-# ── P32-T5-05 — removals attributed to HEAD's D1 block ────────────────────
+# ── P32-T5-05 / P33-T19 — removals attributed to the amendable region ─────
+
+
+def test_the_region_floor_is_a_named_constant():
+    """The phase floor is a constant (32), never a literal phase list."""
+    assert AMENDABLE_PHASE_FLOOR == 32
+    assert amendable_line_numbers(SYNTHETIC) is not None
 
 
 def test_a_removal_inside_head_d1_is_attributed_and_ignored():
     diff = _diff((6, "- Overnight `#a1a1aa`"))
     assert removed_old_lines(diff, REL) == [(6, "- Overnight `#a1a1aa`")]
-    assert outside_d1_removals(SYNTHETIC, diff, REL) == []
+    assert outside_amendable_removals(SYNTHETIC, diff, REL) == []
 
 
 def test_a_removal_inside_d2_is_reported_with_its_old_line_number():
     diff = _diff((9, "- decimals"))
-    assert outside_d1_removals(SYNTHETIC, diff, REL) == [(9, "- decimals")]
+    assert outside_amendable_removals(SYNTHETIC, diff, REL) == [(9, "- decimals")]
+
+
+@pytest.mark.parametrize(
+    "needle",
+    [
+        "- P32 amendable line",
+        "- P33 amendable line",
+        "- P99 future line",
+    ],
+)
+def test_a_removal_inside_a_phase_section_is_admitted(needle):
+    """P32/P33 removals are admitted; the future P99 needs no helper edit."""
+    line = _line_of(SYNTHETIC, needle)
+    diff = _diff((line, needle))
+    assert outside_amendable_removals(SYNTHETIC, diff, REL) == []
+
+
+@pytest.mark.parametrize(
+    "needle",
+    ["- D41 history locked", "- decimals"],
+)
+def test_a_removal_outside_the_amendable_region_is_reported(needle):
+    line = _line_of(SYNTHETIC, needle)
+    diff = _diff((line, needle))
+    assert outside_amendable_removals(SYNTHETIC, diff, REL) == [(line, needle)]
 
 
 def test_with_no_d1_block_every_removal_is_reported():
     head = SYNTHETIC.replace("### D1 — Sessions\n", "")
-    diff = _diff((6, "- Overnight `#a1a1aa`"), (9, "- decimals"))
-    result = outside_d1_removals(head, diff, REL)
-    assert [number for number, _ in result] == [6, 9]
+    d1_line = _line_of(SYNTHETIC, "- Overnight `#a1a1aa`")
+    p32_line = _line_of(SYNTHETIC, "- P32 amendable line")
+    diff = _diff(
+        (d1_line, "- Overnight `#a1a1aa`"),
+        (p32_line, "- P32 amendable line"),
+    )
+    result = outside_amendable_removals(head, diff, REL)
+    assert [number for number, _ in result] == [d1_line, p32_line]
 
 
 # ── P32-T5-03 — the pin comments and the repin gate ───────────────────────
@@ -297,6 +362,8 @@ def test_only_d1_span_defines_the_boundary_helpers():
         "_d1_block",
         "elide_d1",
         "removed_old_lines",
+        "amendable_line_numbers",
+        "outside_amendable_removals",
         "outside_d1_removals",
     }
     found: dict[str, list[str]] = {}
@@ -311,7 +378,8 @@ def test_only_d1_span_defines_the_boundary_helpers():
                 "d1_block",
                 "elide_d1",
                 "removed_old_lines",
-                "outside_d1_removals",
+                "amendable_line_numbers",
+                "outside_amendable_removals",
             }
         )
     }, f"boundary helpers defined outside tests/d1_span.py: {found}"
@@ -319,12 +387,16 @@ def test_only_d1_span_defines_the_boundary_helpers():
 
 def test_every_consumer_imports_the_boundary_from_d1_span():
     consumers = {
-        "test_d64_batch_gate.py": {"d1_block", "removed_old_lines"},
+        "test_d64_batch_gate.py": {
+            "amendable_line_numbers",
+            "d1_block",
+            "removed_old_lines",
+        },
         "test_p32_fence.py": {"d1_block"},
         "test_p14_cache_guard.py": {"elide_d1"},
         "test_p15_surfacing.py": {"elide_d1"},
-        "test_d60_follow_offset.py": {"d1_block", "outside_d1_removals"},
-        "test_p20_proxy_guard.py": {"d1_block", "outside_d1_removals"},
+        "test_d60_follow_offset.py": {"d1_block", "outside_amendable_removals"},
+        "test_p20_proxy_guard.py": {"d1_block", "outside_amendable_removals"},
     }
     for name, required in consumers.items():
         imported = _imported_from(TESTS / name, "d1_span")

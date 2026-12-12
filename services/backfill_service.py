@@ -16,14 +16,17 @@ questions without any UI, TWS or Qt dependency:
    is requested, in which case it returns the single backwards floor span) so the
    caller falls back to the configured fetch window.
 
-2. *How do we request them?* — :func:`plan_requests` turns each missing span into
-   one or more :class:`RequestPlan` objects, chunking by the timeframe's
-   ``TIMEFRAME_CONFIG`` duration, **newest chunk first**, with the ``endDateTime``
-   anchor in the IBKR UTC-hyphenated ``yyyyMMdd-HH:mm:ss`` format. Each distinct
-   request identity ``(endDateTime, duration, bar_size)`` is planned **once** —
-   two spans that share an anchor are the *same* request, so only the first
-   occurrence in that newest-first order is emitted (D77) — and a span with no
-   positive length (``end_ts <= start_ts``) yields no plan at all (D83).
+2. *How do we request them?* — :func:`plan_requests` first unions overlapping or
+   touching missing spans (D118), then turns each merged span into one or more
+   :class:`RequestPlan` objects, **newest chunk first**, with the ``endDateTime``
+   anchor in the IBKR UTC-hyphenated ``yyyyMMdd-HH:mm:ss`` format. A chunk's
+   duration is derived from the span it still has to cover — the smallest legal
+   duration not shorter than that span, within the timeframe's configured
+   duration (S-P33-4) — instead of always using the configured duration. Each
+   distinct request identity ``(endDateTime, duration, bar_size)`` is planned
+   **once** — two spans that share an anchor are the *same* request, so only the
+   first occurrence in that newest-first order is emitted (D77) — and a span
+   with no positive length (``end_ts <= start_ts``) yields no plan at all (D83).
 
 3. *Where are the intraday holes?* — the bar-level pass assigns each cached bar
    to exactly **one** session window using half-open membership ``[start, end)``,
@@ -183,6 +186,78 @@ def _format_end_date(ts: int) -> str:
     Qt-free while producing the identical anchor format.
     """
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%d-%H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
+# D118 / S-P33-4: the span-derived duration ladder
+# ---------------------------------------------------------------------------
+# ``plan_requests`` used to ask for the whole configured duration on every
+# chunk. A 15-minute hole on ``1 min`` therefore bought ``30 D``. The ladder
+# below instead picks the *smallest* duration that still covers the remaining
+# span, from the two families this repository already issues: ``N S`` (whole
+# minutes, 60 s floor) for a span under an hour, and ``N D`` / ``N Y`` above
+# it. One bar period is the floor and the timeframe's configured duration is
+# the ceiling.
+_SECONDS_DURATION_LIMIT = 3600  # spans at/under an hour buy ``N S``
+_SECONDS_PER_MINUTE = 60
+_SECONDS_PER_DAY = 86_400
+_DAYS_PER_YEAR = 365
+_LEGAL_DAY_CEILING = 365  # IBKR's practical ``N D`` ceiling; wider -> ``N Y``
+
+
+def _union_spans(spans: Iterable[MissingSpan]) -> List[MissingSpan]:
+    """Merge overlapping or touching spans into disjoint intervals (D118).
+
+    Spans are half-open ``[start_ts, end_ts)``; a span that starts exactly where
+    another ends is touching and is merged. Spans separated by a gap stay
+    separate — the detector keeps its reasons, and a separate request is how a
+    disjoint hole is covered. Non-positive spans contribute nothing.
+    """
+    ordered = [
+        span
+        for span in sorted(spans, key=lambda s: (s.start_ts, s.end_ts))
+        if span.end_ts > span.start_ts
+    ]
+    merged: List[MissingSpan] = []
+    for span in ordered:
+        if merged and span.start_ts <= merged[-1].end_ts:
+            last = merged[-1]
+            if span.end_ts > last.end_ts:
+                merged[-1] = MissingSpan(start_ts=last.start_ts, end_ts=span.end_ts)
+        else:
+            merged.append(MissingSpan(start_ts=span.start_ts, end_ts=span.end_ts))
+    return merged
+
+
+def _span_duration(
+    remaining_seconds: int,
+    period_seconds: int,
+    ceiling_duration: str,
+    ceiling_seconds: int,
+) -> tuple[str, int]:
+    """Smallest legal duration covering ``remaining_seconds`` (S-P33-4).
+
+    Returns ``(duration_string, duration_seconds)``. The duration is:
+    ``N S`` with ``N`` a whole number of minutes (60 s floor) when the required
+    span is under an hour; otherwise the smallest ``N D`` (or ``N Y`` once the
+    span passes one year) that covers it. One bar period is the floor — a span
+    shorter than a bar still buys one bar — and the configured duration is the
+    ceiling: a span wider than it caps at the configured string, and the caller
+    chunks from there.
+    """
+    required = max(remaining_seconds, period_seconds, 1)
+    if required >= ceiling_seconds:
+        return ceiling_duration, ceiling_seconds
+    if required < _SECONDS_DURATION_LIMIT:
+        minutes = max(1, math.ceil(required / _SECONDS_PER_MINUTE))
+        seconds = minutes * _SECONDS_PER_MINUTE
+        return f"{seconds} S", seconds
+    days = math.ceil(required / _SECONDS_PER_DAY)
+    if days <= _LEGAL_DAY_CEILING:
+        return f"{days} D", days * _SECONDS_PER_DAY
+    years = math.ceil(days / _DAYS_PER_YEAR)
+    return f"{years} Y", years * _DAYS_PER_YEAR * _SECONDS_PER_DAY
+
 
 
 # ---------------------------------------------------------------------------
@@ -600,10 +675,16 @@ def plan_requests(
 ) -> List[RequestPlan]:
     """Chunk missing spans into newest-first historical requests.
 
-    Each span is split into ``ceil(span_seconds / configured_duration)`` chunks;
-    the newest chunk is anchored at the span end and each successive anchor steps
-    back by exactly one configured duration. Every plan carries the timeframe's
-    ``bar_size``/``duration`` and the span it was derived from.
+    Spans are first **unioned** (D118): overlapping or touching spans become one
+    interval per timeframe, so two reasons for the same hole cannot buy two
+    overlapping requests. Each merged span is then split newest-first: the
+    newest chunk is anchored at the span end and each successive anchor steps
+    back by the duration just chosen. A chunk's duration is the smallest legal
+    duration that still covers the remaining part of the span — ``N S`` (whole
+    minutes, 60 s floor) under an hour, ``N D`` / ``N Y`` above — with one bar
+    period as the floor and the timeframe's configured duration as the ceiling
+    (S-P33-4). Every plan carries the timeframe's ``bar_size`` and the merged
+    span it was derived from.
 
     Two promises (D77/D83), both independent of how many *reasons* detection
     produced:
@@ -611,32 +692,34 @@ def plan_requests(
     * **One plan per request identity.** The identity is exactly the tuple
       ``req_historical_data`` is called with — ``(endDateTime, duration,
       bar_size)`` — so a second plan with the same identity would be the same
-      request under a second reqId. Spans are still chunked independently (the
-      detector keeps its overlapping spans and their reasons, including the
-      floor span's earlier start), but a repeat identity is skipped: the first
+      request under a second reqId. A repeat identity is skipped: the first
       occurrence in the existing newest-first order wins and carries the
-      current span's provenance. Coverage is unchanged, because chunking from a
-      shared anchor has already covered the interval the repeat would request.
+      current span's provenance.
     * **No plan for a span with no positive length.** ``end_ts <= start_ts``
-      covers nothing, so it is skipped before chunking (which also makes
-      ``ceil`` a safe chunk count — it is never 0 for a positive span).
+      covers nothing, so it is skipped before unioning (which also keeps every
+      remaining span one positive interval).
 
     The function stays pure: no DB, no clock, no Qt.
     """
     cfg = TIMEFRAME_CONFIG.get(timeframe, TIMEFRAME_CONFIG[_FALLBACK_TIMEFRAME])
-    duration = cfg["duration"]
+    ceiling_duration = cfg["duration"]
     bar_size = cfg["bar_size"]
-    chunk_seconds = _duration_to_seconds(duration)
+    ceiling_seconds = _duration_to_seconds(ceiling_duration)
+    period_seconds = bar_period_seconds(timeframe)
+
+    merged_spans = _union_spans(missing_spans)
 
     plans: List[RequestPlan] = []
     seen: set[tuple[str, str, str]] = set()
-    for span in sorted(missing_spans, key=lambda s: s.end_ts, reverse=True):
-        span_seconds = span.end_ts - span.start_ts
-        if span_seconds <= 0:
-            continue
-        chunk_count = -(-span_seconds // chunk_seconds)
+    for span in sorted(merged_spans, key=lambda s: s.end_ts, reverse=True):
         anchor = span.end_ts
-        for _ in range(chunk_count):
+        while anchor > span.start_ts:
+            duration, duration_seconds = _span_duration(
+                anchor - span.start_ts,
+                period_seconds,
+                ceiling_duration,
+                ceiling_seconds,
+            )
             end_dt = _format_end_date(anchor)
             key = (end_dt, duration, bar_size)
             if key not in seen:
@@ -650,5 +733,5 @@ def plan_requests(
                         span_end_ts=span.end_ts,
                     )
                 )
-            anchor -= chunk_seconds
+            anchor -= duration_seconds
     return plans

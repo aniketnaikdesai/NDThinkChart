@@ -511,19 +511,25 @@ def test_ac5_replay_guard_survives_adoption():
     assert agg.current_bar().volume == 5000.0
 
     # The redelivered 5-second ts is not re-counted (no double-count).
+    # P33/D121: at the priming boundary an equal-`ts` bar *replaces* the open
+    # bucket's OHLCV (volume replaced, not summed) — the completed bar is the
+    # newer observation, and a redelivery stays idempotent.
     session.on_realtime_bar(
         req_id, first_ts, 300.0, 400.0, 50.0, 350.0, 999.0)
-    assert agg.current_bar().volume == 5000.0
-    assert agg.current_bar().high == 210.0
-    assert agg.current_bar().close == 205.0
+    assert agg.current_bar().volume == 999.0
+    assert agg.current_bar().high == 400.0
+    assert agg.current_bar().close == 350.0
+    assert agg.current_bar().open == 300.0
+    assert agg.current_bar().low == 50.0
+    assert agg._last_pushed_ts == first_ts
 
     # A genuinely newer ts still merges into the same candle.
     session.on_realtime_bar(
         req_id, first_ts + 5, 205.0, 206.0, 204.0, 205.5, 100.0)
     assert agg.current_bar().ts == P
-    assert agg.current_bar().volume == 5100.0
+    assert agg.current_bar().volume == 1099.0
     assert agg.current_bar().close == 205.5
-    assert agg.current_bar().high == 210.0
+    assert agg.current_bar().high == 400.0
     assert agg.covering_since == P
 
 

@@ -67,6 +67,43 @@ def _in_session_ts(day, hour=14):
     return _et_midnight(day) + hour * 3600
 
 
+def _duration_seconds(duration: str) -> int:
+    """Parse an IBKR duration string exactly as the ladder emits it."""
+    magnitude, unit = duration.split()
+    factor = {"S": 1, "D": 86_400, "Y": Y_SECONDS}[unit]
+    return int(magnitude) * factor
+
+
+def _ladder_duration(remaining: int, period: int, ceiling: str) -> str:
+    """The smallest legal duration covering ``remaining`` (D118, S-P33-4).
+
+    Computed here from the contract — newest first, a full configured window
+    while the remainder needs it, then the smallest whole-day/year duration —
+    never read back from the plan under test.
+    """
+    ceiling_seconds = _duration_seconds(ceiling)
+    required = max(remaining, period, 1)
+    if required >= ceiling_seconds:
+        return ceiling
+    if required < 3600:
+        minutes = -(-required // 60)
+        return f"{minutes * 60} S"
+    days = -(-required // 86_400)
+    if days <= 365:
+        return f"{days} D"
+    return f"{-(-days // 365)} Y"
+
+
+def _expected_chunks(span_seconds: int, period: int, ceiling: str) -> list[str]:
+    chunks: list[str] = []
+    remaining = span_seconds
+    while remaining > 0:
+        duration = _ladder_duration(remaining, period, ceiling)
+        chunks.append(duration)
+        remaining -= _duration_seconds(duration)
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # Configured duration is planned in one chunk for a full-span load
 # ---------------------------------------------------------------------------
@@ -99,7 +136,7 @@ def test_full_span_plans_configured_duration_in_one_chunk(
 def test_wider_span_chunks_by_configured_duration_newest_first(
     timeframe, duration, bar_size
 ):
-    """A span wider than one window splits into ceil(span/duration) chunks."""
+    """A span wider than one window splits; each chunk is span-derived."""
     years = 2 if timeframe == "1 week" else 10
     now_ts = _et_midnight(datetime.now(_EASTERN).date()) + 14 * 3600
     extra = 45 * 86_400  # push just past one full window
@@ -107,8 +144,14 @@ def test_wider_span_chunks_by_configured_duration_newest_first(
         start_ts=now_ts - (years * Y_SECONDS + extra), end_ts=now_ts
     )
     plans = plan_requests([span], timeframe)
-    assert len(plans) == 2
-    assert all(p.duration == duration for p in plans)
+    expected = _expected_chunks(
+        span.end_ts - span.start_ts,
+        bar_period_seconds(timeframe),
+        TIMEFRAME_CONFIG[timeframe]["duration"],
+    )
+    assert len(plans) == 2 == len(expected)
+    # The full configured window first, then the smaller span-derived remainder.
+    assert [p.duration for p in plans] == expected
     assert all(p.bar_size == bar_size for p in plans)
     # Newest chunk first: endDateTime anchors descend.
     assert plans[0].endDateTime >= plans[1].endDateTime

@@ -1816,3 +1816,39 @@ history of the choice.
 - **Why it matters:** between the last extended-hours bar (`19:55`) and the first overnight bar (`21:00`) there are no trades, so the collapse map folds that hour to zero width. The band's fractional `from` therefore lands on the `21:00` bar, and its raw window start (`20:00`) has no pixel of its own. A reviewer chasing "the band must start exactly at 20:00 on screen" will find an apparent one-bar discrepancy that is not a defect; conversely, a naive "start at the first bar in the window" implementation would be wrong when the evening stretch is fully populated (`21:00` onwards is not the window).
 - **Suggested resolution:** assert the contract, not the pixel — the band's raw window is `[20:00,04:00)`, its mapped span begins at the first plotted bar at or after `20:00`, and no bar before `20:00` is covered (`AC-D110.1`/`AC-D110.2`). Document the break as a feed break in the D1 edge cases (done).
 - **Status:** open (non-blocking; the measurables in `AC-D110.1`/`AC-D110.2` are decisive, and D1's edge cases record the visual).
+
+## DG144 — P33 / D115, D126: the baseline table cannot tell one sample's timeframe from another
+- **Where it shows up:** Phase P33 / D115 (`AC-D115.4`), D126 (`AC-D126.1`–`.5`); `data/db.py:138-147` (`volume_baseline` PK `(resolved_contract, bucket)`), `services/volume_baseline.py:158-182` (`record` normalises by the bar's timeframe, then stores under the same key).
+- **Why it matters:** it is the structural reason both D115 and D126 exist. A 300-second sample divided by 1.0, a 60-second sample divided by 1.0 and a 3600-second sample divided by 60 all land in one bucket row, so (a) the pollution the `"1m"` bug wrote is not separable from valid data (which is why the D115 purge must be table-wide — A270), and (b) D126's fix is behavioural only: it stops writing the wrong samples, but the schema still cannot prove a row's provenance.
+- **Suggested resolution:** in a future batch, add `timeframe` to the table's key and write it on every record (a rebuild plus a re-warm, not a migration of existing rows). Not done here: the purge makes the stored history a non-issue for now, and the schema change would widen the batch's blast radius beyond the audit's 22 items.
+- **Status:** open (non-blocking; D115/D126 are satisfied behaviourally without it).
+
+## DG145 — P33 / D111, D67: "a base exists" is still the only thing the partial marker can see
+- **Where it shows up:** Phase P33 / D111.3 / `AC-D111.3`; `data/bar_aggregator.py:193-228` (`has_period_base`, `adopt_period_base`), `AC-D67.1`/`AC-D67.2`.
+- **Why it matters:** D67's covered/uncovered split is computed from whether a base was adopted, and a base "covers the head by construction" — which was true when the base was written but says nothing about whether this load refreshed it. D111.3 makes the marker freshness-driven, which narrows the gap; it does not give the aggregator a real coverage record (which bars the base's period actually contains).
+- **Suggested resolution:** none in this batch beyond `AC-D111.3`. A future change could store the base's `first_ts`/volume provenance and compare it with the load's fetched head, making "partial" a measured fact rather than a per-load flag.
+- **Status:** open (non-blocking; the freshness rule is the honest minimum and Q119's flagged wording is not re-litigated here).
+
+## DG146 — P33 / D124: the pagelibrary's autoscale contract has two branches and the code cannot say which one it implements
+- **Where it shows up:** Phase P33 / D124 / `AC-D124.1`–`.4`, G9; `chart_assets/lwc/chart.js:1295-1307`, `:1275-1281`, `chart_assets/lwc/studies.js:215-231`.
+- **Why it matters:** `pinPriceRange` both stores the pin and disables autoscale. If the vendored library consults `autoscaleInfoProvider` only while autoscale is armed, the pin never lands (x-zoom only); if it consults it regardless, the pin unions with study series ranges. One of the two must hold, and neither is visible in our code — only in the bundle or on screen. The fix is written for branch 1 (autoscale armed, provider carries the pin), which is correct under either observation once studies share the provider, but the bundle's behaviour should be recorded so a future LWC bump does not silently flip it.
+- **Suggested resolution:** record G9's observation in `docs/memory.md` once the owner runs it, and add a one-line comment beside `installPriceProvider` stating which branch the vendored version implements.
+- **Status:** open (non-blocking; G9 settles it and `AC-D124.*` hold for the shipped branch).
+
+## DG147 — P33 / D120: an average-rate pacing model is being asked to enforce a per-second cap, and the batch must not fork its transaction
+- **Where it shows up:** Phase P33 / D120 / `AC-D120.1`–`.3`, R216; `ibkr/pacing.py:73-133`, `ibkr/subscription_manager.py:175-211`.
+- **Why it matters:** the current model deliberately allows a batch to spend idle credit. Adding a per-second cap can be done two ways — split the batch (which risks losing the all-or-nothing rollback) or wait inside it (which preserves the transaction but lengthens the reconnect). The criteria require the rollback to survive, so the shape is constrained, but the tension is real and worth recording so a later "simplification" does not fork the batch.
+- **Suggested resolution:** keep one logical batch and wait inside it; if the library's admission model forces a split, the split must be sequenced under the same rollback boundary. G10 records what TWS actually does.
+- **Status:** open (non-blocking; `AC-D120.3` + R216 hold the line).
+
+## DG148 — P33 / D122: "durable interaction state" and "a gesture in flight" are not named anywhere in the bridge
+- **Where it shows up:** Phase P33 / D122.2/.3 / `AC-D122.2`, `AC-D122.3`; `ui/lwc_bridge.py:807-822`, the interaction channel.
+- **Why it matters:** replay is currently "emit everything in the log", which cannot distinguish the current pin (must survive a reload) from a drag that was in progress when the old page died (must not be replayed). `AC-D122.3` names the durable set (mode, tool, pin, tz), but the channel has no such classification today; a future writer can add a gesture op and break replay idempotence without touching this phase.
+- **Suggested resolution:** keep the durable set small and explicit in the bridge (one place), and treat any new interaction op as non-durable unless added to it.
+- **Status:** open (non-blocking; the criterion pins today's set).
+
+## DG149 — P33 / D132.4: the batch's own fence must assert an invariant, not a snapshot
+- **Where it shows up:** Phase P33 / `AC-D132.4`, R223; the P6 lesson recorded in `docs/memory.md` (2026-10-26).
+- **Why it matters:** a fence that hardcodes "22 defects" or a literal file list breaks on the next batch (five instances in P6 alone). The durable shape is: every `D111`–`D132` has an id, a mechanism and at least one AC; the audit ids appear only as aliases; the three order tokens are absent production-wide; the two Existing Repository markers are byte-identical; D1–D110 unchanged except D129.
+- **Suggested resolution:** write the fence against those invariants and derive the id set from the phase section rather than a literal tuple.
+- **Status:** open (non-blocking; the criterion states the invariant).

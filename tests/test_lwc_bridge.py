@@ -10,6 +10,9 @@ and skip — never red — where Chromium is unavailable; every skip names its
 manual-checklist counterpart.
 """
 
+import ast
+import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -426,3 +429,334 @@ class TestPartialDirective:
         ]
         # The directive carries no series: the reconstruction is identical.
         assert LB.apply_ops_to_bars(with_marker) == LB.apply_ops_to_bars(ops)
+
+
+# ── P33-T11 · D122 channel supersession, replay idempotence, the pin ───────
+#
+# S-P33-12: each channel retains its last replace-all batch per name; the
+# interaction channel retains the last op per durable key (router mode, tool,
+# active group, timezone, price pin) and drops gestures (``symbol_change``,
+# ``zoom``, ``reset_view``). The wire contract — the ``{v, channel, ops}``
+# envelope, ``ENVELOPE_VERSION`` and ``CHANNELS`` — is untouched; the only
+# addition is the ``price_pin`` op kind.
+#
+# A drawing drag is not an interaction op: ``drag_drawing`` rides the
+# ``drawings`` channel, is retained there per drawing id, and is
+# replay-idempotent under the page's ``replaceGeometry``.
+
+
+def _study_ops(names=("sma:0", "sma:1"), n=5):
+    from ui import lwc_view as LV
+
+    ts = [1_700_000_000 + i * 60 for i in range(n)]
+    values = [100.0 + i for i in range(n)]
+    return [LV.study_op(name, ts, values) for name in names]
+
+
+def test_p33_t11_01_channel_logs_supersede_and_memory_counts_them(qapp):
+    """AC-D122.1: 1,000 publishes leave each channel at its last batch.
+
+    The retained ops are constant (independent of publish count) and
+    ``memory_bytes`` reports them through the new ``channel_logs`` bucket, so
+    the ledger stops under-reporting.
+    """
+    from ui import lwc_view as LV
+
+    view = LV.LwcChartView(tz_offset=0.0)
+    bridge = view.bridge
+    bridge.set_ready(True)
+
+    last: dict = {}
+    first_lengths: dict = {}
+    for i in range(1000):
+        n = 1 + (i % 5)
+        batches = {
+            "studies": _study_ops(n=n),
+            "overlays": [LV.overlay_op("session", [])],
+            "alarms": [LV.alarm_op([])],
+            "drawings": [{"op": "set_drawings",
+                          "series": "drawings", "items": []}],
+            "interaction": [
+                {"op": "set_timezone", "mode": "Eastern Time"},
+                {"op": "router_mode", "mode": "ZOOMING",
+                 "intent": "enter_zoom", "refused": False},
+                {"op": "zoom", "step": 1},
+                {"op": "router_mode", "mode": "IDLE",
+                 "intent": "symbol_change", "refused": False},
+            ],
+        }
+        for channel, batch in batches.items():
+            bridge.send_channel(channel, batch)
+            last[channel] = batch
+        if i == 0:
+            first_lengths = {name: len(bridge._channel_logs[name])
+                             for name in batches}
+
+    retained = {name: len(ops) for name, ops in bridge._channel_logs.items()}
+    # Retained == the last batch's ops for every channel (the durable subset
+    # for interaction: the timezone and the router mode, never the gesture),
+    # and the same count as after the very first publish — no growth.
+    for channel, batch in last.items():
+        expected = 2 if channel == "interaction" else len(batch)
+        assert retained[channel] == expected, (
+            f"{channel}: retained {retained[channel]}, last batch {expected}")
+        assert retained[channel] == first_lengths[channel], (
+            f"{channel}: grew from {first_lengths[channel]} "
+            f"to {retained[channel]} over 1,000 publishes")
+    assert retained == {
+        "studies": 2, "interaction": 2, "alarms": 1, "drawings": 1,
+        "overlays": 1,
+    }
+
+    reported = view.memory_bytes()["buckets"]["channel_logs"]
+    assert reported == bridge.channel_log_bytes()
+    assert reported > 0
+
+
+def test_p33_t11_02_replay_cannot_refit_the_viewport_and_keeps_the_pin(qapp):
+    """AC-D122.2: a reload replays no viewport/gesture op and keeps the pin.
+
+    A switch intent, a zoom and a reset are logged live but never retained;
+    the page's pin is replayed once as ``price_pin``, so a reload restores
+    the pin without a historical ``fitToWidth()`` or a re-armed
+    ``pendingSymbolChange``.
+    """
+    from ui import lwc_view as LV
+
+    view = LV.LwcChartView(tz_offset=0.0)
+    view.set_symbol("AAA")
+    bridge = view.bridge
+
+    # Live session: a switch gesture, a zoom, a reset and a durable mode.
+    view._publish_interaction_op(
+        {"op": "router_mode", "mode": "IDLE",
+         "intent": "symbol_change", "refused": False})
+    view.handle_control("zoom-in")
+    view.handle_control("reset")
+    view.handle_control("magnifier", True)
+    # The page reports its pin once (the new Q-20 slot, JSON string payload).
+    bridge.pricePinReported(json.dumps(
+        {"range": {"min": 10.0, "max": 20.0}}))
+
+    envelopes = []
+    bridge.channelOpsJson.connect(
+        lambda payload: envelopes.append(json.loads(payload)))
+    bridge.handle_render_terminated()
+    bridge.handle_page_ready()
+
+    interaction = [env for env in envelopes
+                   if env["channel"] == "interaction"][-1]
+    ops = interaction["ops"]
+    kinds = [op["op"] for op in ops]
+    # No gesture and no viewport directive survives: the only viewport
+    # changes in the channel are the gestures themselves.
+    assert "zoom" not in kinds
+    assert "reset_view" not in kinds
+    assert "set_visible_range" not in kinds
+    assert not any(op.get("intent") == "symbol_change" for op in ops)
+    # The durable state — and exactly one copy of the page's pin.
+    assert [op for op in ops if op["op"] == "price_pin"] == [
+        {"op": "price_pin", "range": {"min": 10.0, "max": 20.0}}]
+    assert [op["op"] for op in ops if op["op"] == "router_mode"] == [
+        "router_mode"]
+
+    # A second transition replays the same state: no growth, no drift.
+    again = []
+    bridge.channelOpsJson.connect(
+        lambda payload: again.append(json.loads(payload)))
+    bridge.handle_page_ready()
+    second = [env for env in again if env["channel"] == "interaction"][-1]
+    assert second["ops"] == ops
+
+    # A pin belonging to another symbol is never replayed as a live pin: the
+    # retained durable op is an explicit clear for the new symbol.
+    view.set_symbol("BBB")
+    envelopes.clear()
+    bridge.handle_page_ready()
+    interaction = [env for env in envelopes
+                   if env["channel"] == "interaction"][-1]
+    assert [op for op in interaction["ops"]
+            if op["op"] == "price_pin"] == [
+        {"op": "price_pin", "range": None}]
+
+
+def test_p33_t11_03_durable_state_replays_once_in_order(qapp):
+    """AC-D122.3: durable state replays once, in order; gestures do not."""
+    from ui import lwc_view as LV
+
+    view = LV.LwcChartView(tz_offset=0.0)
+    view.set_symbol("AAA")
+    bridge = view.bridge
+
+    view._publish_interaction_op(
+        {"op": "router_mode", "mode": "ZOOMING",
+         "intent": "enter_zoom", "refused": False})
+    view.set_drawing_tool("trendline")
+    view._publish_interaction_op(
+        {"op": "set_active_group", "group_id": 4, "color": "#abc123"})
+    view.set_timezone("Eastern Time")
+    bridge.pricePinReported(json.dumps(
+        {"range": {"min": 1.5, "max": 2.5}}))
+    # Gestures: a symbol change, a zoom and a reset.
+    view._publish_interaction_op(
+        {"op": "router_mode", "mode": "IDLE",
+         "intent": "symbol_change", "refused": False})
+    view.handle_control("zoom-in")
+    view.handle_control("reset")
+
+    envelopes = []
+    bridge.channelOpsJson.connect(
+        lambda payload: envelopes.append(json.loads(payload)))
+    bridge.handle_page_ready()
+    ops = [env for env in envelopes
+           if env["channel"] == "interaction"][-1]["ops"]
+
+    assert [op["op"] for op in ops] == [
+        "router_mode", "router_mode", "set_active_group", "set_timezone",
+        "price_pin",
+    ]
+    # Each durable key appears exactly once, in publish order.
+    assert [op["op"] for op in ops if op.get("tool")] == ["router_mode"]
+    assert any(op.get("tool") == "trendline" for op in ops)
+    assert any(op.get("mode") == "ZOOMING" for op in ops)
+    assert [op["op"] for op in ops if op["op"] == "set_active_group"] == [
+        "set_active_group"]
+    assert [op["op"] for op in ops if op["op"] == "set_timezone"] == [
+        "set_timezone"]
+    assert "zoom" not in [op["op"] for op in ops]
+    assert "reset_view" not in [op["op"] for op in ops]
+    assert not any(op.get("intent") == "symbol_change" for op in ops)
+
+
+def test_p33_t11_04_wire_contract_unchanged_and_price_pin_passes(qapp):
+    """AC-D122.4: the envelope, version and channels are untouched.
+
+    The ``price_pin`` op rides the existing interaction channel's
+    ``{v, channel, ops}`` envelope; the page handler applies it through the
+    same provider path as the magnifier.
+    """
+    from ui import lwc_view as LV  # noqa: F401  (loads the op builders)
+
+    assert LB.ENVELOPE_VERSION == 1
+    assert LB.CHANNELS == ("studies", "interaction", "alarms", "drawings",
+                           "overlays")
+
+    bridge = LB.LwBridge()
+    bridge.set_ready(True)
+    seen = []
+    bridge.channelOpsJson.connect(lambda payload: seen.append(payload))
+    pin = {"op": "price_pin", "range": {"min": 10.0, "max": 20.0}}
+    bridge.send_channel("interaction", [pin])
+
+    assert len(seen) == 1
+    env = json.loads(seen[0])
+    assert set(env) == {"v", "channel", "ops"}
+    assert env["v"] == 1 == LB.ENVELOPE_VERSION
+    assert env["channel"] == "interaction"
+    assert env["ops"] == [pin]
+
+    # The page side of the same op kind is the existing interaction handler's
+    # terminal stage: it applies the pin and clears it, never forwards it.
+    js = (LWC_DIR / "chart.js").read_text(encoding="utf-8")
+    assert 'op.op === "price_pin"' in js
+    assert "pinPriceRange(pinRange.min, pinRange.max)" in js
+    assert "function reportPricePin()" in js
+    assert "pricePinReported" in js
+
+
+# ── P33-T20 · the replay-drop invariant in both code-owned declarations ────
+#
+# ESC-160: the module docstring and this file's P33-T11 comment are the only
+# code-owned statements of which interaction ops a page-ready replay drops.
+# The guard reads those two files only — a docs/wave occurrence cannot redden
+# it — and its needle is assembled at runtime so it never flags its own source.
+
+_DROP_RE = re.compile(r"\b(?:drops?|dropped|dropping)\b", re.IGNORECASE)
+_DRAG_RE = re.compile(r"\b" + "dra" + "g" + r"\b", re.IGNORECASE)
+_GUARD_SOURCES = ("ui/lwc_bridge.py", "tests/test_lwc_bridge.py")
+
+
+def _drag_dropped_decls(text: str, rel: str) -> list[tuple[int, str]]:
+    """Return ``(lineno, rendered)`` for offending gesture clauses.
+
+    A line counts when the assembled word sits within three lines of a
+    drop verb; ``rendered`` carries ``rel:lineno`` so a red guard names the
+    file that holds it.
+    """
+    lines = text.splitlines()
+    drop_lines = [i for i, line in enumerate(lines) if _DROP_RE.search(line)]
+    hits = []
+    for i, line in enumerate(lines):
+        if not _DRAG_RE.search(line):
+            continue
+        if any(abs(i - j) <= 3 for j in drop_lines):
+            hits.append((i + 1, f"{rel}:{i + 1}: {line.strip()}"))
+    return hits
+
+
+def test_p33_t20_01_dropped_intent_declarations_are_consistent():
+    """AC-160.1: both code-owned declarations name exactly the dropped ops."""
+    bridge = (REPO / "ui/lwc_bridge.py").read_text(encoding="utf-8")
+    match = re.search(r"while dropping gesture intents \(([^)]*)\)", bridge)
+    assert match, "the module docstring's dropped-intent clause is missing"
+    dropped = {tok.strip().strip("`") for tok in match.group(1).split(",")}
+    assert dropped == {"symbol_change", "zoom", "reset_view"}
+
+    doc = ast.get_docstring(ast.parse(bridge)) or ""
+    assert "drag_drawing" in doc
+    assert "``drawings`` channel" in doc
+    assert "per drawing id" in doc
+    assert "replay-idempotent" in doc
+    assert "replaceGeometry" in doc
+
+    offenders = _drag_dropped_decls(bridge, "ui/lwc_bridge.py")
+    offenders += _drag_dropped_decls(
+        (REPO / "tests/test_lwc_bridge.py").read_text(encoding="utf-8"),
+        "tests/test_lwc_bridge.py")
+    assert offenders == [], f"stale dropped-gesture clause: {offenders}"
+
+
+def test_p33_t20_02_drag_is_never_a_dropped_interaction_intent():
+    """AC-160.2: the guard reddens on a stale clause without touching a file."""
+    assert _GUARD_SOURCES == ("ui/lwc_bridge.py", "tests/test_lwc_bridge.py")
+    real = []
+    for rel in _GUARD_SOURCES:
+        real += _drag_dropped_decls(
+            (REPO / rel).read_text(encoding="utf-8"), rel)
+    assert real == [], f"stale dropped-gesture clause: {real}"
+
+    pre_fix = (
+        "  retain only the last replace-all batch per name, and ``interaction``"
+        " only\n"
+        "  the last op per durable key (router mode, active drawing tool, active"
+        " group,\n"
+        "  timezone, price pin) while dropping gesture intents (``symbol_change``,"
+        " an\n"
+        "  in-" + "flight" + " dra" + "g, ``zoom``, ``reset_view``). A replay is"
+        " therefore\n"
+        "  state, not a re-run of history.\n"
+    )
+    hits = _drag_dropped_decls(pre_fix, "synthetic_pre_fix.py")
+    assert hits, "the guard did not redden on the pre-fix bullet"
+    assert hits[0][1].startswith("synthetic_pre_fix.py:4:")
+
+
+def test_p33_t20_03_retention_behaviour_is_unchanged():
+    """AC-160.3: description-only — the retention truth the prose claims."""
+    assert LB._GESTURE_INTERACTION_OPS == frozenset({"zoom", "reset_view"})
+    key = LB.LwBridge._interaction_state_key
+    assert key({"op": "zoom", "step": 1}) is None
+    assert key({"op": "reset_view"}) is None
+    assert key({"op": "router_mode", "mode": "IDLE",
+                "intent": "symbol_change"}) is None
+    assert key({"op": "router_mode", "mode": "IDLE"}) == (
+        "router_mode", "mode")
+    assert key({"op": "set_timezone", "mode": "Eastern Time"}) == (
+        "timezone",)
+    assert key({"op": "price_pin", "range": None}) == ("price_pin",)
+    assert LB.LwBridge._channel_state_key(
+        "drawings", {"op": "drag_drawing", "id": 7}) == ("drag_drawing", 7)
+    assert LB.ENVELOPE_VERSION == 1
+    assert LB.CHANNELS == ("studies", "interaction", "alarms", "drawings",
+                           "overlays")
+

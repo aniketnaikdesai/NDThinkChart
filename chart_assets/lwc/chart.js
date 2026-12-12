@@ -361,6 +361,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
    * during autoscale, so assigning a null value (the old Reset path) threw
    * `autoscaleInfoProvider is not a function`. */
   var pricePin = null;
+  /* S-P33-13 (D124): the right price scale's margins while a pin exists.
+   * Saved as a COPY on the unpinned -> pinned transition only.
+   * `chart.priceScale("right").options()` returns the scale's live internal
+   * object, so keeping that reference and then applying `{top: 0, bottom: 0}`
+   * would zero the saved pair and make the clear restore a no-op. */
+  var pinnedMargins = null;
   var activeMode = "candles";
   var tzOffset = 0; // seconds behind UTC (18000 EST, 14400 EDT)
   /* S-P22-3 (D62/D64): the live toggle state — 'UTC' | 'Eastern Time'.
@@ -704,6 +710,34 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
                 opOk = false;
                 opErrors.push("interaction op " + i + " set_timezone: " +
                   tzError);
+              } else {
+                applied++;
+              }
+              continue;
+            }
+            /* Stage 1b (D122/S-P33-12): a replayed price pin is durable page
+             * state — the magnifier's pin on the new page load. It is
+             * consumed here like the timezone (never forwarded to the gesture
+             * layer) and `range: null` clears it. Applying the pin is a
+             * scale/provider change, not a navigation: this stage never
+             * fits, zooms or re-arms a symbol switch. */
+            if (op.op === "price_pin") {
+              var pinError = null;
+              try {
+                var pinRange = op.range;
+                if (pinRange === null || pinRange === undefined) {
+                  clearPricePin();
+                } else if (!pinRange || typeof pinRange !== "object" ||
+                           !pinPriceRange(pinRange.min, pinRange.max)) {
+                  pinError = "invalid price_pin range";
+                }
+              } catch (pinErr) {
+                pinError = String((pinErr && pinErr.message) || pinErr);
+              }
+              if (pinError !== null) {
+                opOk = false;
+                opErrors.push("interaction op " + i + " price_pin: " +
+                  pinError);
               } else {
                 applied++;
               }
@@ -1269,7 +1303,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     var lo = Number(pin.min);
     var hi = Number(pin.max);
     if (!isFinite(lo) || !isFinite(hi) || !(hi > lo)) return null;
-    return { priceRange: { min: lo, max: hi } };
+    /* The library's AutoscaleInfo price range is `{minValue, maxValue}` (the
+     * same shape `volumeScaleRange` returns); `{min, max}` is silently read
+     * as an undefined range and the axis collapses to 0. The probe still
+     * reports the pin as `{min, max}`; this is the provider's exact return. */
+    return { priceRange: { minValue: lo, maxValue: hi } };
   }
 
   function priceAutoscaleProvider(baseImplementation) {
@@ -1292,7 +1330,34 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     return true;
   }
 
-  /* Q-89: pinning is state only — the installed provider reads it. */
+  /* S-P33-13 (D124): read the right scale's margins as a copy. The real
+   * `options()` answer is the live internal object; a saved reference would
+   * be mutated by the very `applyOptions` that zeroes the margins. */
+  function priceScaleMargins(scale) {
+    if (!scale || typeof scale.options !== "function") return null;
+    var options = null;
+    try { options = scale.options(); } catch (err) { return null; }
+    var margins = options && options.scaleMargins;
+    if (!margins || typeof margins !== "object") return null;
+    var top = Number(margins.top);
+    var bottom = Number(margins.bottom);
+    if (!isFinite(top) || !isFinite(bottom)) return null;
+    return { top: top, bottom: bottom };
+  }
+
+  /* S-P33-13: the pin/clear transition re-applies the one provider on every
+   * price series so the axis recomputes with autoscale armed. */
+  function reapplyPriceProviders() {
+    installPriceProvider(candleSeries);
+    installPriceProvider(lineSeries);
+    installPriceProvider(areaSeries);
+  }
+
+  /* S-P33-13 (D124): pinning is provider state with autoscale ARMED (never
+   * `autoScale: false`). On the unpinned -> pinned transition the right
+   * scale's margins are saved once and `{top: 0, bottom: 0}` is applied so
+   * the rendered span equals the pin instead of the default 0.2/0.1 inset
+   * (~1.43x wide). A second pin while pinned leaves the saved pair alone. */
   function pinPriceRange(min, max) {
     var lo = Number(min);
     var hi = Number(max);
@@ -1300,22 +1365,45 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     pricePin = { min: lo, max: hi };
     try {
       if (chart && typeof chart.priceScale === "function") {
-        chart.priceScale("right").applyOptions({ autoScale: false });
+        var scale = chart.priceScale("right");
+        if (pinnedMargins === null) {
+          var saved = priceScaleMargins(scale);
+          pinnedMargins = saved || { top: 0.2, bottom: 0.1 };
+        }
+        scale.applyOptions({
+          autoScale: true,
+          scaleMargins: { top: 0, bottom: 0 },
+        });
+        reapplyPriceProviders();
       }
     } catch (err) { /* the provider still returns the pin */ }
+    reportPricePin();
     return true;
   }
 
   /* Q-89: Reset (and a new symbol) drop the pin and re-arm the price axis.
    * Q-97: the provider stays installed and now forwards to the library's own
-   * base implementation (normal autoscale). */
+   * base implementation (normal autoscale). S-P33-13: the saved margins are
+   * restored as well — the symbol change routes through here, so the restore
+   * has one home. */
   function clearPricePin() {
     pricePin = null;
+    var restore = pinnedMargins;
+    pinnedMargins = null;
     try {
       if (chart && typeof chart.priceScale === "function") {
-        chart.priceScale("right").applyOptions({ autoScale: true });
+        var options = { autoScale: true };
+        if (restore) {
+          options.scaleMargins = {
+            top: restore.top,
+            bottom: restore.bottom,
+          };
+        }
+        chart.priceScale("right").applyOptions(options);
+        reapplyPriceProviders();
       }
     } catch (err) { /* autoscale re-arms on the next apply */ }
+    reportPricePin();
   }
 
   function onZoomPointerDown(ev) {
@@ -1827,6 +1915,25 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
   function pageBridgeTarget() {
     if (typeof window === "undefined") return null;
     return window.lwBridge || null;
+  }
+
+  /* D122/S-P33-12: the magnifier's pin is durable page state Python cannot
+   * otherwise know, so every set/clear reports the current pin once through
+   * the bridge's `pricePinReported` slot (one JSON string, the mirror of
+   * `keyPressed`). A report made before the channel binds is dropped: the
+   * page is the pin's home and the pin survives a rebind only if the state
+   * changes again — the replay path carries the last reported value. */
+  function reportPricePin() {
+    var target = pageBridgeTarget();
+    if (!target || typeof target.pricePinReported !== "function") return false;
+    try {
+      target.pricePinReported(JSON.stringify({
+        range: pricePin ? { min: pricePin.min, max: pricePin.max } : null,
+      }));
+    } catch (err) {
+      return false;
+    }
+    return true;
   }
 
   /* Q-86: one status line, reused, so a failed press names its cause in the
@@ -2821,6 +2928,78 @@ if (typeof window !== "undefined" && typeof document !== "undefined") (function 
     if (arguments.length) pricePin = pin;
     return { pin: pricePin, range: priceAutoscaleProvider() };
   };
+  /* S-P33-13 (D124): the rendered-axis evidence surface. `lwPricePinProbe`
+   * answers the provider by construction (it never asks the scale), so it
+   * cannot prove the pin landed; this probe reports the pin, the installed
+   * provider's exact return, the option reads (autoscale armed + zeroed
+   * margins), the pane height the margin math multiplies, and the rendered
+   * span the axis actually maps — all in one call. */
+  window.lwPriceProbe = function () {
+    var paneHeight = null;
+    var autoScale = null;
+    var scaleMargins = null;
+    try {
+      if (chart && typeof chart.panes === "function") {
+        var panes = chart.panes();
+        if (panes && panes.length &&
+            typeof panes[0].getHeight === "function") {
+          paneHeight = panes[0].getHeight();
+        }
+      }
+    } catch (err) { paneHeight = null; }
+    try {
+      if (chart && typeof chart.priceScale === "function") {
+        var scale = chart.priceScale("right");
+        var options = (scale && typeof scale.options === "function")
+          ? scale.options()
+          : null;
+        if (options) {
+          autoScale = options.autoScale;
+          var margins = options.scaleMargins;
+          if (margins && typeof margins === "object") {
+            scaleMargins = {
+              top: margins.top,
+              bottom: margins.bottom,
+            };
+          }
+        }
+      }
+    } catch (err) { /* the probe reports the reads it can make */ }
+    var series = visiblePriceSeries();
+    var rendered = { min: null, max: null };
+    var tick = null;
+    if (series && typeof series.coordinateToPrice === "function" &&
+        typeof paneHeight === "number" && isFinite(paneHeight) &&
+        paneHeight > 0) {
+      try {
+        rendered = {
+          min: series.coordinateToPrice(paneHeight),
+          max: series.coordinateToPrice(0),
+        };
+      } catch (err) { /* rendered stays null */ }
+    }
+    if (series && typeof series.options === "function") {
+      try {
+        var seriesOptions = series.options();
+        if (seriesOptions && seriesOptions.priceFormat) {
+          tick = seriesOptions.priceFormat.minMove;
+        }
+      } catch (err) { tick = null; }
+    }
+    return {
+      pin: pricePin,
+      provider: priceAutoscaleProvider(),
+      autoScale: autoScale,
+      scaleMargins: scaleMargins,
+      paneHeight: paneHeight,
+      rendered: rendered,
+      tick: tick,
+    };
+  };
+  /* S-P33-13: studies.js installs the same provider on pane-0 study series
+   * so a study cannot widen the pinned range. Exposed here because the one
+   * provider and the assembled option key live in this module. */
+  window.lwInstallPriceProvider = installPriceProvider;
   window.lwRouterState = function () {
     return { mode: routerState.mode, tool: routerState.tool };
   };

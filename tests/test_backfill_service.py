@@ -118,6 +118,33 @@ def _parse_end(end_date_time: str) -> int:
     )
 
 
+def _ladder_chunks(
+    span_seconds: int, ceiling_seconds: int, ceiling_duration: str
+) -> list[tuple[str, int]]:
+    """Newest-first span-derived durations, computed from the D118 contract.
+
+    A chunk that still needs the whole configured window takes it; the final
+    remainder buys the smallest whole-day (or whole-year, past 365 days)
+    duration that covers it. Written here, not imported from the module under
+    test, so a planner regression cannot rewrite its own expectation.
+    """
+    chunks: list[tuple[str, int]] = []
+    remaining = span_seconds
+    while remaining > 0:
+        if remaining >= ceiling_seconds:
+            chunks.append((ceiling_duration, ceiling_seconds))
+            remaining -= ceiling_seconds
+            continue
+        days = -(-remaining // 86_400)
+        if days <= 365:
+            chunks.append((f"{days} D", days * 86_400))
+        else:
+            years = -(-days // 365)
+            chunks.append((f"{years} Y", years * 365 * 86_400))
+        remaining = 0
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # T38-T01 — bar_period_seconds over the six timeframes
 # ---------------------------------------------------------------------------
@@ -250,25 +277,32 @@ def test_t38_t06_chunking_newest_first_full_coverage(timeframe: str) -> None:
     end = _BASE + span_seconds
     cfg = TIMEFRAME_CONFIG[timeframe]
     duration_seconds = _DURATION_SECONDS[timeframe]
+    expected_chunks = _ladder_chunks(span_seconds, duration_seconds, cfg["duration"])
 
     plans = plan_requests([MissingSpan(start, end)], timeframe)
 
-    # Chunk count equals the configured-duration ceiling of the span.
+    # Chunk count equals the configured-duration ceiling of the span; the
+    # durations are span-derived (the final chunk is narrower than the window).
     assert len(plans) == expected_count
-    assert len(plans) == -(-span_seconds // duration_seconds)
+    assert len(plans) == len(expected_chunks)
 
-    # Each plan carries the timeframe bar_size/duration and its origin span.
-    for plan in plans:
+    # Each plan carries the timeframe bar_size, its span-derived duration and
+    # its origin span.
+    for plan, (duration, _duration_seconds) in zip(plans, expected_chunks):
         assert isinstance(plan, RequestPlan)
-        assert plan.duration == cfg["duration"]
+        assert plan.duration == duration
         assert plan.bar_size == cfg["bar_size"]
         assert plan.span_start_ts == start and plan.span_end_ts == end
 
     anchors = [_parse_end(p.endDateTime) for p in plans]
+    expected_anchors = []
+    anchor = end
+    for _duration, seconds in expected_chunks:
+        expected_anchors.append(anchor)
+        anchor -= seconds
 
-    # Newest first, first anchor at the span end, successive anchors step back by
-    # exactly one configured duration.
-    expected_anchors = [end - i * duration_seconds for i in range(expected_count)]
+    # Newest first, first anchor at the span end, successive anchors step back
+    # by the duration of the chunk just planned.
     assert anchors == expected_anchors
     assert anchors == sorted(anchors, reverse=True)
 

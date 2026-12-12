@@ -45,9 +45,10 @@ def test_session_bands_intraday_returns_pre_post_overnight():
                        and b["start_ts"] == _et_ts(2024, 1, 10, 20, 0)]
     assert len(jan10_overnight) == 1
     assert jan10_overnight[0]["end_ts"] == _et_ts(2024, 1, 11, 4, 0)
-    # day 3 post should end at t_max
+    # day 3 post should end at the newest bar's own span end (D129:
+    # `t_max + bar_period`, not `t_max`).
     assert bands[-1]["start_ts"] == _et_ts(2024, 1, 12, 16, 0)
-    assert bands[-1]["end_ts"] == t_max
+    assert bands[-1]["end_ts"] == t_max + 300
 
 def test_session_bands_1day_returns_empty():
     bars = [_bar(BASE_TS), _bar(BASE_TS+3600)]
@@ -93,28 +94,34 @@ def test_session_bands_dst_transition():
     assert dt9.hour == 8
 
 def test_session_bands_boundary_classification_and_clipping():
-    # Test clipping: t_min exactly at 09:30, t_max exactly at 16:00
+    # Test clipping: t_min exactly at 09:30, t_max exactly at 16:00. Pre ends
+    # at 09:30 (zero length) and the post window opens at 16:00; D129's clip
+    # end is `t_max + bar_period` (16:05), so the post band now covers the
+    # newest bar's own span instead of being zero-width.
     t_0930 = _et_ts(2024, 1, 16, 9, 30)
     t_1600 = _et_ts(2024, 1, 16, 16, 0)
-    # Range starts at 09:30, ends at 16:00 -> no pre/post should be included for that day because pre [04:00,09:30) ends at 09:30 (zero length if clipped), post starts at 16:00 starts at t_max (zero length if we consider interval [16:00,20:00) but clipped start==end? Actually our intersect logic excludes zero-length, so for range [09:30,16:00) pre would be [04:00,09:30) intersect -> [09:30,09:30) length 0 -> excluded, post [16:00,20:00) intersect -> [16:00,16:00) length 0 -> excluded. So bands should be empty for that single day range where min==09:30 and max==16:00.
     bars = [_bar(t_0930), _bar(t_1600)]
     bands = session_bands(bars, "5 mins")
     # No band should straddle RTH; verify no band covers 09:30-16:00
     for b in bands:
         assert not (b["start_ts"] <= t_0930 < b["end_ts"] and b["kind"] == "pre")
         assert not (b["start_ts"] <= t_1600 < b["end_ts"] and b["kind"] == "post" and b["start_ts"] != t_1600)  # post starts at 16:00, so t_1600 should be start
+    # The 16:00 bar's own span is shaded by the post band.
+    post_edge = [b for b in bands if b["kind"] == "post"]
+    assert post_edge == [{"kind": "post", "start_ts": t_1600,
+                          "end_ts": t_1600 + 300}]
     # Now test that post band starting at 16:00 is correctly included when range extends past
     bars2 = [_bar(t_0930), _bar(_et_ts(2024, 1, 16, 17, 0))]
     bands2 = session_bands(bars2, "5 mins")
     post = [b for b in bands2 if b["kind"] == "post"]
     assert post[0]["start_ts"] == t_1600
-    # Clipping: no band extends outside [t_min, t_max]
+    # Clipping: no band extends outside [t_min, t_max + one bar period]
     t_min = _et_ts(2024, 1, 17, 5, 0)
     t_max = _et_ts(2024, 1, 17, 18, 0)
     bands3 = session_bands([_bar(t_min), _bar(t_max)], "5 mins")
     for b in bands3:
         assert b["start_ts"] >= t_min
-        assert b["end_ts"] <= t_max
+        assert b["end_ts"] <= t_max + 300
 
 
 # ── Q-54 (a): boundary validation — warn once with the count, skip bad rows ──
@@ -153,7 +160,8 @@ def test_Q54_invalid_ts_rows_warn_and_skip(caplog):
     assert bands[0]["start_ts"] == t0  # pre clipped to first valid bar
     assert bands[0]["end_ts"] == _et_ts(2024, 1, 15, 9, 30)
     assert bands[1]["start_ts"] == _et_ts(2024, 1, 15, 16, 0)
-    assert bands[1]["end_ts"] == t1  # post clipped to last valid bar
+    # D129: the clip ends on the newest bar's own span, not at its `ts`.
+    assert bands[1]["end_ts"] == t1 + 300
     # One concise warning reporting the skipped-row count, not per-row noise.
     warns = [r for r in caplog.records
              if r.name == "services.session_service"
@@ -179,3 +187,48 @@ def test_Q54_valid_input_logs_no_warning(caplog, recwarn):
     assert len(bands) == 2
     assert [r for r in recwarn.list
             if r.filename == "session_service.py"] == []
+
+
+# ── D129: the clip ends on the newest bar's own span ────────────────────────
+
+
+def test_d129_clip_end_is_the_newest_bars_own_span():
+    """Every kind clips to ``t_max + bar_period``; the window end wins where
+    narrower (AC-D129.1, AC-D129.2)."""
+    period = 300  # "5 mins"
+
+    def band(kind, bars):
+        rows = [b for b in session_bands(bars, "5 mins") if b["kind"] == kind]
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    pre = band("pre", [_bar(_et_ts(2024, 1, 10, 4, 0)),
+                       _bar(_et_ts(2024, 1, 10, 9, 0))])
+    assert pre["end_ts"] == _et_ts(2024, 1, 10, 9, 0) + period
+    post_newest = _et_ts(2024, 1, 10, 19, 0)
+    post = band("post", [_bar(_et_ts(2024, 1, 10, 16, 0)),
+                         _bar(post_newest)])
+    assert post["end_ts"] == post_newest + period
+    night_newest = _et_ts(2024, 1, 10, 23, 0)
+    overnight = band("overnight", [_bar(_et_ts(2024, 1, 10, 20, 0)),
+                                   _bar(night_newest)])
+    assert overnight["end_ts"] == night_newest + period
+
+    # The window end still wins where it is narrower than the clip ceiling.
+    narrow_newest = _et_ts(2024, 1, 10, 19, 58)
+    narrow = band("post", [_bar(_et_ts(2024, 1, 10, 16, 0)),
+                           _bar(narrow_newest)])
+    assert narrow["end_ts"] == _et_ts(2024, 1, 10, 20, 0)
+    assert narrow["end_ts"] < narrow_newest + period
+
+    # A one-bar session shades that bar's own span (the reported defect).
+    two = session_bands([_bar(_et_ts(2024, 1, 10, 16, 0)),
+                         _bar(_et_ts(2024, 1, 10, 20, 0))], "5 mins")
+    assert [b for b in two if b["kind"] == "overnight"] == [
+        {"kind": "overnight",
+         "start_ts": _et_ts(2024, 1, 10, 20, 0),
+         "end_ts": _et_ts(2024, 1, 10, 20, 0) + period}]
+    assert session_bands([_bar(_et_ts(2024, 1, 10, 21, 0))], "5 mins") == [
+        {"kind": "overnight",
+         "start_ts": _et_ts(2024, 1, 10, 21, 0),
+         "end_ts": _et_ts(2024, 1, 10, 21, 5)}]

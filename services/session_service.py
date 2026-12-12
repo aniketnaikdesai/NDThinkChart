@@ -12,6 +12,7 @@ import math
 from datetime import datetime, timedelta
 from typing import List, Dict
 
+from services.backfill_service import bar_period_seconds
 from services.time_collapse_service import is_daily_or_coarser
 
 try:
@@ -48,7 +49,8 @@ def session_bands(bars, timeframe: str) -> List[Dict]:
         list of dicts {kind: "pre"|"post"|"overnight", start_ts: int,
         end_ts: int} where pre is 04:00-09:30 ET, post is 16:00-20:00 ET and
         overnight is [20:00 ET on D, 04:00 ET on D+1) (attributed to the ET
-        date it starts), each clipped to [t_min, t_max] of the bars.
+        date it starts), each clipped to ``[t_min, t_max + one bar period]``
+        of the bars (D129 — the newest bar's own span is shaded).
 
         Returns [] for daily-and-coarser timeframes (S-P8-4) or bars empty.
     """
@@ -82,6 +84,14 @@ def session_bands(bars, timeframe: str) -> List[Dict]:
     # Determine range
     t_min = min(ts_values)
     t_max = max(ts_values)
+    # D129: the clip ceiling is the newest bar's own span. The newest bar's
+    # interval ends one bar period after its ``ts``, so every window is
+    # clipped to ``[t_min, t_max + bar_period]`` for all three kinds; the
+    # half-open windows keep a zero-width clip empty (the ``e > s`` gate
+    # below), so a load whose newest bar ends exactly at a window's start
+    # still emits nothing for that window. ``bar_period_seconds`` is the one
+    # timeframe-period authority (AP-P33-8).
+    clip_end = t_max + bar_period_seconds(timeframe)
 
     start_date = _et_date(t_min).date()
     end_date = _et_date(t_max).date()
@@ -99,22 +109,22 @@ def session_bands(bars, timeframe: str) -> List[Dict]:
         overnight_start = _ts_at_et(cur, 20, 0)
         overnight_end = _ts_at_et(cur + timedelta(days=1), 4, 0)
 
-        # Pre band intersect [t_min, t_max]
+        # Pre band intersect [t_min, t_max + bar_period]
         s = max(pre_start, t_min)
-        e = min(pre_end, t_max)
+        e = min(pre_end, clip_end)
         # Only include if interval has positive length (end > start)
         # If t_max exactly equals pre_end, interval length zero -> exclude? But spec says pre is [04:00,09:30) so 09:30 not included.
         # We keep strict >; test for clipping will check no band extends outside.
         if e > s:
             bands.append({"kind": "pre", "start_ts": s, "end_ts": e})
         s = max(post_start, t_min)
-        e = min(post_end, t_max)
+        e = min(post_end, clip_end)
         if e > s:
             bands.append({"kind": "post", "start_ts": s, "end_ts": e})
-        # Overnight band [20:00 D, 04:00 D+1) intersect [t_min, t_max]; the
+        # Overnight band [20:00 D, 04:00 D+1) intersect [t_min, clip_end]; the
         # D+1 endpoint comes from the date through _ts_at_et (never seconds).
         s = max(overnight_start, t_min)
-        e = min(overnight_end, t_max)
+        e = min(overnight_end, clip_end)
         if e > s:
             bands.append({"kind": "overnight", "start_ts": s, "end_ts": e})
 

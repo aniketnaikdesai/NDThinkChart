@@ -110,6 +110,16 @@ def _et_ts(y: int, m: int, d: int, h: int = 0, minute: int = 0) -> int:
     return int(datetime(y, m, d, h, minute, tzinfo=EASTERN).timestamp())
 
 
+def _duration_seconds(duration: str) -> int:
+    """Seconds for an IBKR duration string (``N S``/``D``/``W``/``M``/``Y``)."""
+    units = {"S": 1, "D": 86_400, "W": 7 * 86_400, "M": 30 * 86_400,
+             "Y": 365 * 86_400}
+    token = (duration or "").strip().upper()
+    if token and token[-1] in units and token[:-1].strip().isdigit():
+        return int(token[:-1]) * units[token[-1]]
+    return int(token)
+
+
 def _et_date(ts: int):
     return datetime.fromtimestamp(ts, tz=EASTERN).date()
 
@@ -432,14 +442,16 @@ def test_t13_wide_wave_holds_pacing_gates_and_defers(monkeypatch, qapp):
         monkeypatch.setattr(pacing, "historical_wait_seconds", spy_wait)
         monkeypatch.setattr(pacing, "record_historical_slot", spy_slot)
 
-        # The widened duration is the live production value (Q-47 approved;
-        # T12 guards it). Re-asserted here so the wave shape is explicit.
+        # The configured duration stays the approved production value (Q-47;
+        # T12 guards it) and is the ceiling; D118 derives the actual duration
+        # from the three-calendar-day span, so it is `3 D`, not the ceiling.
         monkeypatch.setitem(TIMEFRAME_CONFIG["1 min"], "duration", "30 D")
         span = MissingSpan(start_ts=_et_ts(2026, 10, 26),
                            end_ts=_et_ts(2026, 10, 29))
         plans = plan_requests([span], "1 min")
         assert len(plans) == 1  # the wide shot is one request
-        assert plans[0].duration == "30 D"
+        assert plans[0].duration == "3 D"
+        assert plans[0].duration != TIMEFRAME_CONFIG["1 min"]["duration"]
 
         sess = win.get_or_create_session("P7W3C")
         sess._wave_extended_hours = False
@@ -462,11 +474,11 @@ def test_t13_wide_wave_holds_pacing_gates_and_defers(monkeypatch, qapp):
         assert "pacing-limited" in (win.status_bar.currentMessage() or "")
         assert slept == []  # never slept on the GUI thread
 
-        # --- gate passes: the deferred chunk issues with the wide duration --
+        # --- gate passes: the deferred chunk issues with its span duration --
         pacing._last_hist_time = time.time() - 10.0
         sess._on_wave_continue_timeout()
         assert len(stub.calls) == 1
-        assert stub.calls[0]["duration"] == "30 D"
+        assert stub.calls[0]["duration"] == "3 D"
         assert slots["n"] == 1  # exactly one slot spent for one request
 
         # --- rolling-budget gate: a spent budget defers with a long wait ---
@@ -519,11 +531,26 @@ def test_t14_empty_wide_request_surfaces_and_rolls_back(monkeypatch, qapp,
             win.symbol_input.setText(symbol)
             win.tf_combo.setCurrentText(tf)
             win.load_chart()
-            wide_calls = [c for c in stub.calls
-                          if c.get("duration") == "30 D"]
+            session = win.get_or_create_session(symbol)
+            wide_calls = [
+                c for c in stub.calls if c["reqId"] in session._req_to_plan
+            ]
+            # D118: select this load's requests by the plan each one carries,
+            # then assert the issued duration is that plan's span-derived value
+            # and covers the plan's span — never the old `== "30 D"` ceiling.
+            assert wide_calls, (
+                "no issued request is registered to a plan: "
+                f"{[c.get('duration') for c in stub.calls]}"
+            )
+            assert len(wide_calls) == len(stub.calls)
+            for call in wide_calls:
+                plan = session._req_to_plan[call["reqId"]]
+                assert call["duration"] == plan.duration
+                assert _duration_seconds(call["duration"]) >= (
+                    plan.span_end_ts - plan.span_start_ts
+                )
             # Floor span + missing span, one wide request each (chained
             # baseline would need ~50): the wide shot collapsed the wave.
-            assert len(wide_calls) >= 1
             assert len(stub.calls) < 10
             wide_ids = [c["reqId"] for c in wide_calls]
             # TWS answers short on the wide requests: zero bars, end markers.
@@ -554,8 +581,16 @@ def test_t14_empty_wide_request_surfaces_and_rolls_back(monkeypatch, qapp,
                    for s in spans)
         rollback = plan_requests(spans, tf)
         assert len(rollback) >= 1  # the uncovered gap is re-coverable
-        assert all(p.duration == TIMEFRAME_CONFIG[tf]["duration"] for p in rollback)
-        assert all(p.duration == "30 D" for p in rollback)
+        ceiling = TIMEFRAME_CONFIG[tf]["duration"]
+        for plan in rollback:
+            gap_seconds = plan.span_end_ts - plan.span_start_ts
+            assert _duration_seconds(plan.duration) >= gap_seconds, (
+                f"rollback plan {plan.duration!r} does not cover its "
+                f"{gap_seconds}s gap"
+            )
+            assert _duration_seconds(plan.duration) <= _duration_seconds(ceiling)
+        # The narrow gap is planned for itself, not copied from the ceiling.
+        assert any(p.duration != ceiling for p in rollback)
     finally:
         _clear(symbol, tf)
         win.close()

@@ -1,4 +1,5 @@
 import json
+import math
 import time
 
 from data.db import db
@@ -98,7 +99,17 @@ class AlarmStore:
 
     @staticmethod
     def set_price(alarm_id: int, price: float) -> None:
-        AlarmStore.update(alarm_id, price=float(price))
+        # D131/S-P33-20: a level at or below zero, or non-finite, can never
+        # satisfy the evaluation rule (prev <= level < curr), so it would
+        # leave a permanently dead alarm looking armed. Refuse it here as
+        # well as at the page handler; the dialog clamp is unchanged.
+        value = float(price)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"set_price: price must be a positive finite number, "
+                f"got {price!r}"
+            )
+        AlarmStore.update(alarm_id, price=value)
 
     @staticmethod
     def set_sound(alarm_id: int, sound: bool) -> None:

@@ -9,8 +9,9 @@ ordinary edits do not break it while a new claim does.
 
 The release half is the reverse of the wording half: ``release_resources``'s
 docstring is the contract, so the body is asserted bucket by bucket after a
-call. ``memory_bytes`` is deliberately not extended (AR-P30-6): it still
-accounts the bar log only.
+call. ``memory_bytes`` now accounts both transport logs — P33/D122.1 revises
+AR-P30-6: the retained channel logs are reported in their own bucket, and the
+release still empties them.
 """
 
 from __future__ import annotations

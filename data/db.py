@@ -6,10 +6,19 @@ deliberately — a stale table is cheaper than a schema change — so nothing
 reads or writes it any more.
 """
 
+import logging
 import sqlite3
+from datetime import datetime, timezone
 
 from config import paths
 from data import db_backup
+
+_LOG = logging.getLogger(__name__)
+
+# D115.4 / S-P33-3: the one-shot marker for the contaminated learned-cache
+# purge. A learned table cannot express "already purged" by its own state (it
+# legitimately refills), so this key is the record that the purge ran.
+_VOLUME_BASELINE_PURGE_KEY = "volume_baseline_purge_v1"
 
 
 class DB:
@@ -145,6 +154,13 @@ class DB:
             updated_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (resolved_contract, bucket)
         );
+        -- P33 / D115.4: one-shot migration markers, one row per marker.
+        -- The purge below writes the volume-baseline purge key = its
+        -- ISO-8601 timestamp. No index, no FK; only reader is the guard.
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         """
         self.conn.executescript(schema)
         self._migrate_schema()
@@ -252,6 +268,40 @@ class DB:
         # unconditionally here, and IF EXISTS keeps this an idempotent,
         # crash-safe no-op on fresh DBs and after the first drop.
         self.conn.execute("DROP TABLE IF EXISTS footprint_cache")
+        # D115.4 / S-P33-3 (A270, Q124): the learned volume_baseline cache was
+        # contaminated by samples recorded from more than one timeframe, and a
+        # row cannot be attributed to a timeframe, so the whole table is
+        # deleted exactly once per database, behind this keyed marker. The
+        # marker check comes first: a second open deletes nothing and logs
+        # nothing. One transaction carries the delete, its count and the
+        # marker; nothing is recomputed or back-filled -- the table re-warms
+        # only from real bars via record()/prime_from_bars(). This is a
+        # DB-open migration and no bar path can reach it.
+        _purged = self.conn.execute(
+            "SELECT value FROM app_meta WHERE key = ?",
+            (_VOLUME_BASELINE_PURGE_KEY,),
+        ).fetchone()
+        if _purged is None:
+            purged_at = datetime.now(timezone.utc).isoformat()
+            with self.conn:
+                deleted = self.conn.execute(
+                    "SELECT COUNT(*) FROM volume_baseline"
+                ).fetchone()[0]
+                self.conn.execute("DELETE FROM volume_baseline")
+                self.conn.execute(
+                    "INSERT INTO app_meta (key, value) VALUES (?, ?)",
+                    (_VOLUME_BASELINE_PURGE_KEY, purged_at),
+                )
+            _LOG.info(
+                "Purged %d learned volume_baseline row(s): the cache was "
+                "contaminated by mixed-timeframe samples (D115.4), so no row "
+                "can be attributed to a timeframe. Nothing was recomputed; "
+                "the table re-warms only from real bars via "
+                "record()/prime_from_bars(). Marker %s = %s.",
+                deleted,
+                _VOLUME_BASELINE_PURGE_KEY,
+                purged_at,
+            )
 
     def _table_columns(self, table_name: str) -> set[str]:
         cursor = self.conn.cursor()
@@ -316,17 +366,20 @@ class DB:
             sort_order: optional list of sort-order strings (same length as symbols).
                 If not provided, numeric indices are used.
         """
-        cursor = self.conn.cursor()
-        cursor.execute("DELETE FROM watchlist")
+        # D130/S-P33-19: validate before any statement, so a refused replace
+        # can never leave the shared connection mid-transaction (the next
+        # unrelated commit() would otherwise durably wipe the table), then
+        # run the DELETE + inserts as one transaction.
+        if sort_order is not None and len(sort_order) != len(symbols):
+            raise ValueError("sort_order must have same length as symbols")
         if sort_order is None:
             sort_order = [str(i) for i in range(len(symbols))]
-        elif len(sort_order) != len(symbols):
-            raise ValueError("sort_order must have same length as symbols")
-        cursor.executemany(
-            "INSERT OR REPLACE INTO watchlist (symbol, category, sort_order) VALUES (?, ?, ?)",
-            [(sym, category, sort_order[i]) for i, sym in enumerate(symbols)],
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute("DELETE FROM watchlist")
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO watchlist (symbol, category, sort_order) VALUES (?, ?, ?)",
+                [(sym, category, sort_order[i]) for i, sym in enumerate(symbols)],
+            )
 
 
 # Main thread singleton

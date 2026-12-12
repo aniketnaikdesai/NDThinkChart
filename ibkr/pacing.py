@@ -28,6 +28,15 @@ class PacingManager:
     # Pad the binding interval wait by this margin (never above one interval).
     _INTERVAL_SAFETY_MARGIN_S = 0.05
 
+    # D120: one rolling second of generic send stamps bounds a batch, so idle
+    # time can never bank more than one window of permits.
+    _GENERIC_WINDOW_S = 1.0
+    # D120: the window's unit budget. Read once at import: the phase freezes
+    # ``settings.MAX_REQ_PER_SEC`` (50), and a fixture that monkeypatches the
+    # setting to pin the minimum *interval* must not silently retune the
+    # window's capacity behind the replay's slice.
+    _GENERIC_WINDOW_CAP = max(1, int(settings.MAX_REQ_PER_SEC))
+
     def __init__(self):
         self._lock = threading.Lock()
         self._last_req_time = 0.0
@@ -36,6 +45,19 @@ class PacingManager:
         # non-zero inside ``generic_batch``; cleared in its ``finally`` and
         # by ``reset_for_tests`` so it can never admit a later send.
         self._batch_remaining = 0
+        # D120: stamps of the generic sends already issued, inside the
+        # trailing one-second window. A batch reservation is a slice of this
+        # ledger, and every retire/cancel send booked through it consumes a
+        # unit too (AC-D120.1/.2).
+        self._generic_send_times: deque = deque()
+        # True only while a reservation body runs: sends inside it are
+        # booked once, on exit, from the reservation itself.
+        self._batch_open = False
+        # Monotonic in production; fixtures that replace ``pacing.time`` with
+        # a hand-driven clock fall back to its wall clock.
+        self._now = (
+            time.monotonic if hasattr(time, "monotonic") else time.time
+        )
         self._rt_window = 600.0
         self._rt_times: deque = deque()
         # D28.3: rolling 600s window for reqHistoricalData. Same shape as
@@ -66,29 +88,80 @@ class PacingManager:
         Call only after the request was actually sent, mirroring
         ``record_historical_slot`` / ``record_realtime_slot``. Lock held
         only for bookkeeping.
+
+        D120: outside an open reservation the send is also booked into the
+        rolling one-second ledger, so the next batch sees it. Inside one, the
+        reservation books all of its units on exit (the body's per-send
+        records would otherwise count twice).
         """
         with self._lock:
             self._last_req_time = time.time()
+            if not self._batch_open:
+                now = self._now()
+                self._expire_generic_sends(now)
+                self._generic_send_times.append(now)
+
+    def _expire_generic_sends(self, now: float) -> None:
+        """Drop generic sends older than the rolling window. Hold the lock."""
+        while (
+            self._generic_send_times
+            and now - self._generic_send_times[0] >= self._GENERIC_WINDOW_S
+        ):
+            self._generic_send_times.popleft()
+
+    def _wait_for_generic_units(self, units: int, now: float) -> float:
+        """Wait until ``units`` fit beside the in-window stamps (lock held)."""
+        if units <= 0:
+            return 0.0
+        excess = (
+            len(self._generic_send_times) + units - self._GENERIC_WINDOW_CAP
+        )
+        if excess <= 0:
+            return 0.0
+        # The ``excess``-th oldest stamp's expiry frees enough units.
+        oldest_in_the_way = self._generic_send_times[excess - 1]
+        return max(0.0, oldest_in_the_way + self._GENERIC_WINDOW_S - now)
+
+    def generic_free_units(self) -> int:
+        """Free generic sends in the current one-second window.
+
+        Pure and non-blocking: the lock is held only around the deque
+        bookkeeping, and the interval clock is not touched.
+        """
+        with self._lock:
+            self._expire_generic_sends(self._now())
+            return max(
+                0, self._GENERIC_WINDOW_CAP - len(self._generic_send_times)
+            )
 
     def generic_wait_for_batch(self, count: int) -> float:
-        """Seconds until ``count`` back-to-back generic sends may issue.
+        """Seconds until ``count`` generic sends may issue back-to-back.
 
-        Pure and non-blocking. ``count <= 0`` is an empty reservation: it
-        reserves no unit and never touches the interval clock, so 0.0 is
-        reported. A batch of exactly one reserves one unit **by design**:
-        an open batch of ``n`` admits ``n`` calls to :meth:`throttle`
-        (AC-D71.5), so its single send is admitted without reading the
-        ordinary gate — a caller that wants the gate to decide must not
-        open a reservation. For ``count > 1`` the batch is modelled as
-        occupying ``count - 1`` further intervals after the last real send.
-        The lock is held only around the timestamp read.
+        D120: a rolling one-second ledger of the generic sends already
+        issued replaces the old average-credit formula — idle time no longer
+        banks an unbounded permit. ``0.0`` is returned only when the request
+        fits beside the stamps still inside the trailing window. A request
+        larger than the window can never fit in one window at all, so the
+        wait for the whole batch (at least one full window) is reported and
+        the caller slices. ``count <= 0`` reserves nothing and waits 0.0.
+
+        Pure and non-blocking: the lock is held only around the deque
+        bookkeeping (D28.1).
         """
-        if count <= 1:
+        units = int(count)
+        if units <= 0:
             return 0.0
         with self._lock:
-            now = time.time()
-            interval = 1.0 / settings.MAX_REQ_PER_SEC
-            return max(0.0, (count - 1) * interval - (now - self._last_req_time))
+            now = self._now()
+            self._expire_generic_sends(now)
+            cap = self._GENERIC_WINDOW_CAP
+            if units <= cap:
+                return self._wait_for_generic_units(units, now)
+            # ceil(units / cap) windows are needed; the first still waits for
+            # room beside the stamps already inside the window.
+            windows = (units + cap - 1) // cap
+            first = self._wait_for_generic_units(cap, now)
+            return first + (windows - 1) * self._GENERIC_WINDOW_S
 
     @contextlib.contextmanager
     def generic_batch(self, count: int):
@@ -100,16 +173,19 @@ class PacingManager:
         bookkeeping: it re-checks :meth:`generic_wait_for_batch` before the
         body runs (raising ``PacingExceeded`` from ``__enter__`` so the body
         never executes), admits the next ``count`` calls to :meth:`throttle`
-        without consulting the gate, and on exit clears the reservation and
-        stamps the interval clock once for the whole burst.
+        without consulting the gate, and on exit clears the reservation,
+        stamps the interval clock once for the whole burst, and books the
+        reservation's units into the rolling one-second ledger.
+
+        D120: the reservation is bounded by the window's free units. A
+        ``count`` above them — and any ``count`` above ``MAX_REQ_PER_SEC`` —
+        raises ``PacingExceeded`` before the body, so a caller with more
+        sends than one window takes a slice per pass instead of bursting.
 
         An empty reservation (``count <= 0``) is not spendable and does not
-        touch the interval clock: the body still runs — so a caller can pass
-        a derived count unguarded, as ``replay_all`` does — but no unit is
-        reserved, the gate decides every send, and the exit stamp is
-        skipped. A batch of exactly one admits its single send by design
-        (an open batch of ``n`` admits ``n`` calls, AC-D71.5) and likewise
-        stamps the clock once on exit.
+        touch the interval clock or the ledger: the body still runs — so a
+        caller can pass a derived count unguarded, as ``replay_all`` does —
+        but no unit is reserved, and the gate decides every send.
 
         Fail-closed: a send beyond the reservation falls through to the
         unchanged gate — admitted only when the interval has genuinely
@@ -124,12 +200,30 @@ class PacingManager:
         if wait > 0:
             raise PacingExceeded(wait)
         with self._lock:
+            now = self._now()
+            self._expire_generic_sends(now)
+            free = self._GENERIC_WINDOW_CAP - len(self._generic_send_times)
+            if units > free:
+                # Defensive: a concurrent send took the room between the
+                # wait above and this reservation.
+                raise PacingExceeded(self._wait_for_generic_units(units, now))
             self._batch_remaining = units
+            self._batch_open = True
         try:
             yield
         finally:
             with self._lock:
                 self._batch_remaining = 0
+                self._batch_open = False
+                # The reservation books every unit once. ``record_request_slot``
+                # below contributes the first; the rest are appended here at
+                # the same instant, so the window is exhausted for one second.
+                extra = units - 1
+                if extra > 0:
+                    now = self._now()
+                    self._expire_generic_sends(now)
+                    for _ in range(extra):
+                        self._generic_send_times.append(now)
             self.record_request_slot()
 
     def throttle(self, *, stamp: bool = True) -> bool:
@@ -276,7 +370,8 @@ class PacingManager:
         """Clear pacing state. Test-only: keeps the suite hermetic.
 
         P26/D71: also drops any open batch reservation, so a leftover
-        counter can never admit a later send.
+        counter can never admit a later send. D120: the rolling ledger is
+        cleared with it.
         """
         with self._lock:
             self._rt_times.clear()
@@ -284,6 +379,8 @@ class PacingManager:
             self._last_hist_time = 0.0
             self._last_req_time = 0.0
             self._batch_remaining = 0
+            self._batch_open = False
+            self._generic_send_times.clear()
 
 
 # Global singleton

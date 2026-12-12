@@ -13053,3 +13053,408 @@ four existing suites' band enumerations (declared item by item in the plan); the
 | S-P32-3 | **No page code changes; the unused JS mirror is kept true and the acceptance is proved in the node suite.** `overlays.js::SESSION_COLORS` gains the same key (its comment updated); `chart.js`, `primitives.js`, `envelope.js`, `chart.html` and the vendored bundle are untouched; a new `envelope.test.js` case validates a `set_overlay` op carrying an `overnight` region, and a Python case asserts the JS table equals the Python table. Rationale: the page draws `region.color` at `region.alpha` and validates only that `kind` is a non-empty string, so a page change would be dead code; leaving the mirror stale would be a second copy of the session table that lies the moment a reader opens it (D104's exact defect shape). Alternative: no JS edit at all (rejected — the mirror then contradicts Python's, and the requirement's "the record and the renderer describe the same four sessions" would not hold for the shipped asset); deleting the JS copy (rejected — a shipped-asset change with no requirement behind it). | `[new in P32]` — implements D110.1's "grey means grey" on the shipped asset, `AC-D110.1`, `AC-D110.6`; proves `[revises nothing]` in the page. |
 | S-P32-4 | **The pre/post contract is pinned by a golden literal, and every existing kind-enumeration is updated item by item — never widened.** The new suite carries the exact pre/post band list (ET instants) the pre-change service produced for a fixed fixture and asserts the live list's `pre`/`post` entries equal it; the four existing suites' enumerations are updated to the three-kind contract, and the one case that asserted "no region spans two ET dates" gains an explicit overnight exemption **bounded by the overnight window itself** rather than dropping the rule for all kinds. Rationale: `AC-D110.6`'s failure mode (R203) is a test that is loosened until it passes; a literal golden cannot be satisfied by a widening, and keeping the single-day rule for pre/post preserves what the original case was actually protecting. Alternative: regenerate expectations from the changed service (rejected — a tautology); delete the cross-day case (rejected — it is the guard against a band reaching into a neighbour's candles). | `[new in P32]` — implements `AC-D110.6`, A263, R203; preserves ledger #2, #3, #9. |
 | S-P32-5 | **The record fence pins the constants, the three-kind contract and the record's own text, and its diff-scope check is time-scoped.** `tests/test_p32_fence.py` asserts the amended D1 table's four rows, `AC-D1.1`/`AC-D1.2`/`AC-D1.5` and `AC-D110.1`–`.9`, A258–A264 and R200–R207 present; the marker sentence and the `Current Tech Stack` block byte-identical to `git show <meta.baseline_commit>:docs/requirements/requirements.md`; `AC-D1.3`/`AC-D1.4` bodies unchanged against the same baseline; the three-kind contract, `#f59e0b`/`#60a5fa`/`#a1a1aa`, `0.10`, `-10` and the Python↔JS mirror equality read off the live modules. The fixed-baseline hunk check (changed lines confined to D1's block and the appended P32 section) uses `phase_is_closed` and skips once the phase's review log ends `Status: REVIEW_COMPLETE` (Q-98, the P31 precedent), while every presence/constant pin stays permanent. Rationale: `AC-D110.9` asks for both halves — a record that is right now and a delta that stays inside its declared scope; a permanent fixed-baseline diff would redden every later phase (Q-98), so only the delta half is time-scoped. Alternative: a pinned `PROTECTED_SPAN_SHA256` (rejected — P30 needed three re-pins when authorised deltas landed; comparing against the baseline commit says what `AC-D110.9` says without a literal to re-pin); no diff check at all (rejected — the requirement names it). | `[new in P32]` — implements `AC-D110.9`, `AC-D110.6`, D110.5; `[extends Q-98: the phase-closed predicate the P31 fence and the batch gate already use]`. |
+
+## Phase P33
+
+> Companion: `docs/plan.md` § *Phase P33* (traceability, six subsystem waves `P33-1`…`P33-6`, the 11-row
+> non-regression ledger mapped row by row, assumptions **AP-P33-1…12**, flagged issue **FI-P33-1**).
+> Requirements input: `docs/requirements/requirements.md` (`Status: READY_FOR_PLAN`) — **Phase P33
+> (D111–D132)**, Journeys 95–99, `AC-D111.1`–`AC-D132.4` (**86 criteria** — 22 defects carrying 3–5 each:
+> 4+4+5+5+3+3+3+3 / 5+3+3 / 4+4+4+5 / 3+4+4 / 5+4+4+4, summed by wave P33-1…P33-5 in each wave's
+> traceability order), A265–A285, R208–R223, the 11-row
+> non-regression ledger, **G9–G14** (owner-run live gates — named, never claimed), `open_questions.md` Q124
+> (non-blocking, default adopted), `design_gaps.md` DG144–DG149.
+>
+> **Baseline.** The build starts from the task graph's `meta.baseline_commit` — the commit the P33 draft sits
+> on (P32 closed: every P32 wave built and reviewed). No commit hash is copied into a test.
+>
+> **Verification note.** `verify_cache.py check --phase P33` reports no surviving P33 entry for any of the
+> twenty production files this phase touches (`changed (phase mismatch)` or `new` for all of them), so every
+> seam below was read directly in the working tree on 2026-12-12 and is cited by symbol, not by a line number
+> the build will move: `services/session_service.py` (whole file, 138 lines: `_ts_at_et`,
+> `session_bands`, the three clipped windows, `session_bands_for_range`), `data/bar_aggregator.py`
+> (`TIMEFRAME_SECONDS`, `BarAggregator.__init__`, `adopt_period_base`, `drop_period_base`, `push`),
+> `ui/ticker_session.py` (`set_bars`, `_adopt_period_base`, `ensure_rt_subscribed`, `release_rt`,
+> `aggregator_for`, `_evaluate_burst_alarms`, `_stamp_partial`, `on_historical_data_end`,
+> `on_historical_error`, `prime_aggregator`, `_cancel_history_requests`), `ui/main_window.py`
+> (`_on_rt_stream_error`, `_schedule_rt_retry`, `_attach_live_feed`, `_retry_attach_live_feed`,
+> `_replay_subscriptions`, `_maybe_prefetch`, `_finalize_history_wave`, `_on_session_prime_timeout`,
+> `_register_req_id`/`_unregister_req_id`, the switch-away release), `services/backfill_service.py`
+> (`plan_requests`, `bar_period_seconds`, `floor_bar_budget`), `ibkr/pacing.py`
+> (`generic_wait_for_batch`, `generic_batch`, `throttle`), `ibkr/subscription_manager.py::replay_all`,
+> `services/alarm_monitor.py::_start_monitoring`, `services/volume_baseline.py`
+> (`minutes_for_timeframe`, `record`, `_ensure_loaded`, `prime_from_bars`), `services/alarm_service.py`
+> (`evaluate_alarms`), `data/db.py` (`_init_schema`, `_migrate_schema`, `set_watchlist`),
+> `data/drawing_store.py::delete_group`, `data/alarm_store.py::set_price`, `ui/lwc_view.py`
+> (`_study_signature`, `reset_interaction`, `_publish_interaction_op`, `_on_page_alarm_moved`,
+> `session_regions`, `memory_bytes`, `release_resources`), `ui/lwc_bridge.py` (`CHANNELS`, `send_channel`,
+> `_channel_logs`, `_replay_channels`, `pageReady`), `chart_assets/lwc/chart.js`
+> (`priceAutoscaleProvider`, `installPriceProvider`, `pinPriceRange`, `clearPricePin`,
+> `applyZoomSelection`, the `symbol_change` stage, `coordinateForFrac`),
+> `chart_assets/lwc/studies.js::seriesFor`, `ui/watchlist_panel.py::_flash`,
+> `config/instance_lock.py` (whole file), `main.py::main`, `config/paths.py` (the import-time mkdir), and the
+> suites the plan names.
+>
+> **What this phase does *not* change.** No dependency, no engine, no renderer, no wire version, no channel
+> list, no settings key, no order path. One **table** is added (`app_meta`, a marker store) and one **op kind**
+> is added to the existing interaction channel (`price_pin`, the replay of a durable page state — see
+> **S-P33-12** and **FI-P33-1**). `services/market_calendar.py::session_windows` is **not** widened; the D21
+> collapse is untouched; `tests/d1_span.py` remains the only D1 boundary definition; P32's band constants are
+> byte-identical.
+
+### Relationship to prior phases
+
+Every decision below carries one label; anything unlabeled reads as `[new in P33]`.
+
+- **`[extends P25/P31: the period-base adoption and the aggregator's duplicate guard]`** — D111 makes
+  adoption an *epoch* fact (seed once per load, monotonic merge afterwards, a refreshed-this-load marker for
+  the partial rule); D121 changes `push`'s guard to `ts <` with an equal-`ts` replace. Both are value-level
+  changes inside `BarAggregator` and `TickerSession`; neither adds an aggregator path, a signal or a wire op.
+- **`[extends P26: the reconnect replay's transaction]`** — D120 keeps the all-or-nothing pass, the union
+  pre-check and the epoch fencing and adds a per-rolling-second ledger, a slice bounded by `MAX_REQ_PER_SEC`
+  per pass, a resumable pending queue for the remaining lines, and retire/cancel sends counted as units.
+- **`[extends P28: stream health, the attach predicate and the startup guards]`** — D112/D116/D117 add the
+  per-tenure acquisition latch and uniform retry/recovery on the *existing* `StreamHealth` budget and
+  `_transport_ready` predicate; D125/D127 turn the existing lock/DB refusal paths into truthful ones (the
+  lock stays in `main()`, the DB stays a singleton, the D65 backup behaviour is untouched).
+- **`[extends P29: the validate-then-one-transaction shape]`** — D130 applies D96's rule to `set_watchlist`
+  and `DrawingStore.delete_group`; D131 adds a value gate at a boundary that has none.
+- **`[extends P30: the interaction channel]`** — D122 gives the channel logs the bar log's supersession
+  property, names the durable interaction set, and reports the page's price pin so it can be replayed (the
+  same channel, the same envelope).
+- **`[extends Q-89/Q-97: the single installed price provider]`** — D124 keeps the one-provider design and
+  moves the pin *into* it: autoscale stays armed, the provider returns the pin while it exists, the
+  price-pane study series receive the same provider, and pin/clear re-apply the provider so the axis
+  recomputes **and** save/zero/restore the right price scale's `scaleMargins` while a pin exists (the inset
+  that otherwise renders the pin ≈1.43× wide). The Q-89/Q-97 rule "the option only ever holds a function" is
+  preserved: the margins are an option on the *price scale*, never a value in the provider option.
+- **`[revises P32: the load-edge clip and the renderer's end-edge guard]`** — D129 changes the service's
+  clip end from `t_max` to `t_max + bar_period` (all three kinds) **and** replaces `session_regions`'
+  `end > n - 1` *drop* with a clamp to the last bar's right edge (`n - 0.5`). The second half is a declared
+  revision of a P32-frozen gate, required by `AC-D110.3`'s amended text (`to` at the bar's own right edge)
+  and by `AC-D129.2`; without it the amended band would be emitted by the service and silently dropped by
+  the renderer. `FI-P32-1` is superseded for the clip point only; the coverage gate, the kinds, the windows,
+  the colours, the alpha and the z do not move. Because the replaced line is *source-pinned* by P32
+  (`tests/test_p32_overnight_band.py::test_r9_session_regions_body_and_signature_are_frozen`, line 345,
+  asserts the literal `"if end <= start or start < 0 or end > n - 1:"`), that case is **re-baselined, never
+  deleted** (AP-P33-10): its subject becomes the amended guard plus the clamp, and `session_regions`'
+  docstring sentence `0 <= from < to <= n - 1` moves to `n - 0.5` under the same assertion.
+- **`[revises AR-P30-6: `memory_bytes` counts the channel logs]`** — D122.1 requires the retained channel
+  ops to be visible in the ledger, which is exactly what AR-P30-6 said the ledger would not do. The bucket
+  is added; `release_resources` still empties the logs.
+- **`[new in P33: the one-shot learned-cache purge]`** — D115 adds an `app_meta` marker table and a
+  DB-open migration that deletes every `volume_baseline` row once (A270/Q124). It is the first *keyed*
+  one-shot marker in this repository; the D42/D46 migrations remain state-derived and untouched.
+- **`[revises nothing else]`** — D1–D110, the P32 band table, `market_calendar.session_windows`,
+  `plotted_index_rows`, `is_daily_or_coarser`, the D21 collapse, `TIMEFRAME_CONFIG`'s durations/bar sizes,
+  `settings.MAX_HISTORICAL_PER_600S`, `settings.MAX_RETRY_ATTEMPTS`, the alarm boundary rule, the D65
+  backup, the wire version and the arithmetic of `compute_study_values` are unchanged. P32's three in-place
+  amendments (D110.3 / AC-D110.3, AC-D110.6's scope parenthetical, FI-P32-1's clip-point note) are the
+  Analyst's record work and are **built** here as D129 — not re-litigated.
+
+### Codebase Summary (existing repository — P33 surface; pointer + deltas)
+
+The module index is `docs/codebase-map.md` (refreshed this phase; **no new production module**). What this
+phase touches, and what each site encodes today:
+
+| Site | What it encodes today | P33 disposition |
+|---|---|---|
+| `data/bar_aggregator.py` | `TIMEFRAME_SECONDS` (the canonical key map); `adopt_period_base` **replaces** the open state and leaves `_last_pushed_ts`; `push` drops `ts <= _last_pushed_ts`; an unknown timeframe silently takes 300 s | `[new/changed]` — adoption becomes epoch-guarded + monotonic-merge; `push` replaces at equal `ts`; `UnknownTimeframeError` + a validated constructor |
+| `ui/ticker_session.py` | `set_bars` calls `_adopt_period_base` on every replacement; `ensure_rt_subscribed` increments in the reqId branch and **assigns 1** in the fresh branch; burst bookkeeping runs for every aggregator; the prime registers a routing entry and only clears its id; `_stamp_partial` reads `covering_since` | `[new/changed]` — epoch/refresh state; `+= 1` on both branches; designated-timeframe gate; routing unregistration + guarded cancel; the refreshed-this-load clause in `_stamp_partial` |
+| `ui/main_window.py` | switch-away calls `release_rt()` unconditionally; three attach exits acquire no hold; the coalesced reload returns before any attach; badge+retry are primary-only; the prime timeout clears the id only; `_maybe_prefetch` queues one newest chunk whatever the budget; finalise re-reads and re-sets the series | `[new/changed]` — the latch gates the release; every session retries; the coalesce path recovers a terminal stream; the timeout retires its reqId and cancels; the prefetch is headroom-gated; the finalise adoption is the epoch path |
+| `services/backfill_service.py` | `plan_requests` requests `cfg["duration"]` for every span, `ceil(span/duration)` chunks, identity dedup only | `[new/changed]` — span union, span-derived duration from the legal ladder, identity dedup unchanged |
+| `ibkr/pacing.py` | `generic_wait_for_batch` = `max(0, (n-1)·interval − elapsed)`; `generic_batch` admits every send with no second-level gate | `[new/changed]` — a rolling one-second send ledger; a batch bounded by the window's free units; cancels counted |
+| `ibkr/subscription_manager.py` | `replay_all` one pass = pre-check → reissue batch → retire | `[new/changed]` — the generic set is sliced per pass with a resumable pending queue; retire sends reserve units |
+| `services/alarm_monitor.py` | `_start_monitoring` uses `"1m"` for the aggregator, the seed and the session | `[new/changed]` — canonical `"1 min"` only |
+| `services/volume_baseline.py` | `minutes_for_timeframe` falls back to `1.0`; `record` normalises by the bar's timeframe; `_ensure_loaded`/`prime_from_bars` call `float(v)` unguarded | `[new/changed]` — named error, filtered samples on both load paths |
+| `data/db.py` | `set_watchlist` deletes before validating; `_migrate_schema` is state-derived; no marker table | `[new/changed]` — validate→one transaction; `app_meta` + the one-shot purge (logger added) |
+| `services/session_service.py` | three windows clipped to `[t_min, t_max]`, `e > s` gate, sorted | `[new/changed]` — clip end `t_max + bar_period` |
+| `ui/lwc_view.py` | `_study_signature` = (len, last ts, config); `reset_interaction` publishes only when `before != IDLE`; `_on_page_alarm_moved` rejects only absent/non-numeric; `session_regions` drops `end > n - 1`; `memory_bytes` excludes the channel logs | `[new/changed]` — values in the signature; the intent always published; the non-positive gate; the end clamp; the `channel_logs` bucket |
+| `chart_assets/lwc/chart.js` | one provider installed at init; `pinPriceRange` flips `autoScale: false`; a `lwPricePinProbe()` that reports `{pin, range: priceAutoscaleProvider()}` (the provider's answer, never the axis); the right scale keeps the vendored default `scaleMargins {top: .2, bottom: .1}`; the symbol stage is inside the router-state op | `[new/changed]` — the pin carried with autoscale armed, provider re-applied on set/clear, the right scale's `scaleMargins` saved and zeroed while pinned and restored on clear, one `lwPriceProbe()` returning pin + provider return + option reads + pane height + rendered span, no autoscale flip |
+| `chart_assets/lwc/studies.js` | price-pane study series are created with no provider | `[new/changed]` — the shared provider is installed on pane-0 series |
+| `ui/lwc_bridge.py` | `_channel_logs[channel].extend(batch)` never trims; `_replay_channels` re-emits the full log | `[new/changed]` — per-channel supersession, durable interaction set, pin report/replay, a channel-log accessor |
+| `ui/watchlist_panel.py` | `_flash` stops the old timer and constructs a new `QTimer(self)` | `[new/changed]` — one timer per `(row, key)`, restarted |
+| `config/instance_lock.py` | any `tryLock(0)` failure = "already running"; no parent creation | `[new/changed]` — parent mkdir, `error()` classification, two distinct messages |
+| `main.py` / `config/paths.py` | `main()` has `try/finally` and no `except`; `paths` mkdirs at import | `[new/changed]` — one fatal dialog naming path+error, non-zero exit, no window built; the mkdir is deferred |
+| `data/alarm_store.py`, `data/drawing_store.py`, `services/alarm_service.py` | `set_price` casts and writes; `delete_group` is two statements with no transaction; `evaluate_alarms` is the boundary rule | `[new/changed]` (store, drawing store) / `[existing]` (alarm service — frozen) |
+| `data/models.py::Bar`, `services/chart_model.py`, `services/time_collapse_service.py`, `services/market_calendar.py`, `ibkr/market_data.py::TIMEFRAME_CONFIG`, `ui/lwc_host.py`, `ui/popout_window.py` | — | `[existing]` — read-only; `Bar` gains no field, `TIMEFRAME_CONFIG` and `session_windows` do not move |
+
+### Summary
+
+P33 closes 22 silent-wrong-value paths by making four *shared* mechanisms tell the truth instead of adding a
+patch per site: the aggregator's adoption becomes an epoch fact with a monotonic merge and a same-`ts`
+replace (D111/D121); the realtime hold becomes one acquisition latch per session tenure with an
+increment-only refcount and a retry path that every session shares (D112/D116/D117); the pacing model
+becomes a rolling-second ledger whose replay slices and resumes instead of bursting (D120); and the
+persistence layer gains one keyed one-shot marker so the contaminated learned cache is purged exactly once
+(D115/D126/D132). Everything else is surgical inside the module that owns the seam: span-derived planner
+durations, a headroom-gated prefetch, reqId routing that returns to baseline, a study signature that carries
+the forming bar's values, an unconditional `symbol_change` intent, superseding channel logs with a replayed
+durable interaction set, a provider-carried price pin with autoscale armed, a band clip that ends on the last
+bar's own span, one reused flash timer, a lock that distinguishes contention from a filesystem failure, a DB
+that fails in a dialog instead of a traceback, validate-before-write stores, and a non-positive alarm level
+refused at both boundaries. No finding is widened beyond its criterion, and the three live questions stay
+with the owner as G9–G14.
+
+### Tech Stack Decisions
+
+Constrained (existing) choices first — every one is a hard input, none is re-opened:
+
+| Decision | Choice | Rationale | Alternatives considered |
+|---|---|---|---|
+| Language / runtime | `[existing]` Python 3.11+ in the repo `.venv` (PyQt6 + QtWebEngine), vendored Lightweight Charts v5 | every fix is an edit inside a module that exists | — |
+| Chart engine / transport | `[existing]` LWC behind `LwBridge`, `{v: 1, ops: []}`, `CHANNELS` unchanged | P33 moves values and retention inside the shipped channels | an engine or protocol change (forbidden — Non-Goals; D47) |
+| Broker boundary | `[existing]` `ibapi` 9.81.1.post1 through `MarketDataManager`/`IBApiClient`; `TIMEFRAME_CONFIG` durations unchanged | D118 changes what the planner asks for, not the config table; D128 uses the existing `cancel_historical_data` | a second request path or a new duration table (rejected — Q-2's pacing invariant) |
+| Persistence | `[existing]` one SQLite connection, `_init_schema`/`_migrate_schema`, state-derived idempotence | every store fix is `with db.conn:` inside the existing connection | an ORM or a second connection (rejected — no requirement) |
+| Test harness | `[existing]` pytest + `pytest-qt` offscreen; `node --test` for shipped page assets; the `webengine`-marked page probes for real-page state | every criterion is offscreen-assertable; the D124 axis is read from the real page through `coordinateToPrice` | a pixel test (G9 is the owner's observation) |
+| **Marker storage** `[new in P33]` | one new table `app_meta(key TEXT PRIMARY KEY, value TEXT)` created with `CREATE TABLE IF NOT EXISTS`, holding `volume_baseline_purge_v1 = <ISO ts>` | the purge must run once per database, and a learned table cannot express "already purged" by its own state (it legitimately refills); a keyed marker is reusable by the next one-shot and is committed in the same transaction as the delete | `PRAGMA user_version` (rejected — one global integer, collides with any later migration's bump and cannot say *which* migration ran); a sentinel row inside `volume_baseline` (rejected — the purge deletes every row and `record` refills the table, so the marker would be deleted or double as data); a file marker (rejected — not per-database, lost on copy/move) |
+| **Pin replay op** `[new in P33]` | one new interaction-channel op kind `price_pin` `{op, range: {min, max} | null}`, replayed as durable state | AC-D122.3 names the pin as durable state that must survive a page reload; the page's pin is otherwise page-only, so Python must be told it and replay it | no pin replay (rejected — leaves AC-D122.3's pin clause unsatisfied); carrying the pin inside `set_visible_range` (rejected — it would change an existing op's payload that the parity suites pin) |
+
+### System Components
+
+- `[new/changed] data/bar_aggregator.py` — the aggregation authority. Gains `UnknownTimeframeError`, a
+  validated constructor, an epoch-aware `adopt_period_base(bar, *, epoch, merge)` (seed only when the
+  aggregator holds no state, or holds an untouched base of the current epoch; a *different* current-period
+  row merges monotonically: `open` from the base, `high = max`, `low = min`, `close` the row's own,
+  `volume = max`), a `refresh_this_load` flag that a merge sets, and `push`'s guard `ts < _last_pushed_ts`
+  plus an equal-`ts` replace of the open row. `_last_pushed_ts` semantics are untouched.
+- `[new/changed] ui/ticker_session.py` — the session. `set_bars` opens/uses the load's adoption epoch and
+  adopts through the epoch rule; `_stamp_partial` adds the `refresh_this_load` clause (a base is not a
+  completeness claim); `ensure_rt_subscribed` increments in **both** branches; `aggregator_for` validates the
+  key; `_evaluate_burst_alarms` returns early unless `bar.timeframe` is the designated `"1 min"`;
+  `on_historical_data_end`/`on_historical_error` unregister routing; `prime_aggregator` records its reqId for
+  retirement; `_cancel_history_requests` and the prime timeout share one guarded cancel helper;
+  `_maybe_prefetch`'s caller gates on headroom.
+- `[new/changed] ui/main_window.py` — the window. One latch attribute (`_rt_hold_acquired`) set only where
+  `ensure_rt_subscribed()` returned and cleared on release; the switch-away release consults it; a
+  same-symbol reload that already holds neither re-attaches nor adds a hold; `_on_rt_stream_error` schedules
+  a bounded retry for **every** session (badge/status remain primary-only); the coalesced reload recovers a
+  terminal stream; the prime timeout retires and cancels its reqId; the prefetch gate reads
+  `floor_bar_budget`.
+- `[new/changed] services/backfill_service.py` — the planner. `plan_requests` unions overlapping/touching
+  spans, then derives each plan's duration from the remaining span through one legal ladder (`S` for spans
+  under an hour, `D`/`Y` above, ceiling = the configured duration, floor = one bar period), keeping the
+  identity dedup and the newest-first order.
+- `[new/changed] ibkr/pacing.py` + `[new/changed] ibkr/subscription_manager.py` — the pacing ledger and the
+  replay. A rolling deque of generic send stamps (1 s window) replaces the average-credit formula;
+  `generic_wait_for_batch(count)` reports the wait until `min(count, MAX_REQ_PER_SEC)` sends fit beside the
+  stamps still inside the window; `generic_batch` admits no more than the window's free units (a larger
+  reservation raises `PacingExceeded` **before** the body); `replay_all` takes one admitted slice per pass,
+  keeps the remainder in a manager-held pending queue resumed by the caller's existing serial-fenced
+  deferral, and books retire/cancel sends inside the same reservation.
+- `[new/changed] services/session_service.py` — the band service. `t_max + bar_period` is the clip ceiling
+  for all three kinds, `bar_period` read through `bar_period_seconds(timeframe)` (the one existing period
+  authority); the `e > s` gate, the sort, the windows, the daily gate and the coverage semantics unchanged.
+- `[new/changed] ui/lwc_view.py` — the view. `_study_signature` includes the last plotted bar's six values;
+  `reset_interaction` always publishes one `symbol_change` router-state op; `_on_page_alarm_moved` refuses
+  `price <= 0`/non-finite; `session_regions` clamps its end edge to `n - 0.5`; `memory_bytes` gains a
+  `channel_logs` bucket; a `price_pin` report handler stores the page's pin for replay.
+- `[new/changed] chart_assets/lwc/chart.js` + `[new/changed] chart_assets/lwc/studies.js` — the page. The pin
+  is provider state only (no `autoScale: false`), pin/clear re-apply the provider and re-arm autoscale, **and
+  `pinPriceRange` saves the right price scale's `scaleMargins`** (read back from
+  `chart.priceScale("right").options()`, saved once per pin on the unpinned→pinned transition) **applying
+  `{top: 0, bottom: 0}` while the pin exists; `clearPricePin` restores the saved value** (the symbol change
+  already routes through it, so the restore has one home). The provider is exposed for study series;
+  `lwPricePinProbe` is kept unchanged (its junk-pin robustness is driven by `controls.test.js`), and the new
+  `window.lwPriceProbe()` returns **one** object — `pin`, `provider` (the installed provider's exact return),
+  `autoScale`, `scaleMargins`, `paneHeight` (`chart.panes()[0].getHeight()`), `rendered`
+  (`coordinateToPrice(paneHeight)`/`coordinateToPrice(0)`) and `tick` (the active series'
+  `priceFormat.minMove`) — and `seriesFor` installs the provider on pane-0 study series.
+- `[new/changed] ui/lwc_bridge.py` — the transport. Per-channel supersession (last replace-all batch per
+  name; the interaction channel keeps the last op per durable key and drops gesture intents), a bounded
+  replay, a `channel_log_bytes()` accessor, and the `pricePinReported` page slot.
+- `[new/changed] data/db.py` — the schema owner. `app_meta`, the one-shot purge in `_migrate_schema` (one
+  transaction, logged count+reason, marker written in the same transaction), `set_watchlist` validate→write.
+- `[new/changed] config/instance_lock.py`, `main.py`, `config/paths.py` — startup. `acquire` creates the
+  lock's parent and classifies `QLockFile.error()`; `main()` guards DB + window construction with one fatal
+  dialog naming the resolved path and the error; `paths`' import-time mkdir is deferred into the guarded
+  path.
+- `[new/changed] ui/watchlist_panel.py`, `data/alarm_store.py`, `data/drawing_store.py`,
+  `services/volume_baseline.py`, `services/alarm_monitor.py` — the small seams: one reused timer per cell;
+  a value gate on `set_price`; one transaction for `delete_group`; a named error + filtered samples;
+  the canonical `"1 min"` key.
+- `[existing]` read-only this phase: `services/market_calendar.py`, `services/chart_model.py`,
+  `services/time_collapse_service.py`, `services/alarm_service.py`, `ibkr/market_data.py::TIMEFRAME_CONFIG`,
+  `data/models.py::Bar`, `data/bar_cache.py`, `ui/lwc_host.py`, `ui/popout_window.py` (its `_hold_acquired`
+  is the latch model, not an edit), `config/settings.py`, and every vendored asset except the two JS files
+  named above.
+- `[new]` suites: `tests/test_p33_data_path.py`, `tests/test_p33_rt_holds.py`, `tests/test_p33_page.py`,
+  `tests/test_p33_startup.py`, `tests/test_p33_persistence.py`, `tests/test_p33_fence.py`, plus one shipped
+  page-asset re-baseline (`chart_assets/lwc/controls.test.js`'s magnifier release, now `autoScale` armed +
+  zeroed margins) for the pin's option half.
+
+### Data Model
+
+| Item | Shape | Notes |
+|---|---|---|
+| `app_meta` | `[new]` table `app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)` | created by `CREATE TABLE IF NOT EXISTS` in `_init_schema`; one row per one-shot marker; P33 writes `volume_baseline_purge_v1` = the purge's ISO timestamp. No index, no FK, no reader other than the purge |
+| `volume_baseline` | `[existing]` `(resolved_contract, bucket, median, mad, n, samples, updated_at)` | **no schema change**; one table-wide `DELETE` in the purge, then re-warmed by `prime_from_bars`/`record` |
+| `BarAggregator` state | `[new/changed]` in memory: `_adoption_epoch: int`, `_base_row: tuple | None` (the adopted row's six values), `refresh_this_load: bool` on the open state's provenance | no persistence; `_last_pushed_ts` unchanged |
+| `Bar` | `[existing]` `symbol, timeframe, ts, open, high, low, close, volume, partial` | **no field added**; `partial` keeps its transient semantics, now also driven by `refresh_this_load` |
+| `RequestPlan` | `[existing]` `endDateTime, duration, bar_size, span_start_ts, span_end_ts` | the **value** of `duration` becomes span-derived; the shape is unchanged |
+| pacing ledger | `[new]` in memory: `_generic_send_times: deque[float]` (1 s window), `_replay_pending: list` (the resumable slice queue) | no persistence |
+| bridge channel logs | `[new/changed]` per channel: bars `→ last replace-all ops`; `studies/overlays/alarms/drawings` `→ last batch per name`; `interaction → last op per durable key (router mode, tool, active group, tz, price pin)` | the wire shape `{v: 1, ops: []}` is unchanged; one op kind added (`price_pin`) |
+| pin report | `[new]` page → Python payload `{range: {min, max} | null, symbol?}` | stored on the view with its symbol; replayed on `pageReady` only for the current symbol |
+| page pin state | `[new/changed]` in memory: `pricePin` (`{min, max}` or `null`) and `pinnedMargins` (`{top, bottom}` or `null`, the right price scale's pair saved on the first pin and re-applied on clear) | no persistence; the margins live on the *price scale* option, never in the provider option (`AUTOSCALE_INFO_PROVIDER_KEY` holds a function only) |
+
+**No settings key, no `Bar` field, no wire-version bump, no channel added, no `TIMEFRAME_CONFIG` change, no
+migration beyond `app_meta` + the one-shot purge.**
+
+### Integration Points
+
+- `[existing]` **IBKR historical/RT feed** — same request API, same pacing manager, same cache keys. D118
+  changes the `duration` string; D128 adds one capability-guarded `cancel_historical_data`; D120 bounds the
+  replay's send rate. No new request type, no new subscription.
+- `[existing]` **SQLite** — one connection; the purge and the two store fixes are transactions on it.
+- `[existing]` **the LWC page/bridge** — same envelope, channels and coalescer; one new op kind
+  (`price_pin`), one new page→Python slot (the pin report), and a `lwPriceProbe()` page probe for tests.
+- `[existing]` **`QLockFile`** — `error()` is consulted; `setStaleLockTime(0)` unchanged.
+- `[existing]` **`QMessageBox`** — the D127 fatal dialog reuses the startup-dialog pattern (`check_live_port`,
+  the D65 backup notice).
+- `[new]` **none** — no external service, no dependency, no socket, no file format.
+
+### Frozen Interfaces
+
+Every entry is `[existing]` and **unmodified by this phase**, or explicitly listed as not frozen below.
+Task Manager gives workers these contracts verbatim, never the implementation.
+
+- `services/market_calendar.py` — verbatim: `def session_windows(start_ts: int, end_ts: int, ext_hours:
+  bool) -> List[Dict[str, int]]:` (the `04:00–20:00` ETH and `09:30–16:00` RTH windows; **not widened**).
+  Owner: `services/market_calendar.py`.
+- `tests/d1_span.py` — the **only** D1 boundary definition (the phase-fence span helper the D1 tests import);
+  no test may restate a D1 boundary. Owner: `tests/d1_span.py`.
+- `services/time_collapse_service.py` — verbatim: `def is_daily_or_coarser(timeframe: str | None) -> bool:`
+  and `TimeCollapseMap.to_display`/`to_ts` (the D21 collapse). Owner: `services/time_collapse_service.py`.
+- `services/chart_model.py` — verbatim: `def plotted_index_rows(bars: Sequence, timeframe: str | None,
+  ext_hours: bool) -> list:` (never mutates `Bar.ts`). Owner: `services/chart_model.py`.
+- `ibkr/market_data.py` — verbatim: `TIMEFRAME_CONFIG = {"1 min": {"duration": "30 D", "bar_size": "1 min"},
+  ... "1 month": {"duration": "10 Y", "bar_size": "1 month"}}` — the config's durations and bar sizes are
+  **frozen**; D118 chooses a *narrower* duration per plan and may not edit this table. Owner:
+  `ibkr/market_data.py`.
+- `config/settings.py` — verbatim: `MAX_REQ_PER_SEC = 50` · `MAX_HISTORICAL_PER_600S = 100` ·
+  `MAX_REALTIME_BARS_PER_10_MIN = 60` · `HISTORICAL_MIN_INTERVAL_S` (the pacing inputs; **not retuned**).
+  Owner: `config/settings.py`.
+- `services/alarm_service.py` — verbatim:
+  `def evaluate_alarms(prev_price: float | None, curr_price: float, alarms: list[Alarm]) -> list[Alarm]:`
+  (the boundary rule `prev <= level < curr` and the `prev <= 0` guard). Owner: `services/alarm_service.py`.
+- `data/models.py` — verbatim: `class Bar` with `symbol, timeframe, ts, open, high, low, close, volume,
+  partial: bool = field(default=False, compare=False, repr=False)` (no field added, no field removed).
+  Owner: `data/models.py`.
+- `ui/lwc_bridge.py` — verbatim: `ENVELOPE_VERSION = 1` · `CHANNELS = ("studies", "interaction", "alarms",
+  "drawings", "overlays")` · `send_channel(channel, ops)`'s signature and `_encode_channel`'s shape
+  (`{"v": 1, "channel": c, "ops": []}`, `allow_nan=False`). Owner: `ui/lwc_bridge.py`.
+- `ibkr/subscription_manager.py` — verbatim:
+  `def replay_all(self, include_types: Optional[set[str]] = None) -> list[tuple[int, int]]:` (signature and
+  return; the three-phase order and the rollback contract). Owner: `ibkr/subscription_manager.py`.
+- `data/db.py` — verbatim: `def startup_notices() -> list[str]:` (a copy of the singleton's skip notices);
+  `DB._init_schema`/`_migrate_schema`'s existing blocks (D42 key rebuild, D65 drop + backup, D46 column
+  drops) are not edited. Owner: `data/db.py`.
+- `config/paths.py` — verbatim: `def get_db_path() -> Path:` · `def uses_production_db() -> bool:` ·
+  `def is_production_db_opted_in() -> bool:` (the ESC-043 opt-in gate). Owner: `config/paths.py`.
+- `ui/lwc_view.py` — verbatim: `def session_regions(bars: Sequence, plotted: Sequence, timeframe:
+  str | None, ext_hours: bool, symbol=None) -> list:` (signature frozen; **the end-edge guard is the one
+  declared revision**, S-P33-14) · `def overlay_op(name: str, regions: Sequence) -> dict:` ·
+  `SESSION_COLORS`, `SESSION_ALPHA = 0.10`, `SESSION_Z = -10`, `SESSION_POST_COLOR` (P32 values, byte-identical)
+  · `def drawing_axis(...)` / `def fractional_index_from_display(...)` / `def _drawing_frac(...)`.
+  Owner: `ui/lwc_view.py`.
+- `chart_assets/lwc/overlays.js` — verbatim: `OVERLAY_NAMES = ["session", "rth_gaps", "vix_sd", "ict"]` ·
+  `REGION_SHAPES` (contains `"region"`) · `validateRegion`'s rule set (`to >= from`, no kind whitelist) ·
+  `coordinateForFrac`'s `logicalToCoordinate` path. Owner: `chart_assets/lwc/overlays.js`.
+
+**Not frozen (changed this phase; no worker may assume the old contract):** `BarAggregator.adopt_period_base`
+/ `push` / `drop_period_base` and the constructor's validation; `TickerSession.set_bars`' adoption, the
+refcount arithmetic, `aggregator_for`'s error, the burst gate, the prime/timeout retirement and
+`_stamp_partial`; `MainWindow`'s attach/latch/retry/coalesce/prefetch/prime-timeout paths;
+`plan_requests`' `duration` values and span handling; `PacingManager.generic_wait_for_batch`/`generic_batch`
+semantics and `replay_all`'s per-pass extent; `session_bands`' clip ceiling; `session_regions`' end-edge
+guard; `_study_signature`; `reset_interaction`'s emission; `_on_page_alarm_moved`'s gate; `memory_bytes`'
+buckets; the bridge's `_channel_logs` retention and `_replay_channels`; `chart.js`'s `pinPriceRange` /
+`clearPricePin` / provider installation / `lwPriceProbe()` **and the right price scale's `scaleMargins` while
+a pin exists** (saved on pin, restored on clear); `studies.js::seriesFor`; `watchlist_panel._flash`'s timer
+lifetime; `instance_lock.acquire`'s return messages; `main()`'s exception handling; `paths`'
+import-time mkdir; `DB.set_watchlist`, `DrawingStore.delete_group`, `AlarmStore.set_price`;
+`services/volume_baseline.py` (`minutes_for_timeframe`, `_ensure_loaded`, `prime_from_bars`);
+`alarm_monitor._start_monitoring`; `_maybe_prefetch`'s gate; the declared test edits in the plan; the six
+new suites; and this record.
+
+### Non-Functional Approach
+
+- **Every silent-wrong-value path is asserted where it went wrong, not where it surfaced.** D111 is asserted
+  on the aggregator's five values after a repeated `set_bars` (not on the rendered candle); D113 on the
+  emitted study op compared with an independent computation; D114 on the emitted op list **and** the page's
+  option state; D124 on the page's *rendered* axis — `coordinateToPrice(0)` and
+  `coordinateToPrice(chart.panes()[0].getHeight())`, the same height the scale's margin math multiplies — and
+  **never** on the provider's return value alone. The old `lwPricePinProbe()` assertion read
+  `priceAutoscaleProvider()`, which returns the pin by construction without the scale ever asking, so it
+  passed a dead pin (autoscale frozen) and would have passed any padding; `lwPriceProbe()` now reports the
+  pin, the provider's return **and** the rendered span in one object, and the assertion is one tick
+  (`priceFormat.minMove`). The right scale's default `scaleMargins {top: .2, bottom: .1}` inset the rendered
+  range, so the fix zeroes them while pinned and restores the saved pair on clear.
+- **One mechanism per problem class, not one patch per site.** The latch (D112/D117) is the pop-out's
+  `_hold_acquired` model applied to the main window; the refcount is increment-only on both branches; the
+  per-tenure rule is what makes the EXHAUSTED/FAILED recovery (`+= 1` on a genuine new holder) arithmetically
+  right. D120's ledger is one rolling window, consulted by the batch, the slices and the retire sends.
+- **Idempotence is proved by running twice.** The purge runs once (marker), the adoption is idempotent under
+  five ENDs, the same-`ts` replace is idempotent under a redelivery, `symbol_change` is one op per switch,
+  replay is viewport/pin-idempotent, and `set_watchlist`'s valid path is one commit. Each case is a
+  two-call fixture.
+- **Bounded costs, measured, not argued.** Channel retention is O(last batch) per channel with the ledger
+  reporting it (D122.1); the replay's send rate is bounded per rolling second and the batch is sliced
+  (D120.1/.2); the prefetch spends nothing at the retention floor (D119); the flash timer count equals the
+  cell count (D123.1); `_req_to_session` returns to its pre-load size (D128.1).
+- **Failures are loud and non-destructive.** A DB-open failure is one dialog naming the resolved path and
+  the error with a non-zero exit and **no** file mutation (D127.1/.3); a lock filesystem failure names the
+  lock path and never claims another instance (D125.2/.3); a baseline failure never skips a bar's price
+  advance (D132.2); a failed watchlist replace leaves the table intact and no open transaction (D130.1).
+- **The unsafe directions are refused at the boundary and again at the store.** D131 rejects `price <= 0`
+  and non-finite values at the page handler (no signal, no render) and independently in `AlarmStore`; the
+  dialog clamp `[0.0001, 1_000_000]` is unchanged.
+- **Offscreen first, six named live gates.** Every AC is assertable with injected bars, a fake client, a
+  fake realtime manager and a temp `DB_PATH`. G9–G14 are owner-run, name their settling observation, and
+  are claimed by no case, no wave exit and not by this record.
+- **The record moves with the code.** D129's amendment is built here and asserted by the phase fence;
+  AR-P30-6's "the ledger does not count channel logs" is revised by D122.1 in the same change that adds the
+  bucket; `test_d104_stale_claims.py`'s prose is updated because the claim it pinned is now false.
+
+### Architecture Risks
+
+| Risk | Severity | Likelihood | Mitigation |
+|---|---|---|---|
+| AR-P33-1 — the adoption epoch is read too broadly: a genuine period rollover inside one load never re-adopts, and the forming candle starts empty (R208) | H | M | `AC-D111.1` (no re-seed on a same-row END), `AC-D111.2` (monotonic merge on a different row) and `AC-D111.4` (five ENDs equal) are three separate cases; the rollover is an explicit Journey 95 edge; `drop_period_base` still clears a stale period |
+| AR-P33-2 — the partial marker now marks candles the owner considers complete (R209) | M | M | the marker is driven by "a refreshed current-period row arrived **this load**", not by "a base exists"; `AC-D67.1`/`AC-D67.2` stay green and Q119 is not re-litigated |
+| AR-P33-3 — the latch and the refcount interact badly: a reload that legitimately needs a fresh subscribe is refused (R210), or the EXHAUSTED recovery double-counts (R211) | H | M | `AC-D112.5`/`AC-D117.1` (one hold per tenure) are separate fixtures from `AC-D116.2`/`.3` (recovery still subscribes); the recovery never touches the count for the dead line, it only adds the new holder; `AC-D112.4` asserts 2 → 1 → 0 with one cancel |
+| AR-P33-4 — D120's slice forks the replay transaction and loses all-or-nothing (R216) | H | M | all-or-nothing holds **per pass**; a slice is a pass; the pending queue only hands the *next* pass its entries, and a failed slice rolls back everything it issued and re-raises (the P26 unwind shape); `AC-D120.3` re-runs the P26 replay suites |
+| AR-P33-5 — span-derived durations produce an IBKR-illegal string (R213) | M | M | the ladder uses only the two duration families the code already issues (`N S` from the prime, `N D`/`N Y` from the config) with a one-bar-period floor and the configured duration as the ceiling; `AC-D118.4` asserts every issued pair against the accepted set |
+| AR-P33-6 — unioning spans drops a span whose only difference was its reason and recreates the R-03 hole class (R214) | H | M | the union is of **intervals per mode/timeframe**; `AC-D118.2` compares the plans' coverage against the union of the *input* spans; D16's no-silent-hole suite stays green |
+| AR-P33-7 — D124's armed autoscale lets the library refit on every bar and lose the pin (R219) | M | M | the provider returns the pin while it exists, so every autoscale pass yields the same range; the right scale's `scaleMargins` are zeroed while pinned, so the rendered span equals the pin rather than the inset range; `AC-D124.1` reads the rendered axis in ticks and `AC-D124.2`/`.4` read `autoScale` + the provider's return + the restored margins until Reset; G9 reads the rendered result |
+| AR-P33-8 — D129's renderer clamp is applied as a general extrapolation allowance and a band reaches into the next day's candles | H | L | the clamp is capped at `n - 0.5` (the last bar's own right edge) and kept behind the existing `start < 0` / `end <= start` drops; the service already clips every other window's end to `t_max + bar_period`; `AC-D129.3`'s zero-width case and P32's weekend/futures cases pin the rest |
+| AR-P33-9 — adding `price_pin` to the interaction channel is read as a protocol change (AC-D122.4) | M | M | the envelope (`v: 1`), the `ops` array, the coalescer and `CHANNELS` are untouched; the op is a durable-state value, replayed once; **FI-P33-1** records the tension and the adopted reading |
+| AR-P33-10 — the purge deletes a table a user believes holds history (Q124) | M | L | the table is a learned cache (A270): it is re-warmed by `prime_from_bars`/`record` and needs only `MIN_WARMUP_BARS` to evaluate; the purge is logged once with count and reason, and the owner's override is one criterion clause (Q124) |
+| AR-P33-11 — the D127 dialog masks a real bug by turning every DB error into "cannot start" (R221) | M | M | the dialog names the underlying error verbatim; no retry, no repair, no mutation; `AC-D127.3` forbids touching the file |
+| AR-P33-12 — the phase fence becomes a hardcoded list a later batch must widen (R223, the P6 lesson) | M | M | the fence asserts the *invariant* (ids present, one AC per id, aliases only, the three order tokens absent, markers byte-identical, the D129 amendment present) against the baseline commit, with the diff scope time-scoped by `phase_is_closed` |
+
+### Architecture Decisions (relationship-labelled)
+
+| # | Decision | Relationship |
+|---|---|---|
+| S-P33-1 | **Adoption is an epoch fact, and a repeat of the same row is a no-op.** `TickerSession` opens an adoption epoch at `prepare_load`; `_adopt_period_base` adopts only when the aggregator holds no state or holds the untouched base of the current epoch, and remembers the adopted row's six values. A `set_bars` replacement whose current-period row equals the remembered one calls **nothing** on the aggregator (D111.1 immunity, D111.4 idempotence); a *different* row merges monotonically (D111.2); the merge sets `refresh_this_load`, which is the clause `_stamp_partial` gains so a base is not a completeness claim (D111.3). Rationale: the defect is that "the row I re-read is the same row I already merged into", and the cheapest honest test of that is row identity inside one epoch — no timestamp heuristic, no volume heuristic, and the five-END fixture is then a tautology of the design. Alternative: compare volumes/mtimes to guess freshness (rejected — volume is exactly the field the live merge changes, so a refreshed row and a merged state are indistinguishable); never re-adopt inside a load (rejected — kills a genuine period refresh, R208's failure mode). | `[extends P25/P31: adoption + the duplicate guard]` — implements `AC-D111.1`–`.4`, Journey 95, A267/A268, R208/R209, DG145 |
+| S-P33-2 | **The study render guard fingerprints the forming bar's values, not just its count and ts.** `_study_signature` becomes `(len(plotted), last.ts, (last.open, last.high, last.low, last.close, last.volume), config)`. Rationale: `compute_study_values` is already correct per bar; the only reason the study's last point froze is that the guard could not see a same-`ts` price move. Adding the six values keeps the guard's purpose (no traffic when nothing moved) exactly (D113.2) and does not touch the arithmetic (D113.4). Alternative: always recompute on a live-bar tick (rejected — that is D113.2's failure and the reason the guard exists); compare the whole series (rejected — O(n) per tick for a one-bar fact). | `[new in P33]` — implements `AC-D113.1`–`.4`, Journey 95 |
+| S-P33-3 | **Timeframes are canonical keys with a named error, and the contaminated learned cache is purged once behind a keyed marker.** `"1m"` becomes `"1 min"` everywhere in production (monitor aggregator, seed, and the tests that pinned the literal); `TickerSession.aggregator_for` and `minutes_for_timeframe` raise `UnknownTimeframeError` (defined in `data/bar_aggregator.py`) for a key outside `TIMEFRAME_SECONDS`; `data/db.py::_migrate_schema` deletes every `volume_baseline` row in one transaction, logs the count and the reason once, and writes `app_meta['volume_baseline_purge_v1']` in the same transaction. The purge runs at DB open (never on a bar path), and `prime_from_bars`/`record` re-warm the table with nothing recomputed. Rationale: the table cannot attribute a sample to a timeframe (A270, Q124), so a row-selective purge is not expressible; a keyed marker is the only state that can honestly mean "this database was written by the buggy path and has been cleaned", and it is reusable. Alternative: `PRAGMA user_version` (rejected — a single global integer that a later migration's bump would silently reuse); sentinel row (rejected — the table is deleted and refilled); per-row filtering (rejected — unexpressible). | `[new in P33]` — implements `AC-D115.1`–`.5`, A270/A271, Q124, DG144; feeds `AC-D126.1` |
+| S-P33-4 | **A plan's duration comes from the span it must cover, and coverage is unioned first.** `plan_requests` merges overlapping/touching spans, then per chunk picks the smallest legal duration ≥ the remaining span and ≤ the configured duration: `N S` (whole minutes, ≥ 60 S) for spans under an hour, `N D` / `N Y` above, one bar period as the floor. Identity dedup, newest-first order and the no-plan-for-zero-length rule are unchanged. Rationale: a 15-minute hole buying `30 D` is the defect; both duration families are already issued in production (`prime_aggregator` sends `N S`, the config sends `N D`/`N Y`), so no new string class is invented. Alternative: a hand-written ladder of IBKR's documented durations (rejected — a table nobody validates against TWS, R213); keeping the configured duration and only deduplicating (rejected — R-03 already does that). | `[new in P33]` — implements `AC-D118.1`–`.5`, A272, R213/R214 |
+| S-P33-5 | **Prefetch is gated on retention headroom.** `_maybe_prefetch` issues nothing when `len(cached) >= floor_bar_budget(timeframe, ext_hours)`; the gate is ahead of planning, so no plan, no indicator, no watchdog. Rationale: `AC-D119.1` accepts either shape and this one cannot delete work it just fetched; `AC-D119.2` follows (nothing issued ⇒ nothing repeats), and `AC-D119.3` holds because the wave lifecycle is not touched. Alternative: keep the prefetch and make the finalise keep its depth (rejected — it changes retention for every load, a bigger blast radius for the same criterion). | `[new in P33]` — implements `AC-D119.1`–`.3`, A273, R215 |
+| S-P33-6 | **Pacing is a rolling-second ledger; the replay slices and resumes; cancels are units.** A deque of generic send stamps (1 s) replaces the average-credit formula: `generic_wait_for_batch(count)` reports the wait until `min(count, MAX_REQ_PER_SEC)` sends fit beside the stamps still inside the window; `generic_batch` admits at most the window's free units and raises `PacingExceeded` **before** the body for a larger reservation; `replay_all` takes one admitted slice per pass and leaves the rest in a manager-held pending queue that the caller's existing serial-fenced deferral resumes; retire/cancel sends are reserved inside the same batch. Rationale: idle time must not bank permits (D120.1), a synchronous block cannot spread sends, and the only alternative to spreading is slicing — which `AC-D120.1` names explicitly. All-or-nothing holds per pass. Alternative: wait for the whole batch (rejected — livelocks, since idle time no longer banks); a sleep inside the batch (rejected — D28.1 forbids sleeping on the GUI thread). | `[extends P26: the replay transaction]` — implements `AC-D120.1`–`.3`, A274, R216, DG147; keeps `AC-D128.3`/R-01 |
+| S-P33-7 | **At the priming boundary, the same `ts` replaces and only an older `ts` is stale.** `push`'s guard becomes `ts < _last_pushed_ts`; an equal-`ts` bar replaces the open bucket's OHLCV (`high`/`low` from the completed bar, volume replaced not summed) and emits `is_new=False`. Rationale: the prime's last bar can be the still-forming interval, and the current guard treats its completion as a replay duplicate — permanently losing the tail. A replace is idempotent under redelivery (R217), and it is exactly the P31 `ts`-identity rule applied one layer down. Alternative: max-merge (rejected — double-counts volume, `AC-D121.2`); drop the equal-`ts` bar (rejected — the current defect). | `[extends P25/P31: the aggregator's guard]` — implements `AC-D121.1`–`.3`, A275, R217; G11 |
+| S-P33-8 | **ReqId routing returns to baseline, and a prime that will never answer is cancelled once.** Every settle path unregisters (`on_historical_data_end` for wave and prime, both error branches, `_cancel_history_requests`, and the timeout/supersede path), and a timeout or a superseded prime issues exactly one capability-guarded `cancel_historical_data` before clearing `_prime_req_id`. Rationale: routing entries and TWS delivery are the cost; fencing already makes a late answer harmless (`AC-D128.3`), so the only correct action is to stop the delivery. Alternative: a periodic sweep (rejected — hides the leak instead of closing it). | `[new in P33]` — implements `AC-D128.1`–`.3`, and `AC-D120.2`'s cancel-unit rule |
+| S-P33-9 | **One acquisition latch per session tenure, one increment-only refcount.** `MainWindow` records `_rt_hold_acquired` only on the path where `ensure_rt_subscribed()` returned a reqId, releases only when it is set, and never re-acquires inside one tenure (a same-symbol reload neither re-attaches nor adds a hold). `ensure_rt_subscribed` increments in **both** branches (`+= 1`, never `= 1`). Rationale: D112 and D117 are one state machine — a latch without the increment fix still mis-counts on recovery, and the increment without the latch still steals a pop-out's line on a deferred attach. The pop-out's `_hold_acquired` is the existing model (A269), so the mechanism is not new. Alternative: an owner registry (rejected — A269 names one latch, two call sites); a per-load latch (rejected — D117's four reloads). | `[extends P28: stream health + the attach predicate]` — implements `AC-D112.1`–`.5`, `AC-D117.1`–`.3`, A269, R210/R211 |
+| S-P33-10 | **Every session retries, `FAILED` recovers on attach, and the coalesced reload recovers.** `_on_rt_stream_error` schedules the bounded retry for every session (badge/status stay primary-only), `ensure_rt_subscribed` treats `FAILED` like `EXHAUSTED` (one fresh subscribe + budget reset), and the coalesced same-triple branch calls the attach path when the stream is terminal with no live reqId — while still cancelling nothing and re-planning nothing. Rationale: a background stream that fails once is silent-dead today; the three fixes are the same recovery shape at three entry points, and all of them reuse `StreamHealth`'s budget. Alternative: only recover the primary (rejected — a headless monitor then evaluates nothing); reset on every error (rejected — `MAX_RETRY_ATTEMPTS` would be meaningless). | `[extends P28: recovery + retry budget]` — implements `AC-D116.1`–`.3`, R212; G13 |
+| S-P33-11 | **A real symbol switch publishes the intent, once, whatever the router mode.** `reset_interaction` always publishes one `router_mode` op carrying `intent: "symbol_change"`; a same-symbol reload publishes none. Rationale: the page arms `pendingSymbolChange` only from that intent, so an `IDLE` switch never re-arms autoscale and the new ticker renders inside the old range; the intent is a *switch* fact, not a gesture fact, so making it unconditional is the minimal correct change and keeps the mid-gesture case at exactly one op (D114.4). Alternative: publish from `set_symbol` as a separate op kind (rejected — a second op for one fact, and the page's stage already keys on the router-state op). | `[new in P33]` — implements `AC-D114.1`–`.4`, Journey 95; G12 |
+| S-P33-12 | **Channel logs supersede; durable interaction state replays once; the pin is reported and replayed.** Each channel retains the last replace-all batch per name (`studies`, `overlays`, `alarms`, `drawings`) plus, for `interaction`, the last op per durable key — current router mode, active tool, active group, timezone, price pin — and nothing that is a gesture (a drag in progress, a `symbol_change` intent, a one-shot `zoom`/`reset_view`). The view reports the page's pin through a new `pricePinReported` slot and replays it as `{op: "price_pin"}` on `pageReady` for the current symbol; `memory_bytes` gains a `channel_logs` bucket. Rationale: the interaction log is the only channel whose replay can *change* the viewport (every `symbol_change` refits), and the pin is the one durable page state Python cannot otherwise know; retention is O(last batch) so the ledger stops under-reporting. Alternative: cap the log length (rejected — a cap still replays stale intents); no pin report (rejected — AC-D122.3 names the pin). | `[extends P30: the interaction channel]` + `[revises AR-P30-6: the ledger counts the channel logs]` — implements `AC-D122.1`–`.4`, A276, R218, DG148; **FI-P33-1** |
+| S-P33-13 | **The pin is carried by the installed provider with autoscale armed, the pane's `scaleMargins` are zeroed while it exists, and the price-pane studies get the same provider.** `pinPriceRange` stores the pin, sets nothing to `false`, re-arms `autoScale: true`, **saves the right price scale's current `scaleMargins` once per pin** (read back from `chart.priceScale("right").options()` on the unpinned→pinned transition only, so a second drag cannot overwrite the saved pair) **and applies `{top: 0, bottom: 0}`**; `clearPricePin` drops the pin, re-applies the provider, restores the saved margins and re-arms autoscale (`resetPriceScaleAutoscale` already calls it, so the symbol change restores too); `chart.js` exposes `installPriceProvider` for `studies.js::seriesFor` to call on pane-0 series (pane 1 untouched), keeps `lwPricePinProbe` as the junk-pin entry point, and adds `window.lwPriceProbe()` returning **one** object: `{pin, provider: <the provider's exact return>, autoScale, scaleMargins, paneHeight: chart.panes()[0].getHeight(), rendered: {min: coordinateToPrice(paneHeight), max: coordinateToPrice(0)}, tick: <the active series' priceFormat.minMove>}`. Rationale: a frozen scale never recomputes, so `autoScale: false` makes the pin unreliable, and with autoscale armed the study series' own ranges widen the axis — one provider installed on every price-pane series is the only shape in which "pinned" means the same range for all of them, and Q-97's `null`-return gotcha is avoided because the provider always forwards to `baseImplementation` when unpinned. **The margins are the second half of "the pin lands"**: the vendored 5.2.1 price scale maps the autoscaled range *inside* `scaleMargins.{top,bottom} × paneHeight` (the bundle's `qo()`/`Yo()`), so with the untouched defaults `{top: .2, bottom: .1}` a provider-carried pin still renders padded and `coordinateToPrice(0..height)` reads ≈1.43× the pin — `AC-D124.1`'s "within one tick" is unmet even though the provider is right. A provider-supplied `margins` cannot fix that: the library folds `AutoscaleInfo.margins.{above, below}` into two *additive* extras (`vo`/`mo`, both 0 by default) and never subtracts them from `scaleMargins`, so returning `{margins: {above: 0, below: 0}}` is a no-op. Alternative: leave the margins in place and assert a padded span (rejected — `AC-D124.1` says within one tick); return `margins: {above: 0, below: 0}` from the provider (rejected — additive extras, defaults already 0, the inset is untouched); flip `autoScale: false` (rejected — the frozen-scale defect); exclude studies from the price pane (rejected — they belong there; the provider is cheaper and keeps one path). | `[extends Q-89/Q-97: the one provider]` — implements `AC-D124.1`–`.4`, A278, R219, DG146; G9; the regression asserts the rendered axis (one tick), the provider's return and the option reads through the same probe |
+| S-P33-14 | **The band's clip end is the newest bar's own span, and the renderer clamps to the last bar's right edge.** `session_bands` clips every window to `[t_min, t_max + bar_period]` (`bar_period_seconds(timeframe)`); `session_regions` replaces its `end > n - 1` **drop** with `end = min(end, n - 0.5)`, keeping the `start < 0` and `end <= start` drops, and its docstring sentence `(0 <= from < to <= n - 1)` moves to `n - 0.5`. Rationale: AC-D129.1/.2 require the band to cover the newest bar's own span, and AC-D110.3's amended text requires `to` at that bar's right edge; with the service amendment alone the mapped end lands past `n - 1` and the P32 gate silently drops exactly the band the amendment creates. The clamp cannot extrapolate: a band wholly beyond the axis still fails `end <= start`, and every other window's end is already clipped by the service. The P32 case that pins the replaced line as *source text* — `tests/test_p32_overnight_band.py::test_r9_session_regions_body_and_signature_are_frozen` (line 345) — is re-baselined to the amended guard (the two drops retained, `end = min(end, n - 0.5)` present, the `end > n - 1` drop absent) with the docstring sentence asserted in the same case, so no expectation is deleted (AP-P33-10); `tests/test_lwc_overlays.py`'s axis bound follows to `<= n - 0.5`. Alternative: keep the gate (rejected — the fix becomes inert); widen the guard to `n` (rejected — half a bar past the edge shades nothing). | `[revises P32: the load-edge clip + the end-edge guard]` — implements `AC-D129.1`–`.5`, A282, AR-P33-8; keeps `FI-P32-1` for the zero-width case |
+| S-P33-15 | **One flash timer per cell, restarted.** `_flash` reuses `self._flash_timers[(row, key)]` (start it again after the colour change) and only constructs a timer when the key has none; `_unflash` keeps resolving the cell at fire time; row removal drops its keys. Rationale: a new `QTimer(self)` per tick leaks one QObject per tick per row for the process lifetime, and a reused single-shot timer gives the identical 400 ms behaviour. Alternative: one global timer with a queue (rejected — a second scheduler for a 400 ms cosmetic). | `[new in P33]` — implements `AC-D123.1`–`.3`, A277 |
+| S-P33-16 | **The lock creates its parent and tells contention from a filesystem failure.** `acquire` mkdirs `lock_path_for(db_path).parent` first (a raise becomes a filesystem message naming the lock path and the error), then `tryLock(0)`; on failure `lock.error()` decides: `LockFailedError` → today's contention message (pid/host, the `DB_PATH` advice), anything else → the filesystem message with **no** instance claim and **no** `DB_PATH` advice. `setStaleLockTime(0)` unchanged. Rationale: the remedy in the old message was the cause — the lock's parent could not exist because nothing created it before the lock; `error()` is the only signal that separates a held lock from an unwritable path. Alternative: try to create the parent and infer from the mkdir's success (rejected — an existing-but-unwritable parent still reports contention). | `[new in P33]` — implements `AC-D125.1`–`.4`, A279, R220 |
+| S-P33-17 | **A DB-open failure is one fatal dialog naming the path and the error, and `paths` no longer mkdirs at import.** `main()` wraps the DB import, `startup_notices()` and `MainWindow()` in `except (sqlite3.Error, OSError, RuntimeError)` → one `QMessageBox.critical` naming `paths.get_db_path()` and the exception text, `return 1`, `finally` still unlocks, and `MainWindow` is never built; `config/paths.py`'s module-level mkdir is removed and the directory is created inside the guarded path (the DB's own `mkdir` stays). Rationale: a traceback with no window is the defect, and the guard must sit after `QApplication` (it does) so a dialog can exist; the ESC-043 refusal is already a `RuntimeError` and gets the same honest dialog. Alternative: catch only `sqlite3.Error` (rejected — an unwritable directory raises `OSError`/`RuntimeError`); retry or recreate the file (rejected — `AC-D127.3` forbids mutation). | `[new in P33]` — implements `AC-D127.1`–`.4`, A281, R221 |
+| S-P33-18 | **One designated baseline timeframe: `"1 min"`.** `_evaluate_burst_alarms` returns early unless `bar.timeframe == "1 min"` (one module constant, the same key the monitor now uses), so exactly one aggregator records and evaluates; `record`'s normalisation is untouched (it is the D115.3 arithmetic, asserted directly). Rationale: the baseline table cannot tell timeframes apart (DG144), so the only fix that makes a sample meaningful is to have exactly one producer per symbol; the warm-up count then counts distinct minutes by construction. Alternative: add a timeframe column (rejected — a migration for a cache, and DG144/Q124's purge already exists for the contamination); evaluate only on view-owned aggregators (rejected — a pop-out would change the baseline, `AC-D126.4`). | `[new in P33]` — implements `AC-D126.1`–`.5`, A280, DG144; G14 |
+| S-P33-19 | **Stores validate before they write, and one write is one transaction.** `set_watchlist` validates `sort_order`'s length first and then runs the `DELETE` + `executemany` inside `with self.conn:`; `DrawingStore.delete_group` gets the same wrapper. Rationale: a delete that outlives a validation failure is committed by the next unrelated `commit()` — D96's exact defect, still present here. Alternative: a manual `rollback()` on the error path (rejected — a transaction wrapper also covers a crash between statements). | `[extends P29/D96: validate-then-one-transaction]` — implements `AC-D130.1`–`.4`, A283, R222 |
+| S-P33-20 | **A non-positive or non-finite alarm level is refused at the drag and at the store.** `_on_page_alarm_moved` emits nothing for `price <= 0` or non-finite (so the line snaps back through the existing re-render); `AlarmStore.set_price` raises `ValueError` for the same values and writes nothing; the dialog clamp is untouched. Rationale: such a level can never satisfy `prev <= level < curr`, so the alarm is permanently dead while looking armed; two independent gates mean neither a new caller nor a page-side regression can reintroduce it. Alternative: store-gate only (rejected — the rendered line would stay at the refused price until a reload). | `[new in P33]` — implements `AC-D131.1`–`.4`, A284; keeps `AC-D131.3`'s rule |
+| S-P33-21 | **Baseline samples are filtered on load and on prime, and burst evaluation cannot skip a bar's price advance.** `_ensure_loaded` and `prime_from_bars` keep only finite numeric samples (`float(v)` per element, guarded); `_evaluate_burst_alarms` is called inside a `try/except Exception: _LOG.warning(...)` so `_last_chart_price = bar.close` and `bar_updated` always run for an accepted bar. Rationale: one corrupt JSON row must not skip a bar's price/chart advance once per key per process; the filter and the isolation are the two halves the criterion names. Alternative: quarantine the key (rejected — loses the baseline for a repairable row); fix only the loader (rejected — a future baseline bug still skips a bar). | `[new in P33]` — implements `AC-D132.1`–`.4`, A285 |

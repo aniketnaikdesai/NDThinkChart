@@ -1,5 +1,7 @@
 import sys
 import os
+import sqlite3
+
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from config import instance_lock, paths
 
@@ -63,12 +65,24 @@ def main() -> int:
     # instance by construction) and is taken here -- after the port guard and
     # BEFORE the window/DB import below -- so a second instance refuses without
     # ever opening a second SQLite writer.
-    lock, refusal = instance_lock.acquire(paths.get_db_path())
+    #
+    # D125 / S-P33-16: the acquire also creates the lock's parent directory and
+    # tells contention from a filesystem failure. It stays OUTSIDE the guarded
+    # block below: a refusal returns here, and `finally` must never unlock a
+    # lock that was not taken.
+    db_path = paths.get_db_path()
+    lock, refusal = instance_lock.acquire(db_path)
     if lock is None:
         QMessageBox.critical(None, "NDThinkChart — already running", refusal)
         return 1
 
     try:
+        # D127.2 / S-P33-17: the user-space directory is created HERE, inside
+        # the guarded block, not at config.paths import time -- an unwritable
+        # app-support directory must reach the dialog below, not kill the
+        # import.
+        paths.ensure_user_data_dir()
+
         # D86 / S-P28-5: the window import constructs the DB singleton, and that
         # singleton's open can skip a migration for a machine reason (an
         # unverifiable pre-drop backup). Importing it HERE — after QApplication,
@@ -91,6 +105,14 @@ def main() -> int:
         window.show()
 
         return app.exec()
+    except (sqlite3.Error, OSError, RuntimeError) as exc:
+        # D127.1 / S-P33-17: a database that cannot be opened is one critical
+        # dialog naming the resolved path and the underlying error, then a
+        # non-zero exit. No retry, no repair, no file mutation -- and the
+        # window was never built.
+        QMessageBox.critical(
+            None, "NDThinkChart — cannot start", f"{db_path}\n{exc}")
+        return 1
     finally:
         lock.unlock()
 

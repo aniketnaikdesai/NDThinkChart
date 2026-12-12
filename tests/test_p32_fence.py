@@ -133,6 +133,14 @@ P32_ALLOWLIST = frozenset(
 #: Exactly one shipped ``chart_assets/lwc/`` asset moves (``*.test.js`` are tests).
 SHIPPED_LWC_ASSETS = frozenset({"chart_assets/lwc/overlays.js"})
 
+#: P33-only paths: they must never leak into the P32 allowlist.
+P33_ONLY_PATHS = (
+    "services/backfill_service.py",
+    "ibkr/pacing.py",
+    "tests/test_p33_data_path.py",
+    "tests/test_p33_fence.py",
+)
+
 #: Phrases that would amount to a G8 claim if asserted.
 G8_CLAIM_PATTERN = re.compile(
     r"owner'?s display|reads as a distinct band|on-screen grey|grey reads",
@@ -287,6 +295,29 @@ def _skip_if_delta_closed(what: str) -> None:
         )
     if shutil.which("git") is None:  # pragma: no cover - environment guard
         pytest.skip("git not available")
+
+
+def _graph_declared_breaches(graph_path) -> list[str]:
+    """Graph-declared paths absent from ``P32_ALLOWLIST`` (``docs/`` excluded).
+
+    Pure over the graph file it is handed, so the mechanism stays live under a
+    later phase's graph via a synthetic P32-shaped fixture.
+    """
+    graph = json.loads(Path(graph_path).read_text(encoding="utf-8"))
+    tasks = graph.get("tasks") or ()
+    if isinstance(tasks, dict):
+        tasks = tasks.values()
+    declared = {
+        path
+        for task in tasks
+        if isinstance(task, dict)
+        for path in task.get("touches_files") or ()
+    }
+    return sorted(
+        path
+        for path in declared
+        if not (path in P32_ALLOWLIST or path.startswith("docs/"))
+    )
 
 
 # ── P32-T4-01 / AC-D110.9 — the record's markers ──────────────────────────
@@ -639,33 +670,72 @@ def test_the_p32_allowlist_covers_the_graph_declared_paths():
 
     ``AC-D110.5`` names ``tests/test_d64_batch_gate.py``: the gate is a test
     file, so it joins ``P32_ALLOWLIST`` while ``SHIPPED_LWC_ASSETS`` stays
-    exactly ``{"chart_assets/lwc/overlays.js"}``. A phase that declares a path
-    the fence does not allow reddens here.
+    exactly ``{"chart_assets/lwc/overlays.js"}``. The allowlist-constant pins
+    are permanent; the live graph-declared comparison is phase-scoped (Q-98):
+    a later phase's graph declares paths that belong to that phase, not to
+    P32, so only the synthetic P32-shaped fixture drives the decision there.
     """
-    graph = json.loads(_text(TASK_GRAPH))
-    tasks = graph.get("tasks") or ()
-    if isinstance(tasks, dict):
-        tasks = tasks.values()
-    declared = {
-        path
-        for task in tasks
-        if isinstance(task, dict)
-        for path in task.get("touches_files") or ()
-    }
-    missing = sorted(
-        path
-        for path in declared
-        if not (path in P32_ALLOWLIST or path.startswith("docs/"))
-    )
-    assert not missing, (
-        f"P32_ALLOWLIST is missing graph-declared paths: {missing}"
-    )
+    # Permanent, phase-independent pins run before any skip.
     assert "tests/test_d64_batch_gate.py" in P32_ALLOWLIST, (
         "the gate file is not admitted as a test path"
     )
     assert SHIPPED_LWC_ASSETS == frozenset({"chart_assets/lwc/overlays.js"}), (
         "SHIPPED_LWC_ASSETS must stay exactly the one shipped overlay asset"
     )
+    assert P32_ALLOWLIST.isdisjoint(P33_ONLY_PATHS), (
+        "a P33-only path leaked into the frozen P32 allowlist: "
+        f"{sorted(P32_ALLOWLIST & set(P33_ONLY_PATHS))}"
+    )
+
+    _skip_if_delta_closed("graph-declared path allowlist")
+    assert _graph_declared_breaches(TASK_GRAPH) == []
+
+
+# ── P33-T19 — the allowlist decision stays live on a synthetic P32 graph ──
+
+def test_the_allowlist_decision_is_live_on_a_synthetic_p32_graph(tmp_path):
+    """A P32-shaped graph names the disallowed path; an all-allowlisted one none."""
+    graph = {
+        "meta": {"phase": "P32"},
+        "tasks": [
+            {
+                "id": "P32-SYN1",
+                "touches_files": [
+                    "tests/test_p32_fence.py",
+                    "tests/test_p33_new.py",
+                    "docs/plan.md",
+                ],
+            },
+            {
+                "id": "P32-SYN2",
+                "touches_files": ["ui/lwc_view.py"],
+            },
+        ],
+    }
+    path = tmp_path / "task-graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    assert _graph_declared_breaches(path) == ["tests/test_p33_new.py"]
+
+    graph["tasks"] = [
+        {
+            "id": "P32-SYN1",
+            "touches_files": [
+                "tests/test_p32_fence.py",
+                "ui/lwc_view.py",
+            ],
+        }
+    ]
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    assert _graph_declared_breaches(path) == []
+
+
+def test_the_live_graph_case_skips_naming_its_phase_when_not_p32():
+    """Under the P33 graph the live case skips, naming `P33`, and never fails."""
+    if str(_meta().get("phase") or "") == "P32":
+        pytest.skip("the live task graph is P32; the phase-mismatch path is moot")
+    with pytest.raises(pytest.skip.Exception) as excinfo:
+        _skip_if_delta_closed("graph-declared path allowlist")
+    assert "P33" in str(excinfo.value)
 
 
 # ── P32-T4-06 / MAP-P32 & DOCFOLD-P32 — the map and the doc folds ────────

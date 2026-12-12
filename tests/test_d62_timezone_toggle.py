@@ -123,7 +123,9 @@ def test_p22_t2_ac1_set_timezone_op_and_replay(qapp):
         op.get("op") != "set_timezone" for op in view.bridge.replay_log()
     )
 
-    # Replay preserves the op after page-ready (existing channel replay).
+    # Replay preserves the durable tz state after page-ready (D122): the
+    # interaction channel supersedes by durable key, so exactly the latest
+    # mode replays and the superseded UTC op does not.
     carried: list = []
     view.bridge.channelOpsJson.connect(carried.append)
     try:
@@ -135,8 +137,10 @@ def test_p22_t2_ac1_set_timezone_op_and_replay(qapp):
         env = json.loads(payload)
         if env.get("channel") == "interaction":
             seen.extend(env["ops"])
-    assert {"op": "set_timezone", "mode": "UTC"} in seen
-    assert {"op": "set_timezone", "mode": "Eastern Time"} in seen
+    timezone_ops = [op for op in seen if op.get("op") == "set_timezone"]
+    assert timezone_ops == [
+        {"op": "set_timezone", "mode": "Eastern Time"}
+    ], "the replay did not carry exactly the latest durable tz op"
 
 
 # ── Q-81: boot-deterministic timezone ────────────────────────────────────────

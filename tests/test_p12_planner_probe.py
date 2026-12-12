@@ -77,11 +77,47 @@ def _rth_session_bars(day):
     return [base + k * 1800 for k in range(13)]
 
 
+def _duration_seconds(duration: str) -> int:
+    """Parse an IBKR duration string exactly as the planner emits it."""
+    magnitude, unit = duration.split()
+    factor = {"S": 1, "D": D_SECONDS, "Y": 365 * D_SECONDS}[unit]
+    return int(magnitude) * factor
+
+
+def _ladder_duration(remaining: int, ceiling: str) -> str:
+    """The smallest legal duration covering ``remaining`` (D118, S-P33-4).
+
+    Independent of the implementation: a full configured window while the
+    remainder needs it, then ``N S`` (whole minutes) under an hour, ``N D`` up
+    to a year, ``N Y`` beyond.
+    """
+    ceiling_seconds = _duration_seconds(ceiling)
+    required = max(remaining, bar_period_seconds(TIMEFRAME), 1)
+    if required >= ceiling_seconds:
+        return ceiling
+    if required < 3600:
+        return f"{-(-required // 60) * 60} S"
+    days = -(-required // D_SECONDS)
+    if days <= 365:
+        return f"{days} D"
+    return f"{-(-days // 365)} Y"
+
+
+def _expected_chunks(span_seconds: int, ceiling: str) -> list[str]:
+    chunks: list[str] = []
+    remaining = span_seconds
+    while remaining > 0:
+        duration = _ladder_duration(remaining, ceiling)
+        chunks.append(duration)
+        remaining -= _duration_seconds(duration)
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # Configured duration is planned in one chunk for a full-span load
 # ---------------------------------------------------------------------------
 def test_full_span_plans_configured_duration_in_one_chunk():
-    """A span within one window yields one plan carrying the configured pair."""
+    """A span within one window yields one plan carrying the span-derived pair."""
     assert TIMEFRAME_CONFIG[TIMEFRAME]["duration"] == DURATION
     assert TIMEFRAME_CONFIG[TIMEFRAME]["bar_size"] == BAR_SIZE
     now_ts = _et_midnight(datetime.now(_EASTERN).date()) + 14 * 3600
@@ -90,25 +126,30 @@ def test_full_span_plans_configured_duration_in_one_chunk():
     )
     plans = plan_requests([span], TIMEFRAME)
     assert len(plans) == 1
-    assert plans[0].duration == DURATION
+    # 29 days of hole buys 29 D — the smallest duration that covers it, not the
+    # whole configured 30 D window.
+    assert plans[0].duration == _expected_chunks(span.end_ts - span.start_ts, DURATION)[0]
+    assert plans[0].duration == "29 D"
     assert plans[0].bar_size == BAR_SIZE
     assert plans[0].span_start_ts == span.start_ts
     assert plans[0].span_end_ts == span.end_ts
 
 
 # ---------------------------------------------------------------------------
-# Wider spans chunk by the configured duration, newest first
+# Wider spans chunk, newest first; the remainder is span-derived
 # ---------------------------------------------------------------------------
 def test_wider_span_chunks_by_configured_duration_newest_first():
-    """A span wider than one window splits into ceil(span/duration) chunks."""
+    """A span wider than one window splits at the ceiling, remainder derived."""
     now_ts = _et_midnight(datetime.now(_EASTERN).date()) + 14 * 3600
     extra = 5 * D_SECONDS  # push just past one full window
     span = MissingSpan(
         start_ts=now_ts - (WINDOW_SECONDS + extra), end_ts=now_ts
     )
     plans = plan_requests([span], TIMEFRAME)
-    assert len(plans) == 2
-    assert all(p.duration == DURATION for p in plans)
+    expected = _expected_chunks(span.end_ts - span.start_ts, DURATION)
+    assert len(plans) == 2 == len(expected)
+    assert [p.duration for p in plans] == expected
+    assert [p.duration for p in plans] == [DURATION, "5 D"]
     assert all(p.bar_size == BAR_SIZE for p in plans)
     # Newest chunk first: endDateTime anchors descend.
     assert plans[0].endDateTime >= plans[1].endDateTime

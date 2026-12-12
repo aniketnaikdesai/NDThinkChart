@@ -28,8 +28,8 @@ The fence pins:
   ``zoom`` / ``reset_view`` step; only a state op drives the latch), the
   **popup dismissal** and **selection-restore-by-identity** rules, and D104's
   end state (``release_resources`` clears both channel structures;
-  ``memory_bytes`` keeps its bar-log-only bucket set as the named residual,
-  AR-P30-6);
+  ``memory_bytes``' bucket set gains ``channel_logs`` under P33/D122.1, which
+  revises AR-P30-6's bar-log-only residual — the release still empties them);
 * the bridge envelope contract that must not move (``ENVELOPE_VERSION``,
   ``CHANNELS``) and the one slot the restore adds;
 * ``docs/codebase-map.md``'s P30 note, read-only (the map is Plan-owned — this
@@ -134,10 +134,12 @@ PAGE_SCRIPTS = (
     "./chart.js",
 )
 
-#: ``memory_bytes``' bucket set — AR-P30-6's named residual is that the
-#: channel logs are *not* a bucket; the release empties them instead.
+#: ``memory_bytes``' bucket set — P33/D122.1 adds ``channel_logs`` to
+#: AR-P30-6's bar-log bucket, so the retained channel replay logs are
+#: reported (the release still empties them).
 MEMORY_BUCKETS = frozenset(
-    {"bars", "plotted", "logical", "study_values", "drawing_items", "op_log"}
+    {"bars", "plotted", "logical", "study_values", "drawing_items", "op_log",
+     "channel_logs"}
 )
 
 #: ``update_group``'s four mutable names — it may accept no fifth.
@@ -439,9 +441,14 @@ def test_handle_control_signature_and_three_return_shapes(qapp):
     reset = view.handle_control("reset")
     assert reset["op"] == {"op": "reset_view", "mode": "IDLE"}
 
-    # Every press is still one interaction op on the log the page replays.
+    # Every press is still one interaction op on the wire, but the replay log
+    # keeps only durable state (P33/S-P33-12): the one-shot zoom and reset
+    # never replay, and the router-mode op survives as the page's mirror.
     log = view._bridge._channel_logs["interaction"]
-    assert [op["op"] for op in log] == ["zoom", "router_mode", "reset_view"]
+    assert [op["op"] for op in log] == ["router_mode"]
+    assert log[0]["intent"] == "enter_zoom"
+    assert "zoom" not in [op["op"] for op in log]
+    assert "reset_view" not in [op["op"] for op in log]
 
     assert view.handle_control("zoom-out")["op"] == {"op": "zoom", "step": -1}
 
@@ -660,11 +667,12 @@ def test_release_clears_both_channel_structures_and_memory_keeps_its_residual(
     assert all(bucket == [] for bucket in bridge._channel_logs.values())
     assert bridge._channel_queue == []
 
-    # AR-P30-6, named residual: ``memory_bytes`` still accounts the bar log
-    # only; the channel logs are reported empty after the release, not counted.
+    # P33/D122.1 revises AR-P30-6: the retained channel logs are a bucket of
+    # their own — empty after the release, never absent from the ledger.
     buckets = view.memory_bytes()["buckets"]
     assert set(buckets) == MEMORY_BUCKETS
-    assert not any("channel" in name for name in buckets)
+    assert "channel_logs" in buckets
+    assert buckets["channel_logs"] == 0
 
 
 # ── AC-P30-04-MAP / P30-T4-03 — the map and the six new suites ──────────────

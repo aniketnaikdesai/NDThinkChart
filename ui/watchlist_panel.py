@@ -1222,18 +1222,27 @@ class WatchlistPanel(QWidget):
             item.setBackground(QBrush(QColor('#101218')))
 
     def _flash(self, row: int, key: str, color: QColor):
-        """Briefly highlight a cell then fade back to default."""
+        """Briefly highlight a cell then fade back to default.
+
+        D123: one single-shot timer is reused per ``(row, key)`` cell. The old
+        code constructed a fresh ``QTimer(self)`` on every flash and kept only
+        the newest in ``_flash_timers``, leaking one child QObject per tick for
+        the process lifetime. A reuse stops the pending timer, recolours the
+        cell and restarts the same object for the full 400 ms window.
+        """
         item = self._item(row, key)
         if not item:
             return
         item.setBackground(QBrush(color))
         timer_key = (row, key)
-        if timer_key in self._flash_timers:
-            self._flash_timers[timer_key].stop()
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        # ESC-034: resolve the cell at fire time (``_unflash``) instead of
-        # closing over the item, which a rebuild may have deleted by then.
-        timer.timeout.connect(lambda: self._unflash(row, key))
+        timer = self._flash_timers.get(timer_key)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            # ESC-034: resolve the cell at fire time (``_unflash``) instead of
+            # closing over the item, which a rebuild may have deleted by then.
+            timer.timeout.connect(lambda: self._unflash(row, key))
+            self._flash_timers[timer_key] = timer
+        else:
+            timer.stop()
         timer.start(400)  # flash for 400 ms
-        self._flash_timers[timer_key] = timer
